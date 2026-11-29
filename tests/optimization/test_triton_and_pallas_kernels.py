@@ -913,8 +913,8 @@ def test_pallas_splash_head_dim_256_block_cap_retry_and_fallback_warning(monkeyp
         del k, v
         return q.clone(), torch.zeros(q.shape[0], q.shape[1], q.shape[2], dtype=torch.float32)
 
-    def fake_build_ops_retry(*, head_dim, block_size, **kwargs):
-        del head_dim, kwargs
+    def fake_build_ops_retry(*, block_size, **kwargs):
+        del kwargs
         seen_blocks.append(int(block_size))
         if int(block_size) > 128:
             raise RuntimeError("VMEM allocation exceeded")
@@ -929,7 +929,7 @@ def test_pallas_splash_head_dim_256_block_cap_retry_and_fallback_warning(monkeyp
     q = torch.randn(1, 2, 512, 256).as_subclass(_FakeTPUTensor)
     k = torch.randn(1, 1, 512, 256).as_subclass(_FakeTPUTensor)
     v = torch.randn(1, 1, 512, 256).as_subclass(_FakeTPUTensor)
-    out = sa_mod.pallas_splash_attention(q, k, v, causal=True, block_size=512)
+    out = sa_mod.pallas_splash_attention(q, k, v, causal=True, block_q=512, block_k=512)
     assert out.shape == (1, 512, 2, 256)
     # Initial head_dim=256 attempt must cap block_size <= 256, then retry with 128 on failure.
     assert seen_blocks == [256, 128]
@@ -949,7 +949,8 @@ def test_pallas_splash_head_dim_256_block_cap_retry_and_fallback_warning(monkeyp
             torch.randn(1, 1, 128, 256).as_subclass(_FakeTPUTensor),
             torch.randn(1, 1, 128, 256).as_subclass(_FakeTPUTensor),
             causal=True,
-            block_size=512,
+            block_q=512,
+            block_k=512,
         )
     assert fallback_out.shape == (1, 128, 2, 256)
     runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]

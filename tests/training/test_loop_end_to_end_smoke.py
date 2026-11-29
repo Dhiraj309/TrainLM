@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 import struct
 
+import pytest
 import torch
 
 from scripts.laughlm import eval_loop_scaling

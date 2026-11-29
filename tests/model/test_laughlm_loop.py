@@ -409,7 +409,7 @@ def test_laughlm_nano_31m_and_micro_44m_presets_and_head_dim_override() -> None:
     assert nano_cfg.num_coda_layers == 1
     assert nano_cfg.num_loop_iterations == 8
     assert nano_cfg.truncated_bptt_steps == 8
-    assert nano_cfg.effective_num_layers == 18
+    assert nano_cfg.effective_num_layers() == 18
 
     nano_model = LaughLMLoopForCausalLM(nano_cfg)
     nano_params = sum(p.numel() for p in nano_model.parameters())
@@ -423,7 +423,7 @@ def test_laughlm_nano_31m_and_micro_44m_presets_and_head_dim_override() -> None:
     assert micro_cfg.num_key_value_heads == 1
     assert micro_cfg.head_dim == 128
     assert micro_cfg.truncated_bptt_steps == 8
-    assert micro_cfg.effective_num_layers == 18
+    assert micro_cfg.effective_num_layers() == 18
 
     micro_model = LaughLMLoopForCausalLM(micro_cfg)
     micro_params = sum(p.numel() for p in micro_model.parameters())
@@ -480,7 +480,7 @@ def test_laughlm_fused_projections_and_mtp_forward_backward_compile() -> None:
     assert hasattr(model, "mtp_norm")
 
     inspection = inspect_dense_causal_lm(model)
-    assert any(b.qkv_projection is not None and b.qkv_projection.kind == "packed_qkv" for b in inspection.blocks)
+    assert inspection.projections.kind == "packed_qkv"
     plan_report = apply_torchtpu_kernel_plan(model, enable_fused_projections=True, enable_fused_rms_norm=False)
     assert len(plan_report.fused_projections) == 0
 
