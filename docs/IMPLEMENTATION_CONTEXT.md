@@ -1,5 +1,25 @@
 # TrainLM implementation context
 
+**AMD Instinct MI300X (`gfx942`) / ROCm Attention, Compile, Dataloader & Peak FLOPs Fast Path (2026-11-29):**
+on branch `feat/mi300x-rocm-mfu-fastpath` (from merged `main` `8ae148d`): (1) added
+`compute_segment_cu_seqlens()` and `build_gpu_doc_mask()` in
+[`src/trainlm/model/trainlm/attention.py`](../src/trainlm/model/trainlm/attention.py),
+threaded `gpu_doc_mask` through `decoder.py`, `loop.py`, and
+`modeling_trainlm.py` so `BlockMask` / varlen metadata is computed once per
+forward pass and reused across all looped layers on CUDA/ROCm when
+`attention_mask is None` and `segment_ids is not None` (prioritizing
+`flash_attn_varlen_func`, then `torch.nn.attention.flex_attention` `BlockMask`,
+with SDPA fallback), and enabled native `F.scaled_dot_product_attention(..., enable_gqa=...)`
+without `_repeat_kv` copies when supported by the PyTorch build; (2) added
+`max-autotune-no-cudagraphs` to `--torch-compile-mode` and added
+`--dataloader-num-workers` (`4` on `cuda`, `0` otherwise) + `dataloader_pin_memory=(accel_kind == "cuda")`
+in [`scripts/laughlm/stage1_base_30b.py`](../scripts/laughlm/stage1_base_30b.py);
+(3) updated `MI300X` / added `GFX942` BF16/FP16 peak FLOPs (`1_307_400_000_000_000.0`)
+in [`src/trainlm/training/performance.py`](../src/trainlm/training/performance.py);
+and (4) added tests in [`tests/runtime/test_mi300x_rocm_support.py`](../tests/runtime/test_mi300x_rocm_support.py).
+Verified via local CPU/contract tests and GitHub Actions CPU CI; live MI300X
+(`gfx942`) ROCm hardware benchmark/MFU validation remains owner-run.
+
 **`save_strategy`/`save_steps` Consistency Across LaughLM Scripts & Nano-31M Notebook (2026-11-29):**
 on branch `fix/save-steps-strategy-contract` (from merged `main` `10c4114`): fixed
 `ValueError: save_steps must be omitted when save_strategy='no'` by adding
