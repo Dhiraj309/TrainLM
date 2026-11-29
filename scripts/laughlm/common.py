@@ -77,8 +77,10 @@ def load_or_init_135m_model(
             max_position_embeddings,
         )
         model.config.rope_theta = float(rope_theta)
-        model.config.vocab_size = VOCAB_SIZE
-        model.config.eos_token_id = EOS_TOKEN_ID
+        if getattr(model.config, "vocab_size", None) is None:
+            model.config.vocab_size = VOCAB_SIZE
+        if getattr(model.config, "eos_token_id", None) is None:
+            model.config.eos_token_id = EOS_TOKEN_ID
         model.config.use_cache = False
         return model
 
@@ -91,6 +93,7 @@ def load_or_init_135m_model(
 
 def build_135m_loop_config(
     *,
+    preset_name: str | None = None,
     max_position_embeddings: int = 2048,
     rope_theta: float = 100000.0,
     use_pallas_recurrent_norm: bool = True,
@@ -100,26 +103,53 @@ def build_135m_loop_config(
     use_value_residual: bool = False,
     use_qk_norm: bool = False,
     use_attn_output_gate: bool = False,
+    use_fused_projections: bool = False,
+    mtp_num_heads: int = 0,
+    mtp_loss_weight: float = 0.2,
+    head_dim: int | None = None,
+    vocab_size: int | None = None,
 ) -> Any:
-    """Return the LaughLM-Loop-135M preset aligned for v5e-1 MXUs."""
+    """Return a LaughLM-Loop config preset (135M v5e-1 or 31M/44M v6e-1)."""
     from trainlm.config import LaughLMLoopConfig
 
-    return LaughLMLoopConfig.laughlm_loop_135m(
-        max_position_embeddings=max_position_embeddings,
-        rope_theta=rope_theta,
-        use_pallas_recurrent_norm=use_pallas_recurrent_norm,
-        deep_init_scale=deep_init_scale,
-        loop_depth_schedule=loop_depth_schedule,
-        pack_doc_boundary_mask=pack_doc_boundary_mask,
-        use_value_residual=use_value_residual,
-        use_qk_norm=use_qk_norm,
-        use_attn_output_gate=use_attn_output_gate,
-    )
+    kwargs: dict[str, Any] = {
+        "max_position_embeddings": max_position_embeddings,
+        "rope_theta": rope_theta,
+        "use_pallas_recurrent_norm": use_pallas_recurrent_norm,
+        "deep_init_scale": deep_init_scale,
+        "loop_depth_schedule": loop_depth_schedule,
+        "pack_doc_boundary_mask": pack_doc_boundary_mask,
+        "use_value_residual": use_value_residual,
+        "use_qk_norm": use_qk_norm,
+        "use_attn_output_gate": use_attn_output_gate,
+        "use_fused_projections": use_fused_projections,
+        "mtp_num_heads": mtp_num_heads,
+        "mtp_loss_weight": mtp_loss_weight,
+    }
+    if vocab_size is not None:
+        kwargs["vocab_size"] = int(vocab_size)
+    if preset_name in {"nano-31m", "nano_31m"}:
+        if head_dim is not None:
+            kwargs["head_dim"] = int(head_dim)
+        return LaughLMLoopConfig.laughlm_nano_31m(**kwargs)
+    if preset_name in {"micro-44m", "micro_44m"}:
+        if head_dim is not None:
+            kwargs["head_dim"] = int(head_dim)
+        return LaughLMLoopConfig.laughlm_micro_44m(**kwargs)
+    if head_dim is not None:
+        hidden_size = 896
+        if hidden_size % int(head_dim) != 0:
+            raise ValueError(
+                f"Preset 135M hidden_size={hidden_size} is not divisible by head_dim={head_dim}."
+            )
+        kwargs["num_attention_heads"] = hidden_size // int(head_dim)
+    return LaughLMLoopConfig.laughlm_loop_135m(**kwargs)
 
 
 def load_or_init_loop_135m_model(
     *,
     init_checkpoint: str | Path | None = None,
+    preset_name: str | None = None,
     max_position_embeddings: int = 2048,
     rope_theta: float = 100000.0,
     use_pallas_recurrent_norm: bool = True,
@@ -129,8 +159,13 @@ def load_or_init_loop_135m_model(
     use_value_residual: bool = False,
     use_qk_norm: bool = False,
     use_attn_output_gate: bool = False,
+    use_fused_projections: bool = False,
+    mtp_num_heads: int = 0,
+    mtp_loss_weight: float = 0.2,
+    head_dim: int | None = None,
+    vocab_size: int | None = None,
 ) -> Any:
-    """Initialize a fresh LaughLM-Loop-135M model or load from checkpoint."""
+    """Initialize a fresh LaughLM-Loop model (135M/31M/44M) or load from checkpoint."""
     from trainlm.model import LaughLMLoopForCausalLM
 
     if init_checkpoint is not None:
@@ -146,6 +181,7 @@ def load_or_init_loop_135m_model(
         return model
 
     cfg = build_135m_loop_config(
+        preset_name=preset_name,
         max_position_embeddings=max_position_embeddings,
         rope_theta=rope_theta,
         use_pallas_recurrent_norm=use_pallas_recurrent_norm,
@@ -155,23 +191,44 @@ def load_or_init_loop_135m_model(
         use_value_residual=use_value_residual,
         use_qk_norm=use_qk_norm,
         use_attn_output_gate=use_attn_output_gate,
+        use_fused_projections=use_fused_projections,
+        mtp_num_heads=mtp_num_heads,
+        mtp_loss_weight=mtp_loss_weight,
+        head_dim=head_dim,
+        vocab_size=vocab_size,
     )
     return LaughLMLoopForCausalLM(cfg)
 
 
-def load_tokenizer(tokenizer_id: str = DEFAULT_TOKENIZER_ID) -> Any:
-    """Load the SmolLM2 tokenizer with verified vocab_size=49152 and eos_token_id=0."""
+def load_tokenizer(
+    tokenizer_id: str = DEFAULT_TOKENIZER_ID,
+    *,
+    expected_vocab_size: int | None = VOCAB_SIZE,
+    expected_eos_token_id: int | None = EOS_TOKEN_ID,
+    expected_bos_token_id: int | None = None,
+) -> Any:
+    """Load an HF tokenizer and verify optional vocab/special-token invariants."""
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(tokenizer_id)
-    if getattr(tok, "eos_token_id", None) is None:
-        tok.eos_token_id = EOS_TOKEN_ID
+    if getattr(tok, "eos_token_id", None) is None and expected_eos_token_id is not None:
+        tok.eos_token_id = int(expected_eos_token_id)
     if getattr(tok, "pad_token_id", None) is None:
         tok.pad_token = tok.eos_token
-    if len(tok) != VOCAB_SIZE:
-        raise ValueError(f"Expected vocab_size={VOCAB_SIZE}, got {len(tok)}.")
-    if int(tok.eos_token_id) != EOS_TOKEN_ID:
-        raise ValueError(f"Expected eos_token_id={EOS_TOKEN_ID}, got {tok.eos_token_id}.")
+    if expected_vocab_size is not None and len(tok) != int(expected_vocab_size):
+        raise ValueError(f"Expected vocab_size={expected_vocab_size}, got {len(tok)}.")
+    if expected_eos_token_id is not None and int(tok.eos_token_id) != int(expected_eos_token_id):
+        raise ValueError(
+            f"Expected eos_token_id={expected_eos_token_id}, got {tok.eos_token_id}."
+        )
+    if (
+        expected_bos_token_id is not None
+        and getattr(tok, "bos_token_id", None) is not None
+        and int(tok.bos_token_id) != int(expected_bos_token_id)
+    ):
+        raise ValueError(
+            f"Expected bos_token_id={expected_bos_token_id}, got {tok.bos_token_id}."
+        )
     return tok
 
 
