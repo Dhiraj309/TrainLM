@@ -21,6 +21,7 @@ from scripts.laughlm.common import (
     load_tokenizer,
     make_synthetic_dataset,
     resolve_loss_rematerialization,
+    resolve_save_strategy_and_steps,
 )
 
 
@@ -165,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
         init_checkpoint=args.init_checkpoint,
         max_position_embeddings=args.seq_len,
     )
+    save_strategy, save_steps = resolve_save_strategy_and_steps(args.save_steps)
     t_args = TrainLMTrainingArguments(
         output_dir=args.output_dir,
         per_device_train_batch_size=args.micro_batch_size,
@@ -176,8 +178,8 @@ def main(argv: list[str] | None = None) -> int:
         weight_decay=0.0,
         max_grad_norm=1.0,
         lr_scheduler_type="cosine",
-        save_strategy="steps",
-        save_steps=args.save_steps,
+        save_strategy=save_strategy,
+        save_steps=save_steps,
         logging_steps=args.logging_steps,
         bf16=True,
         torch_compile=not args.no_compile,

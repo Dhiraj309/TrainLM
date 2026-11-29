@@ -409,3 +409,15 @@ def parse_loop_depth_schedule(raw: str | None) -> tuple[int, ...] | None:
         )
     return values
 
+
+def resolve_save_strategy_and_steps(
+    save_steps: int | None,
+    *,
+    is_primary: bool = True,
+) -> tuple[str, int | None]:
+    """Return ``(save_strategy, save_steps)`` matching ``TrainLMTrainingArguments``."""
+    if is_primary and save_steps is not None and int(save_steps) > 0:
+        return "steps", int(save_steps)
+    return "no", None
+
+
