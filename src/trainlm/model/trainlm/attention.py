@@ -11,14 +11,14 @@ from trainlm.config import TrainLMConfig
 from .rotary import TrainLMRotaryEmbedding
 
 
-def _sdpa_supports_enable_gqa() -> bool:
+def _probe_sdpa_enable_gqa() -> bool:
     try:
         return "enable_gqa" in inspect.signature(F.scaled_dot_product_attention).parameters
     except (TypeError, ValueError):
         return False
 
 
-def _resolve_flash_attn_varlen_func() -> Any | None:
+def _probe_flash_attn_varlen_func() -> Any | None:
     try:
         from flash_attn.flash_attn_interface import (  # type: ignore[import-not-found]
             flash_attn_varlen_func,
@@ -35,16 +35,45 @@ def _resolve_flash_attn_varlen_func() -> Any | None:
         return None
 
 
-def _resolve_flex_attention() -> tuple[Any | None, Any | None]:
+def _probe_flex_enable_gqa(flex_fn: Any | None) -> bool:
+    if not callable(flex_fn):
+        return False
+    try:
+        params = inspect.signature(flex_fn).parameters
+        return "enable_gqa" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _probe_flex_attention() -> tuple[Any | None, Any | None, bool]:
     try:
         from torch.nn.attention.flex_attention import (  # type: ignore[import-not-found]
             create_block_mask,
             flex_attention,
         )
 
-        return flex_attention, create_block_mask
+        return flex_attention, create_block_mask, _probe_flex_enable_gqa(flex_attention)
     except Exception:
-        return None, None
+        return None, None, False
+
+
+_SDPA_SUPPORTS_ENABLE_GQA: bool = _probe_sdpa_enable_gqa()
+_FLASH_ATTN_VARLEN_FUNC: Any | None = _probe_flash_attn_varlen_func()
+_FLEX_ATTENTION_FN, _FLEX_CREATE_BLOCK_MASK, _FLEX_SUPPORTS_ENABLE_GQA = _probe_flex_attention()
+
+
+def _sdpa_supports_enable_gqa() -> bool:
+    return _SDPA_SUPPORTS_ENABLE_GQA
+
+
+def _resolve_flash_attn_varlen_func() -> Any | None:
+    return _FLASH_ATTN_VARLEN_FUNC
+
+
+def _resolve_flex_attention() -> tuple[Any | None, Any | None]:
+    return _FLEX_ATTENTION_FN, _FLEX_CREATE_BLOCK_MASK
 
 
 def compute_segment_cu_seqlens(segment_ids: torch.Tensor) -> tuple[torch.Tensor, int]:
@@ -611,15 +640,11 @@ class TrainLMAttention(nn.Module):
                 elif mask_kind == "flex_attention":
                     flex_fn, _ = _resolve_flex_attention()
                     if callable(flex_fn):
-                        supports_flex_gqa = False
-                        try:
-                            params = inspect.signature(flex_fn).parameters
-                            supports_flex_gqa = "enable_gqa" in params or any(
-                                p.kind == inspect.Parameter.VAR_KEYWORD
-                                for p in params.values()
-                            )
-                        except (TypeError, ValueError):
-                            supports_flex_gqa = False
+                        supports_flex_gqa = (
+                            _FLEX_SUPPORTS_ENABLE_GQA
+                            if flex_fn is _FLEX_ATTENTION_FN
+                            else _probe_flex_enable_gqa(flex_fn)
+                        )
                         flex_k = key_states
                         flex_v = value_states
                         if is_gqa and not supports_flex_gqa:

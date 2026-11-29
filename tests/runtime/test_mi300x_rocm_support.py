@@ -195,7 +195,7 @@ def test_loop_model_reuses_flex_attention_block_mask_across_layers(monkeypatch) 
 
     from trainlm.config.configuration_trainlm import LaughLMLoopConfig
     import trainlm.model.trainlm.attention as attn_mod
-    from trainlm.model.trainlm.loop import LaughLMForLoopCausalLM
+    from trainlm.model.trainlm.loop import LaughLMLoopForCausalLM
 
     mask_creations: list[dict[str, Any]] = []
     flex_calls: list[dict[str, Any]] = []
@@ -253,7 +253,7 @@ def test_loop_model_reuses_flex_attention_block_mask_across_layers(monkeypatch) 
         eos_token_id=0,
         tie_word_embeddings=True,
     )
-    model = LaughLMForLoopCausalLM(config)
+    model = LaughLMLoopForCausalLM(config)
     model.eval()
 
     input_ids = torch.randint(1, 256, (1, 128), dtype=torch.long)
@@ -294,7 +294,7 @@ def test_stage1_cli_mi300x_compile_dataloader_and_save_steps_flags() -> None:
     common_kwargs = {
         "rank": 0,
         "grad_accum": 4,
-        "remat": "none",
+        "remat": "disabled",
         "optim_name": "adamw_torch",
         "chunk_size": 2048,
     }
