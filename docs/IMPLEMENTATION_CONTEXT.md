@@ -1,5 +1,19 @@
 # TrainLM implementation context
 
+**LaughLM-Nano-31M (`V=8,192`) End-User `TPU v5e-1` Training & `BPB` Eval Notebook (2026-11-28):**
+on branch `feat/nano-31m-v5e1-training-notebook` (from merged `main` `9f0266c`):
+added [`notebooks/TrainLM_LaughLM_Nano_31M_v5e1.ipynb`](../notebooks/TrainLM_LaughLM_Nano_31M_v5e1.ipynb)
+(7 cells: intro markdown, single `config` cell with `MODE`/`DATASET_REPO`/
+`OUTPUT_DIR`/`COMPILE_CACHE_DIR`/`HF_UPLOAD_REPO`, pre-import compile cache +
+secret/repo setup + `run_streaming` `subprocess.Popen` helper + `torch_tpu`/
+`torch_xla` probe, `snapshot_download` of `tokenizer/*` + `eval/*` verifying
+`vocab_size=8192`/`bos=1`/`eos=0` and `heldout_val_8k.bin` index, `stage1_base_30b.py`
+`--nano-31m` training at `--micro-batch-size 16 --grad-accum 4`, full-shard
+`eval_loop_scaling.py` `BPB` evaluation across `R=1,2,4,6,8`, and optional
+`HfApi.upload_folder`), registered in `notebooks/README.md`, and verified via
+[`tests/contracts/test_nano31m_v5e1_training_notebook.py`](../tests/contracts/test_nano31m_v5e1_training_notebook.py)
+and CPU contract checks.
+
 **`TPU v6e`-Roofline Presets, Opt-In Fused Projections, `head_dim=256` Splash Guard, Full-Stack `t+2` MTP, and Exact BPB Eval (2026-11-28):**
 on branch `feat/04-v6e-tiny-presets-fused-proj-mtp-bpb` (from merged `main`
 `b9fb80f`): (1) added `LaughLMLoopConfig.laughlm_nano_31m()` (`vocab=8192`,
