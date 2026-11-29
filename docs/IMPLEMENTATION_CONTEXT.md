@@ -1,5 +1,16 @@
 # TrainLM implementation context
 
+**`save_strategy`/`save_steps` Consistency Across LaughLM Scripts & Nano-31M Notebook (2026-11-29):**
+on branch `fix/save-steps-strategy-contract` (from merged `main` `10c4114`): fixed
+`ValueError: save_steps must be omitted when save_strategy='no'` by adding
+`resolve_save_strategy_and_steps()` to `scripts/laughlm/common.py` and wiring it
+into `stage1_base_30b.py` (omitting `save_steps` on non-primary `rank != 0` or
+when `save_steps <= 0`), `stage2_anneal_5b.py`, and `stage3_sft.py`, plus fixing
+`save_steps=500 if MODE == "full" else None` in
+[`notebooks/TrainLM_LaughLM_Nano_31M_v5e1.ipynb`](../notebooks/TrainLM_LaughLM_Nano_31M_v5e1.ipynb),
+with contract regression tests in `tests/contracts/test_laughlm_pipeline_contracts.py`
+and `tests/contracts/test_nano31m_v5e1_training_notebook.py`.
+
 **LaughLM-Nano-31M (`V=8,192`) End-User `TPU v5e-1` Notebook (`TrainLMTrainer` UX) & Colab Badges (2026-11-28):**
 on branch `feat/simplify-nano-notebook-and-colab-badges` (from merged `main`
 `b598e81`): rewrote [`notebooks/TrainLM_LaughLM_Nano_31M_v5e1.ipynb`](../notebooks/TrainLM_LaughLM_Nano_31M_v5e1.ipynb)

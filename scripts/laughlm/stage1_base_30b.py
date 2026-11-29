@@ -24,6 +24,7 @@ from scripts.laughlm.common import (
     make_synthetic_dataset,
     parse_loop_depth_schedule,
     resolve_loss_rematerialization,
+    resolve_save_strategy_and_steps,
     resolve_shard_range,
 )
 
@@ -256,6 +257,9 @@ def build_training_arguments(
     """Build ``TrainLMTrainingArguments`` honoring ``--max-tokens`` without a 1,000-step cap."""
     from trainlm import TrainLMTrainingArguments  # noqa: PLC0415
 
+    save_strategy, save_steps = resolve_save_strategy_and_steps(
+        args.save_steps, is_primary=(rank == 0)
+    )
     return TrainLMTrainingArguments(
         output_dir=args.output_dir,
         accelerator="native_tpu" if accel_kind == "tpu" else ("cuda" if accel_kind == "cuda" else "cpu"),
@@ -271,8 +275,8 @@ def build_training_arguments(
         max_grad_norm=1.0,
         lr_scheduler_type="wsd",
         wsd_stable_fraction=1.0,
-        save_strategy="steps" if rank == 0 else "no",
-        save_steps=args.save_steps,
+        save_strategy=save_strategy,
+        save_steps=save_steps,
         logging_steps=args.logging_steps,
         bf16=True,
         torch_compile=not args.no_compile,
