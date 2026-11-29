@@ -13,10 +13,10 @@
 - [LaughLM-Nano-31M (`V=8,192`) on `TPU v5e-1`](TrainLM_LaughLM_Nano_31M_v5e1.ipynb)
   ([open in Colab](https://colab.research.google.com/github/Dhiraj309/TrainLM/blob/main/notebooks/TrainLM_LaughLM_Nano_31M_v5e1.ipynb))
   trains `LaughLM-Nano-31M` (`~30.7M` params, `V=8,192`, `head_dim=128`,
-  `1+2×8+1` looped depth, `t+2` MTP, fused projections) on `TPU v5e-1` (`16 GiB` HBM)
-  with pre-import Tier-3 compile caching and live Colab log streaming against
+  `1+2×8+1` looped depth, `t+2` MTP, fused projections) on `TPU v5e-1` via
+  the standard `TrainLMTrainer` + `TrainLMTrainingArguments` Python API against
   `Dhiraj45/laughlm-ablation-8k-vs-49k`, then runs held-out Bits-Per-Byte (`BPB`)
-  loop-scaling evaluation across `R = 1, 2, 4, 6, 8` and optionally uploads to HF Hub.
+  loop-scaling evaluation (`R = 1, 2, 4, 6, 8`) and optionally uploads to HF Hub.
 - [Fine-tune text](TrainLM_Text_Fine_Tuning.ipynb) starts from a pretrained
   causal-LM checkpoint and targets CPU or CUDA.
 
