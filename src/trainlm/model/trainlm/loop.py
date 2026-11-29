@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 import torch.nn as nn
@@ -15,6 +15,7 @@ from transformers.modeling_outputs import (
 from trainlm.config.configuration_trainlm import LaughLMLoopConfig
 from trainlm.kernels.pallas.recurrent_norm import fused_recurrent_inject_rmsnorm
 
+from .attention import build_gpu_doc_mask
 from .decoder import TrainLMDecoderLayer
 from .modeling_trainlm import (
     TrainLMPreTrainedModel,
@@ -104,6 +105,7 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
         segment_ids: torch.Tensor | None = None,
         v_anchor: torch.Tensor | None = None,
         return_v_state: bool = False,
+        gpu_doc_mask: tuple[str, Any] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if (
             self.gradient_checkpointing
@@ -126,14 +128,24 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
                 position_ids,
                 attention_mask,
             )
-        if segment_ids is not None or v_anchor is not None or return_v_state:
+        if (
+            segment_ids is not None
+            or v_anchor is not None
+            or return_v_state
+            or gpu_doc_mask is not None
+        ):
+            layer_kwargs: dict[str, Any] = {
+                "position_ids": position_ids,
+                "attention_mask": attention_mask,
+                "segment_ids": segment_ids,
+                "v_anchor": v_anchor,
+                "return_v_state": return_v_state,
+            }
+            if gpu_doc_mask is not None:
+                layer_kwargs["gpu_doc_mask"] = gpu_doc_mask
             return layer(
                 hidden_states,
-                position_ids=position_ids,
-                attention_mask=attention_mask,
-                segment_ids=segment_ids,
-                v_anchor=v_anchor,
-                return_v_state=return_v_state,
+                **layer_kwargs,
             )
         return layer(
             hidden_states,
@@ -213,6 +225,17 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
             )
 
         segment_ids = resolve_packed_doc_ids(self.config, input_ids)
+        gpu_doc_mask = None
+        if attention_mask is None and segment_ids is not None:
+            head_dim = getattr(self.config, "head_dim", None) or (
+                self.config.hidden_size // self.config.num_attention_heads
+            )
+            attn_dropout = float(getattr(self.config, "attention_dropout", 0.0))
+            gpu_doc_mask = build_gpu_doc_mask(
+                segment_ids,
+                head_dim=int(head_dim),
+                dropout_p=attn_dropout if self.training else 0.0,
+            )
         use_v_res = bool(getattr(self.config, "use_value_residual", False))
         v_anchor: torch.Tensor | None = None
 
@@ -230,6 +253,7 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
                 segment_ids=segment_ids,
                 v_anchor=v_anchor,
                 return_v_state=capture_v,
+                gpu_doc_mask=gpu_doc_mask,
             )
             if capture_v:
                 hidden_states, v_anchor = layer_out
@@ -272,6 +296,7 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
                     segment_ids=segment_ids,
                     v_anchor=v_anchor,
                     return_v_state=capture_v,
+                    gpu_doc_mask=gpu_doc_mask,
                 )
                 if capture_v:
                     hidden_states, v_anchor = layer_out
@@ -290,6 +315,7 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
                 attention_mask,
                 segment_ids=segment_ids,
                 v_anchor=v_anchor,
+                gpu_doc_mask=gpu_doc_mask,
             )
             _assert_finite(hidden_states, "loop.coda")
             if output_hidden_states and all_hidden_states is not None:

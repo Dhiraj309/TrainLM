@@ -1,5 +1,22 @@
 # TrainLM Roadmap
 
+**AMD Instinct MI300X (`gfx942`) / ROCm Attention, Compile, Dataloader & Peak FLOPs Fast Path (2026-11-29):**
+on branch `feat/mi300x-rocm-mfu-fastpath` (from merged `main` `8ae148d`): (1) updated
+`src/trainlm/model/trainlm/attention.py`, `decoder.py`, `loop.py`, and
+`modeling_trainlm.py` to use native `enable_gqa=True` in SDPA (falling back to
+`_repeat_kv` only on older PyTorch builds without `enable_gqa`) and to dispatch
+`segment_ids` document-boundary attention on CUDA/ROCm (`attention_mask is None`)
+through `flash_attn_varlen_func` (`compute_segment_cu_seqlens`) or precomputed
+`flex_attention` `BlockMask` (`BLOCK_SIZE=128`, `_compile=True`, reused across
+looped layers) without dense 4D mask materialization; (2) expanded
+`scripts/laughlm/stage1_base_30b.py` `--torch-compile-mode` choices to include
+`max-autotune-no-cudagraphs` and added `--dataloader-num-workers` (defaulting to
+`4` on `cuda` and `0` elsewhere, with `dataloader_pin_memory=(accel_kind == "cuda")`);
+(3) updated `src/trainlm/training/performance.py` `"MI300X"` peak FLOPs to
+`1,307.4 TFLOP/s` (`1_307_400_000_000_000.0`) with `"GFX942"` fallback; and (4)
+added CPU/mocked-CUDA unit tests in `tests/runtime/test_mi300x_rocm_support.py`.
+Live MI300X / ROCm hardware validation remains owner-run.
+
 **`save_strategy`/`save_steps` Consistency Across LaughLM Scripts & Nano-31M Notebook (2026-11-29):**
 on branch `fix/save-steps-strategy-contract` (from merged `main` `10c4114`): added
 `resolve_save_strategy_and_steps()` in `scripts/laughlm/common.py` (emitting

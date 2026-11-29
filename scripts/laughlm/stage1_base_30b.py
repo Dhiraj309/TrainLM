@@ -210,8 +210,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--logging-steps", type=int, default=25)
     parser.add_argument("--logits-chunk-size", type=int, default=16384)
     parser.add_argument("--loss-rematerialization", default="auto")
-    parser.add_argument("--torch-compile-mode", default="default", choices=("default",))
+    parser.add_argument(
+        "--torch-compile-mode",
+        default="default",
+        choices=("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"),
+    )
     parser.add_argument("--no-compile", action="store_true")
+    parser.add_argument(
+        "--dataloader-num-workers",
+        type=int,
+        default=None,
+        help="DataLoader worker processes (defaults to 4 on CUDA/ROCm, 0 on TPU/CPU).",
+    )
     parser.add_argument("--resume", default=None, help="Checkpoint path or 'latest'.")
     parser.add_argument("--dry-run", action="store_true", help="Run a 2-step CPU/synthetic preflight check.")
     parser.add_argument("--output-dir", default=None)
@@ -260,6 +270,9 @@ def build_training_arguments(
     save_strategy, save_steps = resolve_save_strategy_and_steps(
         args.save_steps, is_primary=(rank == 0)
     )
+    dl_workers_arg = getattr(args, "dataloader_num_workers", None)
+    num_workers = int(dl_workers_arg) if dl_workers_arg is not None else (4 if accel_kind == "cuda" else 0)
+    pin_memory = accel_kind == "cuda"
     return TrainLMTrainingArguments(
         output_dir=args.output_dir,
         accelerator="native_tpu" if accel_kind == "tpu" else ("cuda" if accel_kind == "cuda" else "cpu"),
@@ -278,6 +291,8 @@ def build_training_arguments(
         save_strategy=save_strategy,
         save_steps=save_steps,
         logging_steps=args.logging_steps,
+        dataloader_num_workers=num_workers,
+        dataloader_pin_memory=pin_memory,
         bf16=True,
         torch_compile=not args.no_compile,
         torch_compile_mode=args.torch_compile_mode,

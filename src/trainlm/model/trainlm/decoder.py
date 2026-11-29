@@ -61,6 +61,7 @@ class TrainLMDecoderLayer(nn.Module):
         segment_ids: torch.Tensor | None = None,
         v_anchor: torch.Tensor | None = None,
         return_v_state: bool = False,
+        gpu_doc_mask: tuple[str, object] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         Apply a decoder layer.
@@ -85,6 +86,9 @@ class TrainLMDecoderLayer(nn.Module):
             Optional first-layer value tensor for ``V_1`` residual mixing.
         return_v_state:
             If True, return ``(hidden_states, raw_value_states)``.
+        gpu_doc_mask:
+            Optional precomputed GPU document-boundary attention plan
+            (``flash_varlen`` or ``flex_attention`` ``BlockMask``).
 
         Returns
         -------
@@ -99,6 +103,7 @@ class TrainLMDecoderLayer(nn.Module):
             segment_ids=segment_ids,
             v_anchor=v_anchor,
             return_v_state=return_v_state,
+            gpu_doc_mask=gpu_doc_mask,
         )
         if return_v_state:
             attn_out, v_state = attn_res
