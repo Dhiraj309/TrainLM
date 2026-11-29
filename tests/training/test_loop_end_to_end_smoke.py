@@ -313,9 +313,8 @@ def test_ddp_safe_host_loop_depth_schedule_and_specializations(tmp_path: Path, m
     assert set(compiled_trainer.engine._compiled_microbatch_step_fns.keys()) == {2, 4, 6}
 
 
-def test_mtp_t_plus_2_chunked_linear_task_and_doc_boundary_masking() -> None:
+def test_mtp_t_plus_2_chunked_linear_task_and_doc_boundary_masking(tmp_path: Path) -> None:
     import torch.nn.functional as F
-    from trainlm.tasks.causal_lm import CausalLMTask
 
     cfg = LaughLMLoopConfig(
         vocab_size=64,
@@ -339,7 +338,6 @@ def test_mtp_t_plus_2_chunked_linear_task_and_doc_boundary_masking() -> None:
         max_position_embeddings=32,
     )
     model = LaughLMLoopForCausalLM(cfg)
-    task = CausalLMTask(loss_implementation="chunked_linear", logits_chunk_size=16)
 
     torch.manual_seed(11)
     input_ids = torch.randint(1, 64, (2, 12), dtype=torch.long)
@@ -347,9 +345,30 @@ def test_mtp_t_plus_2_chunked_linear_task_and_doc_boundary_masking() -> None:
     # For t+2 targets, positions t=4 -> target 6 and t=5 -> target 7 cross documents and must be masked.
     input_ids[:, 5] = 0
     labels = input_ids.clone()
-    batch = {"input_ids": input_ids, "labels": labels}
+    ds = [{"input_ids": row, "labels": row.clone()} for row in input_ids]
 
-    step_res = task.training_step_prepared(model, batch, runtime=None)
+    trainer = TrainLMTrainer(
+        model=model,
+        train_dataset=ds,
+        args=TrainLMTrainingArguments(
+            output_dir=str(tmp_path / "mtp_chunked"),
+            accelerator="cpu",
+            per_device_train_batch_size=2,
+            gradient_accumulation_steps=1,
+            sequence_length=12,
+            max_steps=1,
+            logging_steps=1,
+            save_strategy="no",
+            bf16=False,
+            torch_compile=False,
+            loss_implementation="chunked_linear",
+            logits_chunk_size=16,
+            optim="adamw_torch",
+            report_to="none",
+        ),
+    )
+    batch = {"input_ids": input_ids, "labels": labels}
+    step_res = trainer.engine.task.training_step(trainer.model, batch, trainer.runtime)
     assert "mtp_loss" in step_res.metrics
     step_res.loss.backward()
     assert model.mtp_proj.weight.grad is not None
@@ -360,8 +379,7 @@ def test_mtp_t_plus_2_chunked_linear_task_and_doc_boundary_masking() -> None:
     # Verify numerical match between chunked_linear MTP loss and explicit masked F.cross_entropy.
     model.eval()
     with torch.no_grad():
-        outputs = model(input_ids=input_ids, labels=labels, output_hidden_states=True)
-        last_hidden = outputs.hidden_states[-1]
+        last_hidden = model.model(input_ids=input_ids).last_hidden_state
         mtp_logits = model.lm_head(model.mtp_norm(model.mtp_proj(last_hidden[:, :-2, :])))
         ref_targets = labels[:, 2:].clone()
         # Mask positions 4 and 5 where doc_ids[:, :-2] != doc_ids[:, 2:]
@@ -388,8 +406,8 @@ def test_nano_31m_fused_projections_end_to_end_smoke(tmp_path: Path) -> None:
         max_position_embeddings=32,
     )
     model = LaughLMLoopForCausalLM(cfg)
-    assert hasattr(model.model.layers[0].self_attn, "qkv_proj")
-    assert hasattr(model.model.layers[0].mlp, "gate_up_proj")
+    assert model.model.core_layers[0].self_attn.qkv_proj is not None
+    assert model.model.core_layers[0].mlp.gate_up_proj is not None
 
     gen = torch.Generator().manual_seed(17)
     tokens = torch.randint(1, 128, (4, 16), generator=gen)
@@ -421,32 +439,40 @@ def test_nano_31m_fused_projections_end_to_end_smoke(tmp_path: Path) -> None:
 def test_mfu_calculation_excludes_non_looped_mtp_aux_params() -> None:
     from trainlm.benchmark.mfu import calculate_causal_lm_flops
 
+    base_params = 30_679_296
+    aux_params = 768 * 768 + 768
     base = calculate_causal_lm_flops(
-        vocab_size=8192,
+        parameter_count=base_params,
+        vocabulary_size=8192,
         hidden_size=768,
-        intermediate_size=2048,
         num_hidden_layers=18,
-        num_attention_heads=6,
-        num_key_value_heads=1,
-        head_dim=128,
-        seq_len=2048,
-        include_logits=False,
+        sequence_length=2048,
+        tie_word_embeddings=True,
+        num_prelude_layers=1,
+        num_core_layers=2,
+        num_coda_layers=1,
+        num_loop_iterations=8,
+        truncated_bptt_steps=8,
+        mtp_num_heads=0,
         non_looped_aux_parameters=0,
     )
-    aux_params = 768 * 768 + 768
     with_aux = calculate_causal_lm_flops(
-        vocab_size=8192,
+        parameter_count=base_params + aux_params,
+        vocabulary_size=8192,
         hidden_size=768,
-        intermediate_size=2048,
         num_hidden_layers=18,
-        num_attention_heads=6,
-        num_key_value_heads=1,
-        head_dim=128,
-        seq_len=2048,
-        include_logits=False,
+        sequence_length=2048,
+        tie_word_embeddings=True,
+        num_prelude_layers=1,
+        num_core_layers=2,
+        num_coda_layers=1,
+        num_loop_iterations=8,
+        truncated_bptt_steps=8,
+        mtp_num_heads=1,
         non_looped_aux_parameters=aux_params,
     )
-    assert with_aux.total_flops_per_token - base.total_flops_per_token == 6.0 * aux_params
+    assert with_aux.non_embedding_flops_per_token - base.non_embedding_flops_per_token == pytest.approx(6.0 * aux_params)
+    assert with_aux.output_projection_flops_per_token == pytest.approx(2.0 * base.output_projection_flops_per_token)
 
 
 

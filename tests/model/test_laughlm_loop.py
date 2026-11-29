@@ -409,7 +409,7 @@ def test_laughlm_nano_31m_and_micro_44m_presets_and_head_dim_override() -> None:
     assert nano_cfg.num_coda_layers == 1
     assert nano_cfg.num_loop_iterations == 8
     assert nano_cfg.truncated_bptt_steps == 8
-    assert nano_cfg.effective_num_hidden_layers == 18
+    assert nano_cfg.effective_num_layers == 18
 
     nano_model = LaughLMLoopForCausalLM(nano_cfg)
     nano_params = sum(p.numel() for p in nano_model.parameters())
@@ -423,7 +423,7 @@ def test_laughlm_nano_31m_and_micro_44m_presets_and_head_dim_override() -> None:
     assert micro_cfg.num_key_value_heads == 1
     assert micro_cfg.head_dim == 128
     assert micro_cfg.truncated_bptt_steps == 8
-    assert micro_cfg.effective_num_hidden_layers == 18
+    assert micro_cfg.effective_num_layers == 18
 
     micro_model = LaughLMLoopForCausalLM(micro_cfg)
     micro_params = sum(p.numel() for p in micro_model.parameters())
@@ -469,10 +469,13 @@ def test_laughlm_fused_projections_and_mtp_forward_backward_compile() -> None:
     model = LaughLMLoopForCausalLM(cfg)
     attn0 = model.model.core_layers[0].self_attn
     mlp0 = model.model.core_layers[0].mlp
-    assert hasattr(attn0, "qkv_proj")
-    assert not hasattr(attn0, "q_proj")
-    assert hasattr(mlp0, "gate_up_proj")
-    assert not hasattr(mlp0, "gate_proj")
+    assert attn0.qkv_proj is not None
+    assert attn0.q_proj is None
+    assert attn0.k_proj is None
+    assert attn0.v_proj is None
+    assert mlp0.gate_up_proj is not None
+    assert mlp0.gate_proj is None
+    assert mlp0.up_proj is None
     assert hasattr(model, "mtp_proj")
     assert hasattr(model, "mtp_norm")
 

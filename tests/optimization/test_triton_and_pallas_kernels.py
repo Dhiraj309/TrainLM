@@ -923,7 +923,8 @@ def test_pallas_splash_head_dim_256_block_cap_retry_and_fallback_warning(monkeyp
     monkeypatch.setattr(sa_mod, "is_pallas_splash_available", lambda: True)
     monkeypatch.setattr(sa_mod, "_build_splash_ops", fake_build_ops_retry)
     monkeypatch.setattr(sa_mod, "_resolve_pallas_op", lambda name: fake_fwd)
-    monkeypatch.setattr(sa_mod, "_WARNED_TPU_FALLBACK", False)
+    sa_mod._UNSUPPORTED_SPLASH_SPECS.clear()
+    sa_mod._WARNED_SPLASH_FALLBACK_SPECS.clear()
 
     q = torch.randn(1, 2, 512, 256).as_subclass(_FakeTPUTensor)
     k = torch.randn(1, 1, 512, 256).as_subclass(_FakeTPUTensor)
@@ -939,7 +940,8 @@ def test_pallas_splash_head_dim_256_block_cap_retry_and_fallback_warning(monkeyp
         "_build_splash_ops",
         lambda **kwargs: (_ for _ in ()).throw(RuntimeError("persistent compile error")),
     )
-    monkeypatch.setattr(sa_mod, "_WARNED_TPU_FALLBACK", False)
+    sa_mod._UNSUPPORTED_SPLASH_SPECS.clear()
+    sa_mod._WARNED_SPLASH_FALLBACK_SPECS.clear()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         fallback_out = sa_mod.pallas_splash_attention(
@@ -952,6 +954,6 @@ def test_pallas_splash_head_dim_256_block_cap_retry_and_fallback_warning(monkeyp
     assert fallback_out.shape == (1, 128, 2, 256)
     runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
     assert len(runtime_warns) == 1
-    assert "falling back to PyTorch SDPA" in str(runtime_warns[0].message)
+    assert "Pallas Splash Attention falling back to SDPA" in str(runtime_warns[0].message)
 
 
