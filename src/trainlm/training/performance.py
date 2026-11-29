@@ -194,6 +194,8 @@ def build_performance_summary(
             num_coda_layers=geometry.get("num_coda_layers"),
             num_loop_iterations=geometry.get("num_loop_iterations"),
             truncated_bptt_steps=geometry.get("truncated_bptt_steps"),
+            mtp_num_heads=int(geometry.get("mtp_num_heads", 0) or 0),
+            non_looped_aux_parameters=int(geometry.get("non_looped_aux_parameters", 0) or 0),
         )
     except (TypeError, ValueError):
         result["mfu_unavailable_reason"] = "Model geometry is not valid for the dense causal-LM FLOPs formula."
@@ -289,6 +291,12 @@ def _model_geometry(model: Any, config: Any) -> dict[str, Any] | None:
         or parameter_count <= 0
     ):
         return None
+    mtp_num_heads = int(getattr(config, "mtp_num_heads", 0) or 0)
+    aux_params = 0
+    for aux_name in ("mtp_proj", "mtp_norm"):
+        aux_mod = getattr(model, aux_name, None)
+        if aux_mod is not None and callable(getattr(aux_mod, "parameters", None)):
+            aux_params += sum(int(p.numel()) for p in aux_mod.parameters())
     geometry: dict[str, Any] = {
         "parameter_count": parameter_count,
         "stored_params": parameter_count,
@@ -296,6 +304,8 @@ def _model_geometry(model: Any, config: Any) -> dict[str, Any] | None:
         "hidden_size": hidden_size,
         "num_hidden_layers": layers,
         "tie_word_embeddings": tied,
+        "mtp_num_heads": max(0, mtp_num_heads),
+        "non_looped_aux_parameters": aux_params,
     }
     num_core = _first_positive_int(config, "num_core_layers")
     num_loops = _first_positive_int(config, "num_loop_iterations")
@@ -309,9 +319,9 @@ def _model_geometry(model: Any, config: Any) -> dict[str, Any] | None:
         stored_layers = prelude + num_core + coda
         effective_layers = prelude + num_loops * num_core + coda
         emb_params = vocabulary_size * hidden_size + (0 if tied else vocabulary_size * hidden_size)
-        non_emb = max(0, parameter_count - emb_params)
+        non_emb = max(0, parameter_count - emb_params - aux_params)
         effective_params = (
-            emb_params + round(non_emb * (effective_layers / stored_layers))
+            emb_params + aux_params + round(non_emb * (effective_layers / stored_layers))
             if stored_layers > 0
             else parameter_count
         )

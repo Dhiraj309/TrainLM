@@ -53,7 +53,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--seq-len", type=int, default=2048)
     parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--max-eval-batches", type=int, default=16)
+    parser.add_argument(
+        "--max-eval-batches",
+        type=int,
+        default=16,
+        help="Maximum evaluation batches to load (<= 0 evaluates 100%% of the shard).",
+    )
+    parser.add_argument(
+        "--eval-manifest",
+        default=None,
+        help="Optional JSON manifest path (containing 'utf8_bytes' and optional 'tokens') for exact Bits-Per-Byte (bpb) evaluation.",
+    )
     parser.add_argument("--loops", default="1,2,4,6,8")
     parser.add_argument(
         "--output-json",
@@ -87,6 +97,8 @@ def _evaluate_loop_depths(
     *,
     loops_list: list[int],
     device,
+    utf8_bytes: int | float | None = None,
+    manifest_token_count: int | float | None = None,
 ) -> list[dict[str, float]]:
     import torch
     import torch.nn.functional as F
@@ -121,15 +133,45 @@ def _evaluate_loop_depths(
         mean_loss = total_loss / max(1, total_tokens)
         ppl = math.exp(min(mean_loss, 20.0))
         tok_s = total_tokens / elapsed
-        results.append(
-            {
-                "loops": float(num_loops),
-                "loss": mean_loss,
-                "ppl": ppl,
-                "tokens_per_second": tok_s,
-            }
-        )
+        row: dict[str, float] = {
+            "loops": float(num_loops),
+            "loss": mean_loss,
+            "ppl": ppl,
+            "tokens_per_second": tok_s,
+            "evaluated_tokens": float(total_tokens),
+        }
+        if utf8_bytes is not None and float(utf8_bytes) > 0.0:
+            if (
+                manifest_token_count is not None
+                and float(manifest_token_count) > 0.0
+                and total_tokens < float(manifest_token_count)
+            ):
+                effective_bytes = float(utf8_bytes) * (float(total_tokens) / float(manifest_token_count))
+            else:
+                effective_bytes = float(utf8_bytes)
+            row["effective_utf8_bytes"] = effective_bytes
+            row["bpb"] = total_loss / (math.log(2.0) * effective_bytes)
+        results.append(row)
     return results
+
+
+def _load_eval_manifest(manifest_path: str | None) -> tuple[int | None, int | None]:
+    if not manifest_path:
+        return None, None
+    import json  # noqa: PLC0415
+
+    payload = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    if "utf8_bytes" not in payload:
+        raise ValueError(f"Eval manifest {manifest_path!r} must include 'utf8_bytes'.")
+    utf8_bytes = int(payload["utf8_bytes"])
+    if utf8_bytes <= 0:
+        raise ValueError(f"Eval manifest {manifest_path!r} has non-positive 'utf8_bytes': {utf8_bytes}.")
+    manifest_tokens = None
+    for key in ("tokens", "token_count", "num_tokens"):
+        if key in payload and payload[key] is not None:
+            manifest_tokens = int(payload[key])
+            break
+    return utf8_bytes, manifest_tokens
 
 
 def _run_dry_run(loops_list: list[int]) -> int:
@@ -181,12 +223,13 @@ def main(argv: list[str] | None = None) -> int:
     if not args.checkpoint:
         raise ValueError("--checkpoint is required unless --dry-run is set.")
 
+    utf8_bytes, manifest_token_count = _load_eval_manifest(args.eval_manifest)
     configure_preimport_tpu_compile_cache(args.compile_cache_dir)
 
     import torch
     from trainlm.data import PackedBinDataset
     from trainlm.model import LaughLMLoopForCausalLM
-    from scripts.laughlm.common import VOCAB_SIZE, detect_accelerator_kind
+    from scripts.laughlm.common import detect_accelerator_kind
 
     accel = detect_accelerator_kind()
     if accel == "tpu":
@@ -215,7 +258,7 @@ def main(argv: list[str] | None = None) -> int:
         batches = []
         for idx, batch in enumerate(loader):
             batches.append(batch)
-            if idx + 1 >= args.max_eval_batches:
+            if args.max_eval_batches > 0 and idx + 1 >= args.max_eval_batches:
                 break
     elif args.repo_id:
         ds = PackedBinDataset.from_hub(
@@ -230,11 +273,12 @@ def main(argv: list[str] | None = None) -> int:
         batches = []
         for idx, batch in enumerate(loader):
             batches.append(batch)
-            if idx + 1 >= args.max_eval_batches:
+            if args.max_eval_batches > 0 and idx + 1 >= args.max_eval_batches:
                 break
     else:
         gen = torch.Generator().manual_seed(123)
-        rows = args.batch_size * max(1, args.max_eval_batches)
+        num_synth_batches = args.max_eval_batches if args.max_eval_batches > 0 else 4
+        rows = args.batch_size * num_synth_batches
         ids = torch.randint(0, int(model.config.vocab_size), (rows, args.seq_len), generator=gen)
         batches = [
             {
@@ -244,12 +288,19 @@ def main(argv: list[str] | None = None) -> int:
             for i in range(0, rows, args.batch_size)
         ]
 
-    del VOCAB_SIZE
-    rows = _evaluate_loop_depths(model, batches, loops_list=loops_list, device=device)
+    rows = _evaluate_loop_depths(
+        model,
+        batches,
+        loops_list=loops_list,
+        device=device,
+        utf8_bytes=utf8_bytes,
+        manifest_token_count=manifest_token_count,
+    )
     print(f"=== LaughLM-Loop Depth Scaling ({args.checkpoint}, seq={args.seq_len}, bs={args.batch_size}) ===")
     for row in rows:
+        bpb_str = f" | bpb={row['bpb']:.4f}" if "bpb" in row else ""
         print(
-            f"  R={int(row['loops']):2d} | loss={row['loss']:.4f} | "
+            f"  R={int(row['loops']):2d} | loss={row['loss']:.4f}{bpb_str} | "
             f"ppl={row['ppl']:.2f} | {row['tokens_per_second']:8.1f} tok/s",
             flush=True,
         )
@@ -263,6 +314,8 @@ def main(argv: list[str] | None = None) -> int:
             "seq_len": args.seq_len,
             "batch_size": args.batch_size,
             "shard_range": list(args.shard_range) if args.shard_range is not None else None,
+            "utf8_bytes": utf8_bytes,
+            "manifest_token_count": manifest_token_count,
             "results": rows,
         }
         out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

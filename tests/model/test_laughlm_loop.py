@@ -393,3 +393,107 @@ def test_value_residual_qk_norm_and_output_gate_grads_and_compile():
     assert m_no_pre.model.core_layers[0].self_attn.value_residual_logit.grad is not None
 
 
+def test_laughlm_nano_31m_and_micro_44m_presets_and_head_dim_override() -> None:
+    nano_cfg = LaughLMLoopConfig.laughlm_nano_31m(use_pallas_recurrent_norm=False)
+    assert nano_cfg.vocab_size == 8192
+    assert nano_cfg.hidden_size == 768
+    assert nano_cfg.intermediate_size == 2048
+    assert nano_cfg.num_attention_heads == 6
+    assert nano_cfg.num_key_value_heads == 1
+    assert nano_cfg.head_dim == 128
+    assert nano_cfg.bos_token_id == 1
+    assert nano_cfg.eos_token_id == 0
+    assert nano_cfg.pad_token_id == 2
+    assert nano_cfg.num_prelude_layers == 1
+    assert nano_cfg.num_core_layers == 2
+    assert nano_cfg.num_coda_layers == 1
+    assert nano_cfg.num_loop_iterations == 8
+    assert nano_cfg.truncated_bptt_steps == 8
+    assert nano_cfg.effective_num_layers() == 18
+
+    nano_model = LaughLMLoopForCausalLM(nano_cfg)
+    nano_params = sum(p.numel() for p in nano_model.parameters())
+    assert nano_params == 30_679_296
+
+    micro_cfg = LaughLMLoopConfig.laughlm_micro_44m(use_pallas_recurrent_norm=False)
+    assert micro_cfg.vocab_size == 8192
+    assert micro_cfg.hidden_size == 1024
+    assert micro_cfg.intermediate_size == 2048
+    assert micro_cfg.num_attention_heads == 8
+    assert micro_cfg.num_key_value_heads == 1
+    assert micro_cfg.head_dim == 128
+    assert micro_cfg.truncated_bptt_steps == 8
+    assert micro_cfg.effective_num_layers() == 18
+
+    micro_model = LaughLMLoopForCausalLM(micro_cfg)
+    micro_params = sum(p.numel() for p in micro_model.parameters())
+    assert micro_params == 43_002_880
+
+    nano_256 = LaughLMLoopConfig.laughlm_nano_31m(head_dim=256, use_pallas_recurrent_norm=False)
+    assert (nano_256.num_attention_heads, nano_256.head_dim) == (3, 256)
+    micro_256 = LaughLMLoopConfig.laughlm_micro_44m(head_dim=256, use_pallas_recurrent_norm=False)
+    assert (micro_256.num_attention_heads, micro_256.head_dim) == (4, 256)
+
+    baseline_cfg = LaughLMLoopConfig.laughlm_loop_135m(use_pallas_recurrent_norm=False)
+    assert baseline_cfg.use_fused_projections is False
+    assert baseline_cfg.mtp_num_heads == 0
+
+
+def test_laughlm_fused_projections_and_mtp_forward_backward_compile() -> None:
+    from trainlm.optimization.inspection import inspect_dense_causal_lm
+    from trainlm.optimization.torchtpu_kernels import apply_torchtpu_kernel_plan
+
+    cfg = _tiny_loop_config(
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=256,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        num_prelude_layers=1,
+        num_core_layers=1,
+        num_coda_layers=1,
+        num_loop_iterations=2,
+        train_min_loops=2,
+        train_max_loops=2,
+        deep_init_scale=True,
+        pack_doc_boundary_mask=True,
+        doc_boundary_eos_token_id=0,
+        eos_token_id=0,
+        use_value_residual=True,
+        use_qk_norm=True,
+        use_attn_output_gate=True,
+        use_fused_projections=True,
+        mtp_num_heads=1,
+        mtp_loss_weight=0.2,
+    )
+    model = LaughLMLoopForCausalLM(cfg)
+    attn0 = model.model.core_layers[0].self_attn
+    mlp0 = model.model.core_layers[0].mlp
+    assert attn0.qkv_proj is not None
+    assert attn0.q_proj is None
+    assert attn0.k_proj is None
+    assert attn0.v_proj is None
+    assert mlp0.gate_up_proj is not None
+    assert mlp0.gate_proj is None
+    assert mlp0.up_proj is None
+    assert hasattr(model, "mtp_proj")
+    assert hasattr(model, "mtp_norm")
+
+    inspection = inspect_dense_causal_lm(model)
+    assert inspection.projections.kind == "packed_qkv"
+    plan_report = apply_torchtpu_kernel_plan(model, pack_mlp=True)
+    assert plan_report.packed_mlp_paths == ()
+
+    x = torch.randint(1, 64, (2, 16), dtype=torch.long)
+    x[:, 7] = 0
+    compiled = torch.compile(model, backend="eager", fullgraph=True)
+    out = compiled(input_ids=x, labels=x)
+    assert out.loss is not None
+    out.loss.backward()
+    assert attn0.qkv_proj.weight.grad is not None
+    assert mlp0.gate_up_proj.weight.grad is not None
+    assert model.mtp_proj.weight.grad is not None
+    assert model.mtp_norm.weight.grad is not None
+
+
+

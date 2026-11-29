@@ -187,24 +187,40 @@ class TrainLMAttention(nn.Module):
             self.num_key_value_heads
             * self.head_dim
         )
-
-        self.q_proj = nn.Linear(
-            self.hidden_size,
-            q_proj_size,
-            bias=config.attention_bias,
+        self._q_proj_size = q_proj_size
+        self._kv_proj_size = kv_proj_size
+        self.use_fused_projections = bool(
+            getattr(config, "use_fused_projections", False)
         )
 
-        self.k_proj = nn.Linear(
-            self.hidden_size,
-            kv_proj_size,
-            bias=config.attention_bias,
-        )
+        if self.use_fused_projections:
+            self.q_proj: nn.Linear | None = None
+            self.k_proj: nn.Linear | None = None
+            self.v_proj: nn.Linear | None = None
+            self.qkv_proj: nn.Linear | None = nn.Linear(
+                self.hidden_size,
+                q_proj_size + 2 * kv_proj_size,
+                bias=config.attention_bias,
+            )
+        else:
+            self.qkv_proj = None
+            self.q_proj = nn.Linear(
+                self.hidden_size,
+                q_proj_size,
+                bias=config.attention_bias,
+            )
 
-        self.v_proj = nn.Linear(
-            self.hidden_size,
-            kv_proj_size,
-            bias=config.attention_bias,
-        )
+            self.k_proj = nn.Linear(
+                self.hidden_size,
+                kv_proj_size,
+                bias=config.attention_bias,
+            )
+
+            self.v_proj = nn.Linear(
+                self.hidden_size,
+                kv_proj_size,
+                bias=config.attention_bias,
+            )
 
         self.o_proj = nn.Linear(
             q_proj_size,
@@ -288,20 +304,33 @@ class TrainLMAttention(nn.Module):
             hidden_states.shape
         )
 
-        query_states = self.q_proj(
-            hidden_states,
-        )
-        _assert_finite(query_states, "attention.q_proj")
+        if self.qkv_proj is not None:
+            qkv = self.qkv_proj(hidden_states)
+            _assert_finite(qkv, "attention.qkv_proj")
+            query_states, key_states, value_states = qkv.split(
+                (self._q_proj_size, self._kv_proj_size, self._kv_proj_size),
+                dim=-1,
+            )
+        else:
+            assert (
+                self.q_proj is not None
+                and self.k_proj is not None
+                and self.v_proj is not None
+            )
+            query_states = self.q_proj(
+                hidden_states,
+            )
+            _assert_finite(query_states, "attention.q_proj")
 
-        key_states = self.k_proj(
-            hidden_states,
-        )
-        _assert_finite(key_states, "attention.k_proj")
+            key_states = self.k_proj(
+                hidden_states,
+            )
+            _assert_finite(key_states, "attention.k_proj")
 
-        value_states = self.v_proj(
-            hidden_states,
-        )
-        _assert_finite(value_states, "attention.v_proj")
+            value_states = self.v_proj(
+                hidden_states,
+            )
+            _assert_finite(value_states, "attention.v_proj")
 
         query_states = query_states.view(
             batch_size,

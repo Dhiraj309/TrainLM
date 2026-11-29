@@ -40,6 +40,18 @@ LOOP_PRESETS: dict[str, dict[str, int | bool]] = {
         "save_steps": 2000,
         "use_pallas_recurrent_norm": True,
     },
+    "nano-31m": {
+        "seq_len": 2048,
+        "max_tokens": 1_000_000_000,
+        "save_steps": 500,
+        "use_pallas_recurrent_norm": True,
+    },
+    "micro-44m": {
+        "seq_len": 2048,
+        "max_tokens": 1_000_000_000,
+        "save_steps": 500,
+        "use_pallas_recurrent_norm": True,
+    },
 }
 
 
@@ -108,6 +120,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Apply a validated LaughLM-Loop preset (defaults --arch to laughlm_loop).",
     )
     parser.add_argument(
+        "--nano-31m",
+        action="store_true",
+        help="Shorthand for --loop-preset nano-31m (TPU v6e roofline ~30.7M, 8K vocab).",
+    )
+    parser.add_argument(
+        "--micro-44m",
+        action="store_true",
+        help="Shorthand for --loop-preset micro-44m (TPU v6e roofline ~43.0M, 8K vocab).",
+    )
+    parser.add_argument(
+        "--head-dim",
+        type=int,
+        default=None,
+        choices=(128, 256),
+        help="Optional attention head_dim override (128 or 256 for v6e MXU).",
+    )
+    parser.add_argument(
+        "--vocab-size",
+        type=int,
+        default=None,
+        help="Optional vocab_size override (e.g. 8192 vs 49152 tokenizer ablations).",
+    )
+    parser.add_argument(
         "--no-pallas-recurrent-norm",
         action="store_true",
         help="Disable custom Pallas recurrent_inject_rmsnorm kernel for ablations.",
@@ -139,6 +174,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Enable opt-in per-head sigmoid attention output gate before o_proj.",
     )
     parser.add_argument(
+        "--fused-projections",
+        dest="use_fused_projections",
+        action="store_true",
+        help="Use opt-in fused qkv_proj and gate_up_proj linear projections.",
+    )
+    parser.add_argument(
+        "--mtp-num-heads",
+        type=int,
+        default=0,
+        choices=(0, 1),
+        help="Enable t+2 auxiliary Multi-Token Prediction head when set to 1.",
+    )
+    parser.add_argument(
+        "--mtp-loss-weight",
+        type=float,
+        default=0.2,
+        help="Loss weight for t+2 MTP auxiliary head (default: 0.2).",
+    )
+    parser.add_argument(
         "--loop-depth-schedule",
         default=None,
         help="Optional comma-separated host-side loop cycle (e.g. '2,4,4,6').",
@@ -162,6 +216,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", default=None)
 
     ns = parser.parse_args(argv)
+    if ns.nano_31m and ns.micro_44m:
+        raise ValueError("Cannot pass both --nano-31m and --micro-44m.")
+    if ns.nano_31m:
+        ns.loop_preset = "nano-31m"
+    elif ns.micro_44m:
+        ns.loop_preset = "micro-44m"
     preset = LOOP_PRESETS.get(ns.loop_preset) if ns.loop_preset else None
     if ns.arch is None:
         ns.arch = "laughlm_loop" if ns.loop_preset is not None else "dense"
@@ -236,17 +296,19 @@ def main(argv: list[str] | None = None) -> int:
     from trainlm import TrainLMTrainer, TrainLMTrainingArguments
 
     if args.dry_run:
-        ds = make_synthetic_dataset(8, 64, vocab_size=VOCAB_SIZE)
         with tempfile.TemporaryDirectory() as tmp:
             if args.arch == "laughlm_loop":
                 from trainlm.config import LaughLMLoopConfig
                 from trainlm.model import LaughLMLoopForCausalLM
 
+                dry_vocab = int(args.vocab_size) if args.vocab_size is not None else (
+                    8192 if args.loop_preset in {"nano-31m", "micro-44m"} else VOCAB_SIZE
+                )
                 cfg = LaughLMLoopConfig.laughlm_loop_135m(
-                    vocab_size=VOCAB_SIZE,
-                    hidden_size=128,
+                    vocab_size=dry_vocab,
+                    hidden_size=128 if args.head_dim is None else max(128, int(args.head_dim)),
                     intermediate_size=256,
-                    num_attention_heads=2,
+                    num_attention_heads=1 if args.head_dim == 256 else 2,
                     num_key_value_heads=1,
                     num_prelude_layers=1,
                     num_core_layers=1,
@@ -259,10 +321,14 @@ def main(argv: list[str] | None = None) -> int:
                     use_value_residual=args.use_value_residual,
                     use_qk_norm=args.use_qk_norm,
                     use_attn_output_gate=args.use_attn_output_gate,
+                    use_fused_projections=args.use_fused_projections,
+                    mtp_num_heads=args.mtp_num_heads,
+                    mtp_loss_weight=args.mtp_loss_weight,
                 )
                 model = LaughLMLoopForCausalLM(cfg)
             else:
                 model = load_or_init_135m_model(max_position_embeddings=64)
+            ds = make_synthetic_dataset(8, 64, vocab_size=int(model.config.vocab_size))
             t_args = TrainLMTrainingArguments(
                 output_dir=tmp,
                 accelerator="cpu",
@@ -311,7 +377,34 @@ def main(argv: list[str] | None = None) -> int:
     remat = resolve_loss_rematerialization(args.loss_rematerialization, accel_kind=accel_kind)
     optim_name = resolve_optim(accel_kind)
     chunk_size = resolve_logits_chunk_size(args.logits_chunk_size, accel_kind=accel_kind)
-    tokenizer = load_tokenizer(args.tokenizer_id)
+    if args.arch == "laughlm_loop":
+        model = load_or_init_loop_135m_model(
+            preset_name=args.loop_preset,
+            max_position_embeddings=max(4096, args.seq_len),
+            use_pallas_recurrent_norm=args.use_pallas_recurrent_norm,
+            deep_init_scale=args.deep_init_scale,
+            loop_depth_schedule=args.loop_depth_schedule,
+            pack_doc_boundary_mask=args.pack_doc_boundary_mask,
+            use_value_residual=args.use_value_residual,
+            use_qk_norm=args.use_qk_norm,
+            use_attn_output_gate=args.use_attn_output_gate,
+            use_fused_projections=args.use_fused_projections,
+            mtp_num_heads=args.mtp_num_heads,
+            mtp_loss_weight=args.mtp_loss_weight,
+            head_dim=args.head_dim,
+            vocab_size=args.vocab_size,
+        )
+    else:
+        model = load_or_init_135m_model(max_position_embeddings=max(4096, args.seq_len))
+    model_vocab = int(getattr(model.config, "vocab_size", VOCAB_SIZE))
+    model_eos = int(getattr(model.config, "eos_token_id", 0))
+    model_bos = getattr(model.config, "bos_token_id", None)
+    tokenizer = load_tokenizer(
+        args.tokenizer_id,
+        expected_vocab_size=model_vocab,
+        expected_eos_token_id=model_eos,
+        expected_bos_token_id=int(model_bos) if model_bos is not None else None,
+    )
     shard_kwargs: dict[str, object] = {}
     if args.shard_range is not None:
         shard_kwargs["shard_range"] = args.shard_range
@@ -323,7 +416,7 @@ def main(argv: list[str] | None = None) -> int:
             cache_dir=args.cache_dir,
             sequence_length=args.seq_len,
             header_bytes=0,
-            vocab_size=VOCAB_SIZE,
+            vocab_size=model_vocab,
             rank=rank,
             world_size=world_size,
             **shard_kwargs,
@@ -334,24 +427,11 @@ def main(argv: list[str] | None = None) -> int:
             subfolder=args.subfolder,
             sequence_length=args.seq_len,
             header_bytes=0,
-            vocab_size=VOCAB_SIZE,
+            vocab_size=model_vocab,
             rank=rank,
             world_size=world_size,
             **shard_kwargs,
         )
-    if args.arch == "laughlm_loop":
-        model = load_or_init_loop_135m_model(
-            max_position_embeddings=max(4096, args.seq_len),
-            use_pallas_recurrent_norm=args.use_pallas_recurrent_norm,
-            deep_init_scale=args.deep_init_scale,
-            loop_depth_schedule=args.loop_depth_schedule,
-            pack_doc_boundary_mask=args.pack_doc_boundary_mask,
-            use_value_residual=args.use_value_residual,
-            use_qk_norm=args.use_qk_norm,
-            use_attn_output_gate=args.use_attn_output_gate,
-        )
-    else:
-        model = load_or_init_135m_model(max_position_embeddings=max(4096, args.seq_len))
     t_args = build_training_arguments(
         args,
         accel_kind=accel_kind,

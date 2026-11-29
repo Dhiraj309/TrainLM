@@ -1,5 +1,34 @@
 # TrainLM implementation context
 
+**`TPU v6e`-Roofline Presets, Opt-In Fused Projections, `head_dim=256` Splash Guard, Full-Stack `t+2` MTP, and Exact BPB Eval (2026-11-28):**
+on branch `feat/04-v6e-tiny-presets-fused-proj-mtp-bpb` (from merged `main`
+`b9fb80f`): (1) added `LaughLMLoopConfig.laughlm_nano_31m()` (`vocab=8192`,
+`hidden=768`, `ff=2048`, `6` heads/`1` KV head/`head_dim=128` or overridable
+`3` heads/`head_dim=256`, `1+2×8+1` effective layers, `truncated_bptt_steps=8`,
+`bos=1/eos=0/pad=2`, `30,679,296` params) and `laughlm_micro_44m()` (`hidden=1024`,
+`8` heads/`head_dim=128` or `4` heads/`head_dim=256`, `43,002,880` params) in
+`src/trainlm/config/configuration_trainlm.py`, plus removed hardcoded `49152`
+vocab overrides in `scripts/laughlm/common.py`, `stage1_base_30b.py`, and
+`stage2_anneal_5b.py` (`--nano-31m`, `--micro-44m`, `--head-dim`, `--vocab-size`);
+(2) added opt-in `use_fused_projections=False` (`qkv_proj` in `attention.py`,
+`gate_up_proj` in `mlp.py`, `packed_qkv` detection in `inspection.py`, skip guard
+in `torchtpu_kernels.py`, keeping `o_proj`/`down_proj` separate for
+`deep_init_scale`); (3) capped Splash Attention `block_size <= 256` when
+`head_dim >= 256` in `api.py` and `splash_attention.py`, added `block_size=128`
+VMEM retry, and added a one-shot `RuntimeWarning` before TPU SDPA fallback;
+(4) added `mtp_num_heads=0` / `mtp_loss_weight=0.2` (`mtp_proj` + `mtp_norm` on
+`TrainLMForCausalLM` and `LaughLMLoopForCausalLM`, shared `build_mtp_targets` +
+`chunked_linear_aligned_cross_entropy` in `src/trainlm/tasks/chunked_loss.py`,
+wired into both `forward()` and `CausalLMTask.training_step_prepared()`, plus
+non-looped FLOP accounting in `mfu.py`/`performance.py`); (5) added
+`--eval-manifest` (`utf8_bytes`) exact `bpb` calculation and `--max-eval-batches -1`
+full-shard evaluation in `scripts/laughlm/eval_loop_scaling.py`; and (6) added
+`V=8192` `laughlm-nano-31m` & `laughlm-micro-44m` (`bs=16/32`, `head_dim=128/256`,
+fused projections) runs to `notebooks/TrainLM_v5e1_MFU_Benchmark.ipynb`. Local
+validation covers `compileall` and pure-Python contract tests (`torch`-free VM);
+full CPU PyTorch suite runs on GitHub Actions CI, and live TPU `v5e-1`/`v6e-8`
+execution remains owner-run.
+
 **TPU Benchmark & LaughLM Pilot Notebooks Updated for PR #202 + PR #203 (2026-11-28):**
 on branch `feat/03-update-tpu-notebooks-pr202-pr203` (from merged `main`
 `694d3dc`): (1) updated `notebooks/TrainLM_v5e1_MFU_Benchmark.ipynb` to target

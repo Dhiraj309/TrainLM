@@ -16,8 +16,9 @@ class TrainLMSwiGLU(nn.Module):
         down_proj(silu(gate_proj(x)) * up_proj(x))
     """
 
-    gate_proj: nn.Linear
-    up_proj: nn.Linear
+    gate_proj: nn.Linear | None
+    up_proj: nn.Linear | None
+    gate_up_proj: nn.Linear | None
     down_proj: nn.Linear
 
     def __init__(
@@ -28,18 +29,31 @@ class TrainLMSwiGLU(nn.Module):
 
         self.hidden_size = config.hidden_size
         self.intermediate_size = config.intermediate_size
-
-        self.gate_proj = nn.Linear(
-            self.hidden_size,
-            self.intermediate_size,
-            bias=config.mlp_bias,
+        self.use_fused_projections = bool(
+            getattr(config, "use_fused_projections", False)
         )
 
-        self.up_proj = nn.Linear(
-            self.hidden_size,
-            self.intermediate_size,
-            bias=config.mlp_bias,
-        )
+        if self.use_fused_projections:
+            self.gate_proj = None
+            self.up_proj = None
+            self.gate_up_proj = nn.Linear(
+                self.hidden_size,
+                2 * self.intermediate_size,
+                bias=config.mlp_bias,
+            )
+        else:
+            self.gate_up_proj = None
+            self.gate_proj = nn.Linear(
+                self.hidden_size,
+                self.intermediate_size,
+                bias=config.mlp_bias,
+            )
+
+            self.up_proj = nn.Linear(
+                self.hidden_size,
+                self.intermediate_size,
+                bias=config.mlp_bias,
+            )
 
         self.down_proj = nn.Linear(
             self.intermediate_size,
@@ -67,15 +81,20 @@ class TrainLMSwiGLU(nn.Module):
                 (batch_size, sequence_length, hidden_size)
         """
 
-        gate = F.silu(
-            self.gate_proj(hidden_states)
-        )
+        if self.gate_up_proj is not None:
+            gate, up = self.gate_up_proj(hidden_states).chunk(2, dim=-1)
+            hidden_states = F.silu(gate) * up
+        else:
+            assert self.gate_proj is not None and self.up_proj is not None
+            gate = F.silu(
+                self.gate_proj(hidden_states)
+            )
 
-        up = self.up_proj(
-            hidden_states
-        )
+            up = self.up_proj(
+                hidden_states
+            )
 
-        hidden_states = gate * up
+            hidden_states = gate * up
 
         hidden_states = self.down_proj(
             hidden_states

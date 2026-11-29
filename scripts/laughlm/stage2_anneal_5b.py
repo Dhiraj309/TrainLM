@@ -82,6 +82,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Enable opt-in per-head sigmoid attention output gate before o_proj.",
     )
+    parser.add_argument(
+        "--vocab-size",
+        type=int,
+        default=None,
+        help="Optional fallback vocab size when initializing without a checkpoint.",
+    )
+    parser.add_argument(
+        "--fused-projections",
+        dest="use_fused_projections",
+        action="store_true",
+        help="Enable opt-in native fused QKV and GateUp projections.",
+    )
+    parser.add_argument(
+        "--mtp-num-heads",
+        type=int,
+        default=None,
+        help="Optional override for Multi-Token Prediction (t+2) auxiliary head count.",
+    )
+    parser.add_argument(
+        "--mtp-loss-weight",
+        type=float,
+        default=0.2,
+        help="Loss weight applied to auxiliary MTP cross-entropy (default: 0.2).",
+    )
     parser.add_argument("--loop-depth-schedule", default=None)
     parser.add_argument("--resume", default=None, help="Stage 2 checkpoint path or 'latest'.")
     parser.add_argument("--dry-run", action="store_true", help="Run a 2-step CPU/synthetic preflight check.")
@@ -143,7 +167,8 @@ def main(argv: list[str] | None = None) -> int:
     from trainlm import TrainLMTrainer, TrainLMTrainingArguments
 
     if args.dry_run:
-        ds = make_synthetic_dataset(8, 128, vocab_size=VOCAB_SIZE)
+        dry_vocab = int(args.vocab_size) if args.vocab_size is not None else VOCAB_SIZE
+        ds = make_synthetic_dataset(8, 128, vocab_size=dry_vocab)
         with tempfile.TemporaryDirectory() as tmp:
             init_arg = None if args.init_checkpoint == "synthetic" else args.init_checkpoint
             if init_arg is None and any(
@@ -152,13 +177,16 @@ def main(argv: list[str] | None = None) -> int:
                     args.use_value_residual,
                     args.use_qk_norm,
                     args.use_attn_output_gate,
+                    args.use_fused_projections,
+                    bool(args.mtp_num_heads),
+                    args.vocab_size is not None,
                 )
             ):
                 from trainlm.config import LaughLMLoopConfig
                 from trainlm.model import LaughLMLoopForCausalLM
 
                 cfg = LaughLMLoopConfig.laughlm_loop_135m(
-                    vocab_size=VOCAB_SIZE,
+                    vocab_size=dry_vocab,
                     hidden_size=128,
                     intermediate_size=256,
                     num_attention_heads=2,
@@ -174,6 +202,9 @@ def main(argv: list[str] | None = None) -> int:
                     use_value_residual=args.use_value_residual,
                     use_qk_norm=args.use_qk_norm,
                     use_attn_output_gate=args.use_attn_output_gate,
+                    use_fused_projections=args.use_fused_projections,
+                    mtp_num_heads=int(args.mtp_num_heads or 0),
+                    mtp_loss_weight=args.mtp_loss_weight,
                 )
                 model = LaughLMLoopForCausalLM(cfg)
             else:
@@ -223,7 +254,27 @@ def main(argv: list[str] | None = None) -> int:
     remat = resolve_loss_rematerialization(args.loss_rematerialization, accel_kind=accel_kind)
     optim_name = resolve_optim(accel_kind)
     chunk_size = resolve_logits_chunk_size(args.logits_chunk_size, accel_kind=accel_kind)
-    tokenizer = load_tokenizer(args.tokenizer_id)
+    model = load_or_init_135m_model(
+        init_checkpoint=args.init_checkpoint,
+        max_position_embeddings=args.seq_len,
+        rope_theta=args.rope_theta,
+    )
+    if args.pack_doc_boundary_mask:
+        model.config.pack_doc_boundary_mask = True
+    if args.mtp_num_heads is not None and int(args.mtp_num_heads) != int(getattr(model.config, "mtp_num_heads", 0)):
+        raise ValueError(
+            "Cannot change mtp_num_heads on an existing Stage 2 checkpoint; "
+            f"checkpoint has mtp_num_heads={getattr(model.config, 'mtp_num_heads', 0)}."
+        )
+    model_vocab_size = int(model.config.vocab_size)
+    model_eos_id = getattr(model.config, "eos_token_id", None)
+    model_bos_id = getattr(model.config, "bos_token_id", None)
+    tokenizer = load_tokenizer(
+        args.tokenizer_id,
+        expected_vocab_size=model_vocab_size,
+        expected_eos_token_id=model_eos_id,
+        expected_bos_token_id=model_bos_id,
+    )
     shard_kwargs: dict[str, object] = {}
     if args.shard_range is not None:
         shard_kwargs["shard_range"] = args.shard_range
@@ -235,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
             cache_dir=args.cache_dir,
             sequence_length=args.seq_len,
             header_bytes=0,
-            vocab_size=VOCAB_SIZE,
+            vocab_size=model_vocab_size,
             **shard_kwargs,
         )
     else:
@@ -244,16 +295,9 @@ def main(argv: list[str] | None = None) -> int:
             subfolder=args.subfolder,
             sequence_length=args.seq_len,
             header_bytes=0,
-            vocab_size=VOCAB_SIZE,
+            vocab_size=model_vocab_size,
             **shard_kwargs,
         )
-    model = load_or_init_135m_model(
-        init_checkpoint=args.init_checkpoint,
-        max_position_embeddings=args.seq_len,
-        rope_theta=args.rope_theta,
-    )
-    if args.pack_doc_boundary_mask:
-        model.config.pack_doc_boundary_mask = True
     t_args = build_training_arguments(
         args,
         accel_kind=accel_kind,

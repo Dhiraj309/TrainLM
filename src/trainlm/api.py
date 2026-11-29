@@ -1910,6 +1910,15 @@ class TrainLMTrainer:
             splash_block = 256
         else:
             splash_block = 128
+        model_cfg = getattr(self.model, "config", None)
+        hidden_hint = int(getattr(model_cfg, "hidden_size", 0) or 0)
+        heads_hint = int(getattr(model_cfg, "num_attention_heads", 0) or 0)
+        head_dim_hint = int(
+            getattr(model_cfg, "head_dim", 0)
+            or (hidden_hint // heads_hint if hidden_hint > 0 and heads_hint > 0 else 128)
+        )
+        if head_dim_hint >= 256:
+            splash_block = min(splash_block, 256)
         if attn_choice == "splash":
             kernel = probe_torchtpu_splash_kernel()
             if kernel is None:

@@ -1,5 +1,25 @@
 # TrainLM Roadmap
 
+**`TPU v6e`-Roofline Presets (`laughlm_nano_31m`, `laughlm_micro_44m`), Fused Projections, `head_dim=256` Splash Support, Full-Stack `t+2` MTP, and Exact BPB Eval (2026-11-28):**
+on branch `feat/04-v6e-tiny-presets-fused-proj-mtp-bpb` (from merged `main`
+`b9fb80f`): added `LaughLMLoopConfig.laughlm_nano_31m()` (~30.7M stored params,
+`V=8192`, `hidden=768`, `ff=2048`, `1+2×8+1` eff layers, `bptt=8`) and
+`LaughLMLoopConfig.laughlm_micro_44m()` (~43.0M stored params, `hidden=1024`),
+with `head_dim=128/256` overrides and CLI presets `--nano-31m`/`--micro-44m`;
+added opt-in `use_fused_projections` (`qkv_proj` + `gate_up_proj`, preserving
+separate `o_proj`/`down_proj` for `deep_init_scale`); guarded `head_dim >= 256`
+Splash Attention VMEM block size (`<= 256`, retrying `128` and emitting a
+one-shot `RuntimeWarning` before SDPA fallback); wired `t+2` Multi-Token
+Prediction (`mtp_num_heads=1`, `mtp_loss_weight=0.2`) across `forward()`,
+`CausalLMTask.training_step_prepared()` (`chunked_linear`), doc-boundary `t+2`
+masking, and non-looped FLOP accounting; added exact `--eval-manifest`
+Bits-Per-Byte (`bpb`) + `--max-eval-batches -1` full-shard coverage to
+`scripts/laughlm/eval_loop_scaling.py`; and added `V=8192` (`bs=16/32`,
+`head_dim=128/256`, fused projections) runs to `notebooks/TrainLM_v5e1_MFU_Benchmark.ipynb`.
+Verified locally via `compileall` and `tests/contracts/` (no local PyTorch/TPU);
+CPU PyTorch suite runs on GitHub Actions CI, and TPU `v5e-1`/`v6e-8` hardware
+validation remains owner-run.
+
 **TPU Benchmark & LaughLM Pilot Notebooks Updated for PR #202 + PR #203 (2026-11-28):**
 on branch `feat/03-update-tpu-notebooks-pr202-pr203` (from merged `main`
 `694d3dc`): updated `notebooks/TrainLM_v5e1_MFU_Benchmark.ipynb` (`BRANCH="main"`,

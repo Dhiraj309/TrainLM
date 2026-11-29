@@ -163,15 +163,20 @@ def inspect_dense_causal_lm(
     )
 
     module_names = {name.rsplit(".", 1)[-1] for name, _ in model.named_modules()}
-    projections = (
-        ComponentCapability(
+    if {"q_proj", "k_proj", "v_proj"} <= module_names:
+        projections = ComponentCapability(
             status="known",
             kind="separate_qkv",
             evidence=("q_proj/k_proj/v_proj modules",),
         )
-        if {"q_proj", "k_proj", "v_proj"} <= module_names
-        else _unknown("Projection layout is not exposed as separate Q/K/V modules.")
-    )
+    elif "qkv_proj" in module_names:
+        projections = ComponentCapability(
+            status="known",
+            kind="packed_qkv",
+            evidence=("qkv_proj module",),
+        )
+    else:
+        projections = _unknown("Projection layout is not exposed as separate Q/K/V modules.")
 
     input_embedding = getattr(model, "get_input_embeddings", lambda: None)()
     output_embedding = getattr(model, "get_output_embeddings", lambda: None)()
