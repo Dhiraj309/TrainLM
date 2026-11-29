@@ -481,8 +481,8 @@ def test_laughlm_fused_projections_and_mtp_forward_backward_compile() -> None:
 
     inspection = inspect_dense_causal_lm(model)
     assert inspection.projections.kind == "packed_qkv"
-    plan_report = apply_torchtpu_kernel_plan(model, enable_fused_projections=True, enable_fused_rms_norm=False)
-    assert len(plan_report.fused_projections) == 0
+    plan_report = apply_torchtpu_kernel_plan(model, pack_mlp=True)
+    assert plan_report.packed_mlp_paths == ()
 
     x = torch.randint(1, 64, (2, 16), dtype=torch.long)
     x[:, 7] = 0
