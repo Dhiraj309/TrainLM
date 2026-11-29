@@ -244,7 +244,7 @@ def test_loop_model_reuses_flex_attention_block_mask_across_layers(monkeypatch) 
         num_prelude_layers=1,
         num_core_layers=1,
         num_coda_layers=1,
-        num_loops=3,
+        num_loop_iterations=3,
         truncated_bptt_steps=3,
         num_attention_heads=2,
         num_key_value_heads=1,
