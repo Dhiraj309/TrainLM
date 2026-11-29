@@ -249,7 +249,7 @@ def test_loop_model_reuses_flex_attention_block_mask_across_layers(monkeypatch) 
         num_attention_heads=2,
         num_key_value_heads=1,
         head_dim=64,
-        doc_boundary_mask=True,
+        pack_doc_boundary_mask=True,
         eos_token_id=0,
         tie_word_embeddings=True,
     )
