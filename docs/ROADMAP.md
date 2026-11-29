@@ -1,5 +1,17 @@
 # TrainLM Roadmap
 
+**LaughLM-Nano-31M (`V=8,192`) End-User `TPU v5e-1` Training & `BPB` Evaluation Notebook (2026-11-28):**
+on branch `feat/nano-31m-v5e1-training-notebook` (from merged `main` `9f0266c`):
+added [`notebooks/TrainLM_LaughLM_Nano_31M_v5e1.ipynb`](../notebooks/TrainLM_LaughLM_Nano_31M_v5e1.ipynb)
+(7-cell Run-All Colab/Jupyter notebook for `TPU v5e-1` `16 GiB` HBM with top
+`MODE="smoke"`/`"full"` config, pre-import Tier-3 compile cache, live
+`subprocess.Popen` streaming, 8K tokenizer/manifest verification from
+`Dhiraj45/laughlm-ablation-8k-vs-49k`, `stage1_base_30b.py` `--nano-31m` run,
+held-out `heldout_val_8k.bin` `BPB` eval across `R=1,2,4,6,8`, and optional HF
+upload), cataloged in `notebooks/README.md`, and added contract test
+`tests/contracts/test_nano31m_v5e1_training_notebook.py`. Verified locally via
+`compileall` and `tests/contracts/`; live `TPU v5e-1` execution remains owner-run.
+
 **`TPU v6e`-Roofline Presets (`laughlm_nano_31m`, `laughlm_micro_44m`), Fused Projections, `head_dim=256` Splash Support, Full-Stack `t+2` MTP, and Exact BPB Eval (2026-11-28):**
 on branch `feat/04-v6e-tiny-presets-fused-proj-mtp-bpb` (from merged `main`
 `b9fb80f`): added `LaughLMLoopConfig.laughlm_nano_31m()` (~30.7M stored params,
