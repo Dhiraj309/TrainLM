@@ -113,3 +113,26 @@ def test_laughlm_loop_tpu_pilot_notebook_contracts():
         assert required in source, f"Missing {required!r} in {pilot_path}"
 
 
+def test_v5e1_mfu_benchmark_notebook_has_v6e_tiny_presets() -> None:
+    notebook_path = Path(__file__).resolve().parents[2] / "notebooks" / "TrainLM_v5e1_MFU_Benchmark.ipynb"
+    notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
+    source = "\n".join("".join(cell["source"]) for cell in notebook["cells"])
+    for required in (
+        "RUN_V6E_TINY_GATE = True",
+        "V6E_TINY_GATE_KEYS",
+        "laughlm-nano-31m-bs16",
+        "laughlm-nano-31m-bs32",
+        "laughlm-nano-31m-hd256-fused-bs32",
+        "laughlm-nano-31m-hd256-fused-mtp-bs32",
+        "laughlm-micro-44m-bs16",
+        "laughlm-micro-44m-bs32",
+        "laughlm-micro-44m-hd256-fused-bs32",
+        "LaughLMLoopConfig.laughlm_nano_31m",
+        "LaughLMLoopConfig.laughlm_micro_44m",
+        "use_fused_projections",
+        "mtp_num_heads",
+    ):
+        assert required in source, f"Missing {required!r} in {notebook_path}"
+
+
+

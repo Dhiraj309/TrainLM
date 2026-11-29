@@ -896,3 +896,62 @@ def test_pallas_splash_jax_segment_ids_interpret_optional() -> None:
     ).squeeze(0)
     torch.testing.assert_close(torch.from_numpy(jax.device_get(out)), ref_out, atol=1e-3, rtol=1e-3)
 
+
+def test_pallas_splash_head_dim_256_block_cap_retry_and_fallback_warning(monkeypatch) -> None:
+    import types
+    import warnings
+    from trainlm.kernels.pallas import splash_attention as sa_mod
+
+    class _FakeTPUTensor(torch.Tensor):
+        @property
+        def device(self):  # type: ignore[override]
+            return types.SimpleNamespace(type="tpu")
+
+    seen_blocks: list[int] = []
+
+    def fake_fwd(q, k, v):
+        del k, v
+        return q.clone(), torch.zeros(q.shape[0], q.shape[1], q.shape[2], dtype=torch.float32)
+
+    def fake_build_ops_retry(*, head_dim, block_size, **kwargs):
+        del head_dim, kwargs
+        seen_blocks.append(int(block_size))
+        if int(block_size) > 128:
+            raise RuntimeError("VMEM allocation exceeded")
+        return ("fake_fwd_256", "fake_bwd_256")
+
+    monkeypatch.setattr(sa_mod, "is_pallas_splash_available", lambda: True)
+    monkeypatch.setattr(sa_mod, "_build_splash_ops", fake_build_ops_retry)
+    monkeypatch.setattr(sa_mod, "_resolve_pallas_op", lambda name: fake_fwd)
+    monkeypatch.setattr(sa_mod, "_WARNED_TPU_FALLBACK", False)
+
+    q = torch.randn(1, 2, 512, 256).as_subclass(_FakeTPUTensor)
+    k = torch.randn(1, 1, 512, 256).as_subclass(_FakeTPUTensor)
+    v = torch.randn(1, 1, 512, 256).as_subclass(_FakeTPUTensor)
+    out = sa_mod.pallas_splash_attention(q, k, v, causal=True, block_size=512)
+    assert out.shape == (1, 512, 2, 256)
+    # Initial head_dim=256 attempt must cap block_size <= 256, then retry with 128 on failure.
+    assert seen_blocks == [256, 128]
+
+    # Persistent failure on TPU emits a one-shot RuntimeWarning before SDPA fallback.
+    monkeypatch.setattr(
+        sa_mod,
+        "_build_splash_ops",
+        lambda **kwargs: (_ for _ in ()).throw(RuntimeError("persistent compile error")),
+    )
+    monkeypatch.setattr(sa_mod, "_WARNED_TPU_FALLBACK", False)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fallback_out = sa_mod.pallas_splash_attention(
+            torch.randn(1, 2, 128, 256).as_subclass(_FakeTPUTensor),
+            torch.randn(1, 1, 128, 256).as_subclass(_FakeTPUTensor),
+            torch.randn(1, 1, 128, 256).as_subclass(_FakeTPUTensor),
+            causal=True,
+            block_size=512,
+        )
+    assert fallback_out.shape == (1, 128, 2, 256)
+    runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert len(runtime_warns) == 1
+    assert "falling back to PyTorch SDPA" in str(runtime_warns[0].message)
+
+

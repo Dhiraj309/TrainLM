@@ -488,3 +488,127 @@ def test_optin_arch_and_doc_boundary_cli_flags():
         )
 
 
+def test_laughlm_scripts_v6e_tiny_and_bpb_cli_contracts(tmp_path: Path) -> None:
+    import json
+    import sys
+
+    scripts_dir = str(Path(__file__).resolve().parents[2])
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+
+    from scripts.laughlm import eval_loop_scaling, stage1_base_30b, stage2_anneal_5b
+
+    s1_nano = stage1_base_30b.parse_args(
+        ["--nano-31m", "--head-dim", "256", "--fused-projections", "--mtp-num-heads", "1", "--mtp-loss-weight", "0.25"]
+    )
+    assert s1_nano.loop_preset == "nano-31m"
+    assert s1_nano.head_dim == 256
+    assert s1_nano.use_fused_projections is True
+    assert s1_nano.mtp_num_heads == 1
+    assert s1_nano.mtp_loss_weight == pytest.approx(0.25)
+
+    s1_micro = stage1_base_30b.parse_args(["--micro-44m", "--vocab-size", "8192"])
+    assert s1_micro.loop_preset == "micro-44m"
+    assert s1_micro.vocab_size == 8192
+
+    s2 = stage2_anneal_5b.parse_args(
+        [
+            "--init-checkpoint",
+            "runs/s1/final_model",
+            "--vocab-size",
+            "8192",
+            "--fused-projections",
+            "--mtp-num-heads",
+            "1",
+            "--mtp-loss-weight",
+            "0.15",
+        ]
+    )
+    assert s2.vocab_size == 8192
+    assert s2.use_fused_projections is True
+    assert s2.mtp_num_heads == 1
+    assert s2.mtp_loss_weight == pytest.approx(0.15)
+
+    manifest_path = tmp_path / "val_manifest.json"
+    manifest_path.write_text(json.dumps({"utf8_bytes": 4096, "tokens": 1024}), encoding="utf-8")
+    ev_args = eval_loop_scaling.parse_args(
+        ["--checkpoint", "ckpt", "--eval-manifest", str(manifest_path), "--max-eval-batches", "-1"]
+    )
+    assert ev_args.eval_manifest == str(manifest_path)
+    assert ev_args.max_eval_batches == -1
+    assert eval_loop_scaling._load_eval_manifest(str(manifest_path)) == (4096, 1024)
+
+
+def test_eval_loop_scaling_exact_bpb_and_full_shard_json(tmp_path: Path) -> None:
+    import json
+    import math
+    import sys
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+
+    scripts_dir = str(Path(__file__).resolve().parents[2])
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+
+    from trainlm.config import LaughLMLoopConfig
+    from trainlm.model import LaughLMLoopForCausalLM
+    from scripts.laughlm import eval_loop_scaling
+
+    cfg = LaughLMLoopConfig.laughlm_nano_31m(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        use_pallas_recurrent_norm=False,
+        max_position_embeddings=32,
+    )
+    model = LaughLMLoopForCausalLM(cfg)
+    gen = torch.Generator().manual_seed(7)
+    ids = torch.randint(0, 64, (2, 16), generator=gen)
+    batches = [{"input_ids": ids[:1], "labels": ids[:1]}, {"input_ids": ids[1:], "labels": ids[1:]}]
+    rows = eval_loop_scaling._evaluate_loop_depths(
+        model,
+        batches,
+        loops_list=[2, 4],
+        device=torch.device("cpu"),
+        utf8_bytes=120,
+        manifest_token_count=30,
+    )
+    assert len(rows) == 2
+    for row in rows:
+        expected_bpb = (row["loss"] * 30.0) / (math.log(2.0) * 120.0)
+        assert row["bpb"] == pytest.approx(expected_bpb, rel=1e-5, abs=1e-5)
+
+    ckpt_dir = tmp_path / "ckpt"
+    model.save_pretrained(ckpt_dir)
+    manifest_path = tmp_path / "eval_manifest.json"
+    manifest_path.write_text(json.dumps({"utf8_bytes": 120, "tokens": 30}), encoding="utf-8")
+    out_json = tmp_path / "eval_loop_scaling.json"
+    rc = eval_loop_scaling.main(
+        [
+            "--checkpoint",
+            str(ckpt_dir),
+            "--seq-len",
+            "16",
+            "--batch-size",
+            "1",
+            "--max-eval-batches",
+            "-1",
+            "--eval-manifest",
+            str(manifest_path),
+            "--loops",
+            "2,4",
+            "--output-json",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["utf8_bytes"] == 120
+    assert all("bpb" in r for r in payload["results"])
+
+
+
