@@ -53,37 +53,27 @@ def _chunk_terms(
     return loss_sum, z_sum
 
 
-def chunked_linear_causal_cross_entropy(
-    hidden_states: torch.Tensor,
+def chunked_linear_aligned_cross_entropy(
+    shifted_hidden: torch.Tensor,
     output_weight: torch.Tensor,
-    labels: torch.Tensor,
+    shifted_labels: torch.Tensor,
     *,
     bias: torch.Tensor | None = None,
-    loss_mask: torch.Tensor | None = None,
     chunk_size: int = 2048,
     ignore_index: int = -100,
     z_loss: float = 0.0,
     rematerialization: RematerializationPolicy = "disabled",
+    require_non_empty: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Compute shifted causal CE without materializing full-sequence logits.
-
-    CPU projections use FP32 for reference parity. XLA keeps the projection in
-    the model dtype to avoid a large duplicate vocabulary matrix. Chunks
-    partition flattened target tokens, so peak logits storage is bounded by
-    ``chunk_size * vocab``. The returned z-loss is unscaled; ``z_loss`` is
-    applied only to total loss.
-    """
-
-    if hidden_states.ndim < 3:
-        raise ValueError("hidden_states must have shape [..., sequence, hidden].")
-    if labels.shape != hidden_states.shape[:-1]:
-        raise ValueError("labels must match the hidden-state batch/sequence shape.")
-    if output_weight.ndim != 2 or output_weight.shape[1] != hidden_states.shape[-1]:
+    """Compute chunked cross-entropy over already-aligned ``[N, H]`` / ``[N]`` tensors."""
+    if shifted_hidden.ndim != 2:
+        raise ValueError("shifted_hidden must have shape [num_tokens, hidden].")
+    if shifted_labels.ndim != 1 or shifted_labels.shape[0] != shifted_hidden.shape[0]:
+        raise ValueError("shifted_labels must be rank-1 matching shifted_hidden tokens.")
+    if output_weight.ndim != 2 or output_weight.shape[1] != shifted_hidden.shape[-1]:
         raise ValueError("output_weight must have shape [vocabulary, hidden].")
     if bias is not None and (bias.ndim != 1 or bias.shape[0] != output_weight.shape[0]):
         raise ValueError("bias must have shape [vocabulary].")
-    if hidden_states.shape[-2] < 2:
-        raise ValueError("Causal loss requires at least two sequence positions.")
     if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
         raise ValueError("chunk_size must be a positive integer.")
     if not isinstance(z_loss, (int, float)) or not math.isfinite(z_loss) or z_loss < 0:
@@ -93,31 +83,19 @@ def chunked_linear_causal_cross_entropy(
             "rematerialization must be 'disabled' or 'per_chunk'."
         )
 
-    shifted_hidden = hidden_states[..., :-1, :].reshape(-1, hidden_states.shape[-1])
-    shifted_labels = labels[..., 1:].reshape(-1)
-    if loss_mask is not None:
-        if loss_mask.shape == labels.shape:
-            loss_mask = loss_mask[..., 1:]
-        elif loss_mask.shape != labels[..., 1:].shape:
-            raise ValueError("loss_mask must match labels or shifted labels.")
-        shifted_labels = torch.where(
-            loss_mask.reshape(-1).to(dtype=torch.bool),
-            shifted_labels,
-            torch.full_like(shifted_labels, ignore_index),
-        )
     supervised = shifted_labels.ne(ignore_index)
     denominator: torch.Tensor = supervised.sum()
     is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
     compiling_now = bool(callable(is_compiling) and is_compiling())
     if (
-        loss_mask is not None
-        and hidden_states.device.type == "cpu"
+        require_non_empty
+        and shifted_hidden.device.type == "cpu"
         and not compiling_now
     ):
         if not bool(denominator.item()):
             raise ValueError("Causal loss contains no supervised target tokens.")
 
-    if hidden_states.device.type == "tpu":
+    if shifted_hidden.device.type == "tpu":
         pallas_ce_allowed = (not compiling_now) or (
             os.environ.get("TRAINLM_ENABLE_PALLAS_CE", "") == "1"
         )
@@ -153,7 +131,7 @@ def chunked_linear_causal_cross_entropy(
                     ce_mod._PALLAS_CE_DISABLED = True
 
     if (
-        hidden_states.device.type in {"tpu", "xla"}
+        shifted_hidden.device.type in {"tpu", "xla"}
         and shifted_hidden.shape[0] > chunk_size
         and shifted_hidden.shape[0] % chunk_size != 0
     ):
@@ -161,8 +139,8 @@ def chunked_linear_causal_cross_entropy(
         shifted_hidden = F.pad(shifted_hidden, (0, 0, 0, pad_rows))
         shifted_labels = F.pad(shifted_labels, (0, pad_rows), value=ignore_index)
 
-    loss_sum = hidden_states.new_zeros((), dtype=torch.float32)
-    z_sum = hidden_states.new_zeros((), dtype=torch.float32)
+    loss_sum = shifted_hidden.new_zeros((), dtype=torch.float32)
+    z_sum = shifted_hidden.new_zeros((), dtype=torch.float32)
     weight_compute = output_weight
     bias_compute = bias
     for start in range(0, shifted_hidden.shape[0], chunk_size):
@@ -200,11 +178,136 @@ def chunked_linear_causal_cross_entropy(
         loss_sum = loss_sum + chunk_loss
         z_sum = z_sum + chunk_z
 
-    loss = loss_sum / denominator
-    z_loss_value = z_sum / denominator if z_loss else None
+    safe_denom = denominator if require_non_empty else denominator.clamp(min=1)
+    loss = loss_sum / safe_denom
+    z_loss_value = z_sum / safe_denom if z_loss else None
     if z_loss_value is not None:
         loss = loss + z_loss * z_loss_value
     return loss, z_loss_value
 
 
-__all__ = ["RematerializationPolicy", "chunked_linear_causal_cross_entropy"]
+def chunked_linear_causal_cross_entropy(
+    hidden_states: torch.Tensor,
+    output_weight: torch.Tensor,
+    labels: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    loss_mask: torch.Tensor | None = None,
+    chunk_size: int = 2048,
+    ignore_index: int = -100,
+    z_loss: float = 0.0,
+    rematerialization: RematerializationPolicy = "disabled",
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Compute shifted causal CE without materializing full-sequence logits.
+
+    CPU projections use FP32 for reference parity. XLA keeps the projection in
+    the model dtype to avoid a large duplicate vocabulary matrix. Chunks
+    partition flattened target tokens, so peak logits storage is bounded by
+    ``chunk_size * vocab``. The returned z-loss is unscaled; ``z_loss`` is
+    applied only to total loss.
+    """
+
+    if hidden_states.ndim < 3:
+        raise ValueError("hidden_states must have shape [..., sequence, hidden].")
+    if labels.shape != hidden_states.shape[:-1]:
+        raise ValueError("labels must match the hidden-state batch/sequence shape.")
+    if hidden_states.shape[-2] < 2:
+        raise ValueError("Causal loss requires at least two sequence positions.")
+
+    shifted_hidden = hidden_states[..., :-1, :].reshape(-1, hidden_states.shape[-1])
+    shifted_labels = labels[..., 1:].reshape(-1)
+    if loss_mask is not None:
+        if loss_mask.shape == labels.shape:
+            loss_mask = loss_mask[..., 1:]
+        elif loss_mask.shape != labels[..., 1:].shape:
+            raise ValueError("loss_mask must match labels or shifted labels.")
+        shifted_labels = torch.where(
+            loss_mask.reshape(-1).to(dtype=torch.bool),
+            shifted_labels,
+            torch.full_like(shifted_labels, ignore_index),
+        )
+    return chunked_linear_aligned_cross_entropy(
+        shifted_hidden,
+        output_weight,
+        shifted_labels,
+        bias=bias,
+        chunk_size=chunk_size,
+        ignore_index=ignore_index,
+        z_loss=z_loss,
+        rematerialization=rematerialization,
+        require_non_empty=(loss_mask is not None),
+    )
+
+
+def compute_packed_doc_ids(
+    input_ids: torch.Tensor,
+    eos_token_id: int,
+) -> torch.Tensor:
+    """Compute per-token ``int32`` packed document IDs with EOS belonging to the finishing doc."""
+    is_new_doc = F.pad(
+        (input_ids[:, :-1] == int(eos_token_id)).to(torch.int32),
+        (1, 0),
+        value=0,
+    )
+    return torch.cumsum(is_new_doc, dim=-1, dtype=torch.int32)
+
+
+def resolve_packed_doc_ids(
+    config: object,
+    input_ids: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """Return packed document boundary IDs when ``pack_doc_boundary_mask`` is enabled."""
+    if not bool(getattr(config, "pack_doc_boundary_mask", False)) or input_ids is None:
+        return None
+    eos_id = getattr(config, "doc_boundary_eos_token_id", None)
+    if eos_id is None:
+        eos_id = getattr(config, "eos_token_id", None)
+    if eos_id is None:
+        raise ValueError(
+            "pack_doc_boundary_mask=True requires doc_boundary_eos_token_id or config.eos_token_id."
+        )
+    return compute_packed_doc_ids(input_ids, int(eos_id))
+
+
+def build_mtp_targets(
+    labels: torch.Tensor,
+    input_ids: torch.Tensor | None,
+    config: object,
+    *,
+    loss_mask: torch.Tensor | None = None,
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    """Build ``t+2`` MTP labels with optional loss-mask and cross-doc boundary masking."""
+    mtp_labels = labels[..., 2:].clone()
+    if loss_mask is not None:
+        if loss_mask.shape == labels.shape:
+            mtp_mask = loss_mask[..., 2:].to(dtype=torch.bool)
+        elif loss_mask.shape == labels[..., 1:].shape:
+            mtp_mask = loss_mask[..., 1:].to(dtype=torch.bool)
+        else:
+            raise ValueError("loss_mask must match labels or shifted labels.")
+        mtp_labels = torch.where(
+            mtp_mask,
+            mtp_labels,
+            torch.full_like(mtp_labels, ignore_index),
+        )
+    if bool(getattr(config, "pack_doc_boundary_mask", False)) and input_ids is not None:
+        doc_ids = resolve_packed_doc_ids(config, input_ids)
+        if doc_ids is not None:
+            same_doc = doc_ids[..., 2:] == doc_ids[..., :-2]
+            mtp_labels = torch.where(
+                same_doc,
+                mtp_labels,
+                torch.full_like(mtp_labels, ignore_index),
+            )
+    return mtp_labels
+
+
+__all__ = [
+    "RematerializationPolicy",
+    "build_mtp_targets",
+    "chunked_linear_aligned_cross_entropy",
+    "chunked_linear_causal_cross_entropy",
+    "compute_packed_doc_ids",
+    "resolve_packed_doc_ids",
+]

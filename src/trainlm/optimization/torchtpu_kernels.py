@@ -133,6 +133,11 @@ def apply_torchtpu_kernel_plan(
             if not path:
                 continue
             if (
+                getattr(module, "gate_up_proj", None) is not None
+                or getattr(module, "packed_gate_up", None) is not None
+            ):
+                continue
+            if (
                 isinstance(getattr(module, "gate_proj", None), nn.Linear)
                 and isinstance(getattr(module, "up_proj", None), nn.Linear)
                 and isinstance(getattr(module, "down_proj", None), nn.Module)

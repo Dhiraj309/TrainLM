@@ -68,6 +68,9 @@ class TrainLMConfig(PretrainedConfig):
         use_value_residual: bool = False,
         use_qk_norm: bool = False,
         use_attn_output_gate: bool = False,
+        use_fused_projections: bool = False,
+        mtp_num_heads: int = 0,
+        mtp_loss_weight: float = 0.2,
         **kwargs,
     ) -> None:
         super().__init__(
@@ -133,6 +136,9 @@ class TrainLMConfig(PretrainedConfig):
         self.use_value_residual = use_value_residual
         self.use_qk_norm = use_qk_norm
         self.use_attn_output_gate = use_attn_output_gate
+        self.use_fused_projections = use_fused_projections
+        self.mtp_num_heads = int(mtp_num_heads)
+        self.mtp_loss_weight = float(mtp_loss_weight)
 
         self._validate()
 
@@ -226,9 +232,15 @@ class TrainLMConfig(PretrainedConfig):
             "use_value_residual",
             "use_qk_norm",
             "use_attn_output_gate",
+            "use_fused_projections",
         ):
             if not isinstance(getattr(self, flag_name), bool):
                 raise ValueError(f"'{flag_name}' must be a boolean.")
+
+        if isinstance(self.mtp_num_heads, bool) or self.mtp_num_heads not in (0, 1):
+            raise ValueError("'mtp_num_heads' must be 0 or 1.")
+        if self.mtp_loss_weight < 0.0:
+            raise ValueError("'mtp_loss_weight' must be >= 0.0.")
 
         if self.doc_boundary_eos_token_id is not None:
             if isinstance(self.doc_boundary_eos_token_id, bool) or not isinstance(
@@ -344,6 +356,76 @@ class LaughLMLoopConfig(TrainLMConfig):
         }
         defaults.update(overrides)
         return cls(**defaults)
+
+    @classmethod
+    def _build_v6e_tiny_preset(cls, defaults: dict, **overrides) -> "LaughLMLoopConfig":
+        head_dim = overrides.pop("head_dim", None)
+        merged = dict(defaults)
+        merged.update(overrides)
+        if head_dim is not None and "num_attention_heads" not in overrides:
+            hd = int(head_dim)
+            if hd <= 0 or merged["hidden_size"] % hd != 0:
+                raise ValueError(
+                    f"'hidden_size' ({merged['hidden_size']}) must be divisible by head_dim ({hd})."
+                )
+            merged["num_attention_heads"] = merged["hidden_size"] // hd
+        return cls(**merged)
+
+    @classmethod
+    def laughlm_nano_31m(cls, **overrides) -> "LaughLMLoopConfig":
+        """~30.7M stored / 18-effective-layer TPU v6e roofline-tuned looped preset."""
+        defaults = {
+            "vocab_size": 8192,
+            "bos_token_id": 1,
+            "eos_token_id": 0,
+            "pad_token_id": 2,
+            "hidden_size": 768,
+            "intermediate_size": 2048,
+            "num_attention_heads": 6,
+            "num_key_value_heads": 1,
+            "num_prelude_layers": 1,
+            "num_core_layers": 2,
+            "num_coda_layers": 1,
+            "num_loop_iterations": 8,
+            "train_min_loops": 4,
+            "train_max_loops": 8,
+            "truncated_bptt_steps": 8,
+            "use_pallas_recurrent_norm": True,
+            "max_position_embeddings": 2048,
+            "rope_theta": 100000.0,
+            "rms_norm_eps": 1e-5,
+            "tie_word_embeddings": True,
+            "use_cache": False,
+        }
+        return cls._build_v6e_tiny_preset(defaults, **overrides)
+
+    @classmethod
+    def laughlm_micro_44m(cls, **overrides) -> "LaughLMLoopConfig":
+        """~43.0M stored / 18-effective-layer TPU v6e roofline-tuned looped preset."""
+        defaults = {
+            "vocab_size": 8192,
+            "bos_token_id": 1,
+            "eos_token_id": 0,
+            "pad_token_id": 2,
+            "hidden_size": 1024,
+            "intermediate_size": 2048,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 1,
+            "num_prelude_layers": 1,
+            "num_core_layers": 2,
+            "num_coda_layers": 1,
+            "num_loop_iterations": 8,
+            "train_min_loops": 4,
+            "train_max_loops": 8,
+            "truncated_bptt_steps": 8,
+            "use_pallas_recurrent_norm": True,
+            "max_position_embeddings": 2048,
+            "rope_theta": 100000.0,
+            "rms_norm_eps": 1e-5,
+            "tie_word_embeddings": True,
+            "use_cache": False,
+        }
+        return cls._build_v6e_tiny_preset(defaults, **overrides)
 
 
 def _register_laughlm_loop_config() -> None:

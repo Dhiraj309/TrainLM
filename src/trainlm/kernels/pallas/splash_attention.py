@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import math
 from typing import Any, Callable
+import warnings
 
 import torch
 import torch.nn.functional as F
@@ -604,6 +605,18 @@ def _build_splash_ops(
 
 
 _UNSUPPORTED_SPLASH_SPECS: set[tuple[Any, ...]] = set()
+_WARNED_SPLASH_FALLBACK_SPECS: set[tuple[Any, ...]] = set()
+
+
+def _warn_splash_fallback(spec_key: tuple[Any, ...], reason: str) -> None:
+    if spec_key in _WARNED_SPLASH_FALLBACK_SPECS:
+        return
+    _WARNED_SPLASH_FALLBACK_SPECS.add(spec_key)
+    warnings.warn(
+        f"Pallas Splash Attention falling back to SDPA ({reason}); spec={spec_key}.",
+        RuntimeWarning,
+        stacklevel=3,
+    )
 
 
 def pallas_splash_attention(
@@ -625,10 +638,11 @@ def pallas_splash_attention(
 
     Supports native GQA (``n_heads % n_kv_heads == 0``) and optional 2D
     ``(batch_size, seq_len)`` document-boundary ``segment_ids`` via Pallas
-    ``SegmentIds``. Falls back to ``F.scaled_dot_product_attention`` on CPU, for
-    sequences or head dimensions unsupported by Pallas Splash (unless
-    ``pad_head_dim=True`` zero-pads ``head_dim`` to a 128-multiple), or when
-    JAX Splash is absent.
+    ``SegmentIds``. For ``head_dim >= 256``, caps initial Splash block size at
+    256 (and retries 128 before SDPA fallback) to avoid VMEM exhaustion. Falls
+    back to ``F.scaled_dot_product_attention`` on CPU, for sequences or head
+    dimensions unsupported by Pallas Splash (unless ``pad_head_dim=True``
+    zero-pads ``head_dim`` to a 128-multiple), or when JAX Splash is absent.
     """
     del query_heads, key_value_heads
     n_heads = query.shape[1]
@@ -644,7 +658,10 @@ def pallas_splash_attention(
     has_segment_ids = segment_ids is not None
     head_dim_pad = ((-head_dim) % 128) if pad_head_dim and head_dim > 0 else 0
     padded_head_dim = head_dim + head_dim_pad
-    block = _resolve_block_size(seq_len, max_block=max(128, min(block_q, block_k)))
+    requested_max_block = min(block_q, block_k)
+    if padded_head_dim >= 256:
+        requested_max_block = min(requested_max_block, 256)
+    block = _resolve_block_size(seq_len, max_block=max(128, requested_max_block))
     spec_key = (
         seq_len,
         kv_seq_len,
@@ -657,7 +674,11 @@ def pallas_splash_attention(
         has_segment_ids,
     )
 
-    def _sdpa_fallback() -> torch.Tensor:
+    def _sdpa_fallback(reason: str | None = None) -> torch.Tensor:
+        if query.device.type == "tpu" and reason is not None:
+            is_comp = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+            if not (callable(is_comp) and is_comp()):
+                _warn_splash_fallback(spec_key, reason)
         if segment_ids is not None:
             seg_mask = segment_ids[:, None, :, None] == segment_ids[:, None, None, :]
             if causal:
@@ -687,34 +708,23 @@ def pallas_splash_attention(
             )
         return out.transpose(1, 2).contiguous()
 
+    if query.device.type != "tpu":
+        return _sdpa_fallback()
     if (
-        query.device.type != "tpu"
-        or seq_len < 128
+        seq_len < 128
         or block == 0
         or kv_seq_len != seq_len
         or padded_head_dim < 128
         or padded_head_dim % 128 != 0
         or (n_kv_heads != 1 and n_heads % n_kv_heads != 0)
-        or spec_key in _UNSUPPORTED_SPLASH_SPECS
-        or not is_pallas_splash_available()
     ):
-        return _sdpa_fallback()
-
-    try:
-        fwd_name, _ = _build_splash_ops(
-            seq_len=seq_len,
-            kv_seq_len=kv_seq_len,
-            n_heads=n_heads,
-            n_kv_heads=n_kv_heads,
-            is_causal=causal,
-            block_size=block,
-            sliding_window=sliding_window,
-            has_segment_ids=has_segment_ids,
+        return _sdpa_fallback(
+            f"unsupported geometry seq={seq_len}, kv_seq={kv_seq_len}, padded_head_dim={padded_head_dim}, block={block}"
         )
-    except (RuntimeError, ValueError, TypeError, NotImplementedError):
-        _UNSUPPORTED_SPLASH_SPECS.add(spec_key)
-        return _sdpa_fallback()
-    fwd_op = _resolve_pallas_op(fwd_name)
+    if spec_key in _UNSUPPORTED_SPLASH_SPECS:
+        return _sdpa_fallback("spec previously marked unsupported")
+    if not is_pallas_splash_available():
+        return _sdpa_fallback("Pallas Splash bridge unavailable")
 
     q_in = query
     # splash_fwd scales by 1/sqrt(padded_head_dim); preserve exact 1/sqrt(head_dim).
@@ -741,15 +751,51 @@ def pallas_splash_attention(
         else None
     )
 
+    candidate_blocks = [block]
+    if padded_head_dim >= 256 and block > 128:
+        candidate_blocks.append(128)
+
     is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
-    if callable(is_compiling) and is_compiling():
-        out, _ = fwd_op(q_in, k_in, v_in, seg_in) if seg_in is not None else fwd_op(q_in, k_in, v_in)
-    else:
+    compiling_now = bool(callable(is_compiling) and is_compiling())
+    out = None
+    last_exc: Exception | None = None
+    for idx, candidate_block in enumerate(candidate_blocks):
         try:
-            out, _ = fwd_op(q_in, k_in, v_in, seg_in) if seg_in is not None else fwd_op(q_in, k_in, v_in)
-        except (RuntimeError, ValueError, TypeError, NotImplementedError):
-            _UNSUPPORTED_SPLASH_SPECS.add(spec_key)
-            return _sdpa_fallback()
+            fwd_name, _ = _build_splash_ops(
+                seq_len=seq_len,
+                kv_seq_len=kv_seq_len,
+                n_heads=n_heads,
+                n_kv_heads=n_kv_heads,
+                is_causal=causal,
+                block_size=candidate_block,
+                sliding_window=sliding_window,
+                has_segment_ids=has_segment_ids,
+            )
+            fwd_op = _resolve_pallas_op(fwd_name)
+            if compiling_now:
+                out, _ = (
+                    fwd_op(q_in, k_in, v_in, seg_in)
+                    if seg_in is not None
+                    else fwd_op(q_in, k_in, v_in)
+                )
+            else:
+                out, _ = (
+                    fwd_op(q_in, k_in, v_in, seg_in)
+                    if seg_in is not None
+                    else fwd_op(q_in, k_in, v_in)
+                )
+            break
+        except (RuntimeError, ValueError, TypeError, NotImplementedError) as exc:
+            last_exc = exc
+            if compiling_now or idx + 1 >= len(candidate_blocks):
+                _UNSUPPORTED_SPLASH_SPECS.add(spec_key)
+                return _sdpa_fallback(f"{type(exc).__name__}: {exc}")
+
+    if out is None:
+        _UNSUPPORTED_SPLASH_SPECS.add(spec_key)
+        return _sdpa_fallback(
+            f"{type(last_exc).__name__}: {last_exc}" if last_exc is not None else "unknown error"
+        )
     if head_dim_pad > 0:
         out = out[..., :head_dim]
     if out.dtype != query.dtype:

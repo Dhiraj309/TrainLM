@@ -54,6 +54,8 @@ def calculate_causal_lm_flops(
     num_coda_layers: int | None = None,
     num_loop_iterations: int | None = None,
     truncated_bptt_steps: int | None = None,
+    mtp_num_heads: int = 0,
+    non_looped_aux_parameters: int = 0,
 ) -> CausalLMFlopBreakdown:
     """Calculate dense or looped causal-LM training FLOPs per supervised token.
 
@@ -62,7 +64,8 @@ def calculate_causal_lm_flops(
     attention work by the active unrolled layer depth
     (``num_prelude_layers + num_loop_iterations * num_core_layers + num_coda_layers``),
     accounting for forward-only iterations when ``truncated_bptt_steps`` <
-    ``num_loop_iterations``.
+    ``num_loop_iterations``. Non-looped auxiliary parameters (such as ``mtp_proj``
+    and ``mtp_norm``) are excluded from per-layer division and added once.
     """
 
     if not isinstance(tie_word_embeddings, bool):
@@ -78,16 +81,27 @@ def calculate_causal_lm_flops(
     for name, value in integer_inputs.items():
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ValueError(f"{name} must be a positive integer.")
+    if isinstance(mtp_num_heads, bool) or not isinstance(mtp_num_heads, int) or mtp_num_heads < 0:
+        raise ValueError("mtp_num_heads must be a non-negative integer.")
+    if (
+        isinstance(non_looped_aux_parameters, bool)
+        or not isinstance(non_looped_aux_parameters, int)
+        or non_looped_aux_parameters < 0
+    ):
+        raise ValueError("non_looped_aux_parameters must be a non-negative integer.")
 
     embedding_parameters = vocabulary_size * hidden_size
     output_head_parameters = 0 if tie_word_embeddings else embedding_parameters
     non_embedding_parameters = (
-        parameter_count - embedding_parameters - output_head_parameters
+        parameter_count
+        - embedding_parameters
+        - output_head_parameters
+        - non_looped_aux_parameters
     )
     if non_embedding_parameters <= 0:
         raise ValueError(
-            "parameter_count must exceed embedding and untied output-head "
-            "parameters."
+            "parameter_count must exceed embedding, auxiliary, and untied "
+            "output-head parameters."
         )
 
     if num_core_layers is not None and num_loop_iterations is not None:
@@ -109,17 +123,18 @@ def calculate_causal_lm_flops(
         parameter_flops = (
             6.0 * bwd_layers * per_layer_params
             + 2.0 * fwd_only_layers * per_layer_params
+            + 6.0 * non_looped_aux_parameters
         )
         attention_flops = (
             12.0 * bwd_layers * sequence_length * hidden_size
             + 4.0 * fwd_only_layers * sequence_length * hidden_size
         )
     else:
-        parameter_flops = 6 * non_embedding_parameters
+        parameter_flops = 6 * (non_embedding_parameters + non_looped_aux_parameters)
         attention_flops = (
             12 * num_hidden_layers * sequence_length * hidden_size
         )
-    output_projection_flops = 6 * embedding_parameters
+    output_projection_flops = 6 * (1 + mtp_num_heads) * embedding_parameters
 
     return CausalLMFlopBreakdown(
         non_embedding_flops_per_token=float(

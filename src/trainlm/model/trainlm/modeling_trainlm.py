@@ -16,34 +16,26 @@ from trainlm.config import TrainLMConfig
 from .decoder import TrainLMDecoderLayer
 
 
-def compute_packed_doc_ids(
-    input_ids: torch.Tensor,
-    eos_token_id: int,
+from trainlm.tasks.chunked_loss import (
+    build_mtp_targets,
+    compute_packed_doc_ids,
+    resolve_packed_doc_ids,
+)
+
+
+def _safe_cross_entropy(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    ignore_index: int = -100,
 ) -> torch.Tensor:
-    """Compute per-token ``int32`` packed document IDs with EOS belonging to the finishing doc."""
-    is_new_doc = F.pad(
-        (input_ids[:, :-1] == int(eos_token_id)).to(torch.int32),
-        (1, 0),
-        value=0,
-    )
-    return torch.cumsum(is_new_doc, dim=-1, dtype=torch.int32)
-
-
-def resolve_packed_doc_ids(
-    config: TrainLMConfig,
-    input_ids: torch.Tensor | None,
-) -> torch.Tensor | None:
-    """Return packed document boundary IDs when ``pack_doc_boundary_mask`` is enabled."""
-    if not bool(getattr(config, "pack_doc_boundary_mask", False)) or input_ids is None:
-        return None
-    eos_id = getattr(config, "doc_boundary_eos_token_id", None)
-    if eos_id is None:
-        eos_id = getattr(config, "eos_token_id", None)
-    if eos_id is None:
-        raise ValueError(
-            "pack_doc_boundary_mask=True requires doc_boundary_eos_token_id or config.eos_token_id."
-        )
-    return compute_packed_doc_ids(input_ids, int(eos_id))
+    denom = targets.ne(ignore_index).sum().clamp(min=1)
+    return F.cross_entropy(
+        logits,
+        targets,
+        ignore_index=ignore_index,
+        reduction="sum",
+    ) / denom
 
 
 def _assert_finite(
@@ -344,6 +336,20 @@ class TrainLMForCausalLM(TrainLMPreTrainedModel):
             bias=False,
         )
 
+        if int(getattr(config, "mtp_num_heads", 0) or 0) == 1:
+            self.mtp_proj: nn.Linear | None = nn.Linear(
+                config.hidden_size,
+                config.hidden_size,
+                bias=False,
+            )
+            self.mtp_norm: nn.RMSNorm | None = nn.RMSNorm(
+                config.hidden_size,
+                eps=config.rms_norm_eps,
+            )
+        else:
+            self.mtp_proj = None
+            self.mtp_norm = None
+
         self.post_init()
 
     #
@@ -425,6 +431,25 @@ class TrainLMForCausalLM(TrainLMPreTrainedModel):
                 shift_labels.view(-1),
                 ignore_index=-100,
             )
+            if (
+                self.mtp_proj is not None
+                and self.mtp_norm is not None
+                and hidden_states.shape[-2] > 2
+            ):
+                mtp_hidden = self.mtp_norm(self.mtp_proj(hidden_states[..., :-2, :]))
+                mtp_logits = self.lm_head(mtp_hidden).float()
+                mtp_targets = build_mtp_targets(
+                    labels,
+                    input_ids,
+                    self.config,
+                    ignore_index=-100,
+                )
+                mtp_loss = _safe_cross_entropy(
+                    mtp_logits.reshape(-1, self.vocab_size),
+                    mtp_targets.reshape(-1),
+                    ignore_index=-100,
+                )
+                loss = loss + float(getattr(self.config, "mtp_loss_weight", 0.2)) * mtp_loss
 
         if not return_dict:
             output = (logits,) + outputs[1:]

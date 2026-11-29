@@ -239,29 +239,70 @@ class CausalLMTask:
                 model, backend, num_loops=num_loops
             )
             compiled_loss_fn = self._resolve_compiled_chunked_loss_fn(model, backend)
+            base_model = getattr(model, "_orig_mod", model)
+            base_model = getattr(base_model, "module", base_model)
+            has_mtp = (
+                getattr(base_model, "mtp_proj", None) is not None
+                and getattr(base_model, "mtp_norm", None) is not None
+                and int(getattr(getattr(base_model, "config", None), "mtp_num_heads", 0) or 0) == 1
+            )
+            mtp_loss_value: torch.Tensor | None = None
             with backend.autocast():
+                hidden = self.training_view.hidden_states(
+                    model_inputs, hidden_state_fn=hidden_state_fn
+                )
+                weight, bias = self.training_view.output_projection()
                 if compiled_loss_fn is not None:
-                    hidden = self.training_view.hidden_states(
-                        model_inputs, hidden_state_fn=hidden_state_fn
-                    )
-                    weight, bias = self.training_view.output_projection()
                     loss, z_loss_value = compiled_loss_fn(
                         hidden, weight, model_labels, bias, chunk_loss_mask
                     )
                 else:
-                    loss, z_loss_value = self.training_view.loss(
-                        model_inputs,
+                    from .chunked_loss import chunked_linear_causal_cross_entropy
+
+                    loss, z_loss_value = chunked_linear_causal_cross_entropy(
+                        hidden,
+                        weight,
                         model_labels,
+                        bias=bias,
                         loss_mask=chunk_loss_mask,
                         chunk_size=self.logits_chunk_size,
                         ignore_index=self.ignore_index,
                         z_loss=self.z_loss,
                         rematerialization=self.rematerialization,
-                        hidden_state_fn=hidden_state_fn,
                     )
+                if has_mtp and hidden.shape[-2] > 2:
+                    from .chunked_loss import build_mtp_targets, chunked_linear_aligned_cross_entropy
+
+                    mtp_hidden = base_model.mtp_norm(
+                        base_model.mtp_proj(hidden[..., :-2, :])
+                    )
+                    mtp_targets = build_mtp_targets(
+                        model_labels,
+                        model_inputs.get("input_ids"),
+                        base_model.config,
+                        loss_mask=chunk_loss_mask,
+                        ignore_index=self.ignore_index,
+                    )
+                    mtp_loss_value, _ = chunked_linear_aligned_cross_entropy(
+                        mtp_hidden.reshape(-1, mtp_hidden.shape[-1]),
+                        weight,
+                        mtp_targets.reshape(-1),
+                        bias=bias,
+                        chunk_size=self.logits_chunk_size,
+                        ignore_index=self.ignore_index,
+                        z_loss=0.0,
+                        rematerialization=self.rematerialization,
+                        require_non_empty=False,
+                    )
+                    mtp_weight = float(
+                        getattr(base_model.config, "mtp_loss_weight", 0.2)
+                    )
+                    loss = loss + mtp_weight * mtp_loss_value
             metrics: dict[str, torch.Tensor | float] = {}
             if z_loss_value is not None:
                 metrics["z_loss"] = z_loss_value.detach()
+            if mtp_loss_value is not None:
+                metrics["mtp_loss"] = mtp_loss_value.detach()
             return TaskResult(
                 loss=loss,
                 tokens=counts,

@@ -19,6 +19,8 @@ from .decoder import TrainLMDecoderLayer
 from .modeling_trainlm import (
     TrainLMPreTrainedModel,
     _assert_finite,
+    _safe_cross_entropy,
+    build_mtp_targets,
     compute_packed_doc_ids,
     resolve_packed_doc_ids,
 )
@@ -320,6 +322,19 @@ class LaughLMLoopForCausalLM(TrainLMPreTrainedModel):
         self.model = LaughLMLoopModel(config)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        if int(getattr(config, "mtp_num_heads", 0) or 0) == 1:
+            self.mtp_proj: nn.Linear | None = nn.Linear(
+                config.hidden_size,
+                config.hidden_size,
+                bias=False,
+            )
+            self.mtp_norm: nn.RMSNorm | None = nn.RMSNorm(
+                config.hidden_size,
+                eps=config.rms_norm_eps,
+            )
+        else:
+            self.mtp_proj = None
+            self.mtp_norm = None
         self.post_init()
 
     def init_weights(self) -> None:
@@ -391,6 +406,25 @@ class LaughLMLoopForCausalLM(TrainLMPreTrainedModel):
                 shift_logits.view(-1, self.config.vocab_size),
                 shift_labels.view(-1),
             )
+            if (
+                self.mtp_proj is not None
+                and self.mtp_norm is not None
+                and hidden_states.shape[-2] > 2
+            ):
+                mtp_hidden = self.mtp_norm(self.mtp_proj(hidden_states[..., :-2, :]))
+                mtp_logits = self.lm_head(mtp_hidden).float()
+                mtp_targets = build_mtp_targets(
+                    labels,
+                    input_ids,
+                    self.config,
+                    ignore_index=-100,
+                )
+                mtp_loss = _safe_cross_entropy(
+                    mtp_logits.reshape(-1, self.config.vocab_size),
+                    mtp_targets.reshape(-1),
+                    ignore_index=-100,
+                )
+                loss = loss + float(getattr(self.config, "mtp_loss_weight", 0.2)) * mtp_loss
 
         if not return_dict:
             output = (logits,) + tuple(
