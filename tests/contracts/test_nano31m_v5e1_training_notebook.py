@@ -45,6 +45,7 @@ def test_nano31m_v5e1_training_notebook_uses_hf_trainer_ux() -> None:
         'loss_implementation="chunked_linear"',
         "trainer.train()",
         "trainer.save_model(",
+        'save_steps=500 if MODE == "full" else None',
         "Dhiraj45/laughlm-ablation-8k-vs-49k",
         "heldout_val_8k.bin",
         "eval_manifest.json",
