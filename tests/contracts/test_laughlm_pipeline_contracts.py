@@ -638,7 +638,7 @@ def test_stage1_save_steps_500_and_non_primary_rank_contract(tmp_path: Path) -> 
     from scripts.laughlm import stage1_base_30b, stage2_anneal_5b
 
     s1_args = stage1_base_30b.parse_args(
-        ["--nano-31m", "--save-steps", "500", "--output-dir", str(tmp_path / "s1")]
+        ["--nano-31m", "--save-steps", "500", "--no-compile", "--output-dir", str(tmp_path / "s1")]
     )
     t_rank0 = stage1_base_30b.build_training_arguments(
         s1_args,
@@ -654,19 +654,21 @@ def test_stage1_save_steps_500_and_non_primary_rank_contract(tmp_path: Path) -> 
 
     # Non-primary ranks disable saving and must omit save_steps (None) rather than crashing.
     t_rank1 = stage1_base_30b.build_training_arguments(
-        s1_args,
-        accel_kind="cpu",
+        stage1_base_30b.parse_args(
+            ["--nano-31m", "--save-steps", "500", "--output-dir", str(tmp_path / "s1_tpu")]
+        ),
+        accel_kind="tpu",
         rank=1,
         grad_accum=4,
-        remat="auto",
-        optim_name="adamw_torch",
-        chunk_size=128,
+        remat="per_chunk",
+        optim_name="adamw_bf16",
+        chunk_size=2048,
     )
     assert t_rank1.save_strategy == "no"
     assert t_rank1.save_steps is None
 
     s1_nosave = stage1_base_30b.parse_args(
-        ["--nano-31m", "--save-steps", "0", "--output-dir", str(tmp_path / "s1_nosave")]
+        ["--nano-31m", "--save-steps", "0", "--no-compile", "--output-dir", str(tmp_path / "s1_nosave")]
     )
     t_nosave = stage1_base_30b.build_training_arguments(
         s1_nosave,
@@ -681,7 +683,7 @@ def test_stage1_save_steps_500_and_non_primary_rank_contract(tmp_path: Path) -> 
     assert t_nosave.save_steps is None
 
     s2_args = stage2_anneal_5b.parse_args(
-        ["--init-checkpoint", "runs/s1", "--save-steps", "500", "--output-dir", str(tmp_path / "s2")]
+        ["--init-checkpoint", "runs/s1", "--save-steps", "500", "--no-compile", "--output-dir", str(tmp_path / "s2")]
     )
     t2 = stage2_anneal_5b.build_training_arguments(
         s2_args,
