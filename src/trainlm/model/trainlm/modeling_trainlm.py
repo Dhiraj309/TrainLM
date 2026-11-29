@@ -13,6 +13,7 @@ from transformers.modeling_outputs import (
 
 from trainlm.config import TrainLMConfig
 
+from .attention import build_gpu_doc_mask
 from .decoder import TrainLMDecoderLayer
 
 
@@ -268,19 +269,40 @@ class TrainLMModel(TrainLMPreTrainedModel):
             )
 
         segment_ids = resolve_packed_doc_ids(self.config, input_ids)
+        gpu_doc_mask = None
+        if attention_mask is None and segment_ids is not None:
+            head_dim = getattr(self.config, "head_dim", None) or (
+                self.config.hidden_size // self.config.num_attention_heads
+            )
+            attn_dropout = float(getattr(self.config, "attention_dropout", 0.0))
+            gpu_doc_mask = build_gpu_doc_mask(
+                segment_ids,
+                head_dim=int(head_dim),
+                dropout_p=attn_dropout if self.training else 0.0,
+            )
         use_v_res = bool(getattr(self.config, "use_value_residual", False))
         v_anchor: torch.Tensor | None = None
 
         for layer_idx, layer in enumerate(self.layers):
             capture_v = use_v_res and v_anchor is None and layer_idx == 0
-            if segment_ids is not None or v_anchor is not None or capture_v:
+            if (
+                segment_ids is not None
+                or v_anchor is not None
+                or capture_v
+                or gpu_doc_mask is not None
+            ):
+                layer_kwargs: dict[str, object] = {
+                    "segment_ids": segment_ids,
+                    "v_anchor": v_anchor,
+                    "return_v_state": capture_v,
+                }
+                if gpu_doc_mask is not None:
+                    layer_kwargs["gpu_doc_mask"] = gpu_doc_mask
                 layer_out = layer(
                     hidden_states,
                     position_ids,
                     attention_mask,
-                    segment_ids=segment_ids,
-                    v_anchor=v_anchor,
-                    return_v_state=capture_v,
+                    **layer_kwargs,
                 )
                 if capture_v:
                     hidden_states, v_anchor = layer_out

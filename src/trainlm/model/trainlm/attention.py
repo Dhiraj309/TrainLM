@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Tuple
+import inspect
+from typing import Any, Tuple
 
 import torch
 import torch.nn as nn
@@ -8,6 +9,126 @@ import torch.nn.functional as F
 
 from trainlm.config import TrainLMConfig
 from .rotary import TrainLMRotaryEmbedding
+
+
+def _sdpa_supports_enable_gqa() -> bool:
+    try:
+        return "enable_gqa" in inspect.signature(F.scaled_dot_product_attention).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _resolve_flash_attn_varlen_func() -> Any | None:
+    try:
+        from flash_attn.flash_attn_interface import (  # type: ignore[import-not-found]
+            flash_attn_varlen_func,
+        )
+
+        return flash_attn_varlen_func
+    except Exception:
+        pass
+    try:
+        from flash_attn import flash_attn_varlen_func  # type: ignore[import-not-found]
+
+        return flash_attn_varlen_func
+    except Exception:
+        return None
+
+
+def _resolve_flex_attention() -> tuple[Any | None, Any | None]:
+    try:
+        from torch.nn.attention.flex_attention import (  # type: ignore[import-not-found]
+            create_block_mask,
+            flex_attention,
+        )
+
+        return flex_attention, create_block_mask
+    except Exception:
+        return None, None
+
+
+def compute_segment_cu_seqlens(segment_ids: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """Convert packed 2D ``segment_ids`` ``[B, S]`` into FlashAttention varlen ``(cu_seqlens, max_seqlen)``."""
+    if segment_ids.ndim != 2:
+        raise ValueError("segment_ids must have shape (batch_size, sequence_length).")
+    batch_size, seq_len = segment_ids.shape
+    if seq_len == 0:
+        return segment_ids.new_zeros((batch_size + 1,), dtype=torch.int32), 0
+    is_start = torch.zeros_like(segment_ids, dtype=torch.bool)
+    is_start[:, 0] = True
+    if seq_len > 1:
+        is_start[:, 1:] = segment_ids[:, 1:] != segment_ids[:, :-1]
+    starts = torch.nonzero(is_start.reshape(-1), as_tuple=False).reshape(-1).to(torch.int32)
+    total_tokens = segment_ids.new_tensor([batch_size * seq_len], dtype=torch.int32)
+    cu_seqlens = torch.cat([starts, total_tokens], dim=0)
+    max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
+    return cu_seqlens, max_seqlen
+
+
+def _is_cuda_device(tensor: torch.Tensor) -> bool:
+    return getattr(tensor.device, "type", "cpu") == "cuda"
+
+
+def build_gpu_doc_mask(
+    segment_ids: torch.Tensor | None,
+    *,
+    head_dim: int,
+    dropout_p: float = 0.0,
+) -> tuple[str, Any] | None:
+    """Build a reusable CUDA/ROCm varlen or flex_attention BlockMask from packed ``segment_ids``."""
+    if segment_ids is None or not _is_cuda_device(segment_ids):
+        return None
+    batch_size, seq_len = segment_ids.shape
+    if seq_len <= 0:
+        return None
+
+    varlen_fn = _resolve_flash_attn_varlen_func()
+    if callable(varlen_fn) and head_dim <= 256:
+        cu_seqlens, max_seqlen = compute_segment_cu_seqlens(segment_ids)
+        return ("flash_varlen", (cu_seqlens, max_seqlen))
+
+    flex_fn, create_mask_fn = _resolve_flex_attention()
+    if (
+        callable(flex_fn)
+        and callable(create_mask_fn)
+        and dropout_p == 0.0
+        and seq_len % 128 == 0
+        and head_dim in {64, 128, 256}
+    ):
+        def _doc_causal_mask(
+            b: torch.Tensor,
+            h: torch.Tensor,
+            q_idx: torch.Tensor,
+            kv_idx: torch.Tensor,
+        ) -> torch.Tensor:
+            del h
+            return (q_idx >= kv_idx) & (segment_ids[b, q_idx] == segment_ids[b, kv_idx])
+
+        try:
+            try:
+                block_mask = create_mask_fn(
+                    _doc_causal_mask,
+                    B=batch_size,
+                    H=None,
+                    Q_LEN=seq_len,
+                    KV_LEN=seq_len,
+                    device=segment_ids.device,
+                    BLOCK_SIZE=128,
+                    _compile=True,
+                )
+            except TypeError:
+                block_mask = create_mask_fn(
+                    _doc_causal_mask,
+                    B=batch_size,
+                    H=None,
+                    Q_LEN=seq_len,
+                    KV_LEN=seq_len,
+                    device=segment_ids.device,
+                )
+            return ("flex_attention", block_mask)
+        except (RuntimeError, ValueError, TypeError, NotImplementedError):
+            return None
+    return None
 
 
 def _assert_finite(
@@ -269,6 +390,7 @@ class TrainLMAttention(nn.Module):
         segment_ids: torch.Tensor | None = None,
         v_anchor: torch.Tensor | None = None,
         return_v_state: bool = False,
+        gpu_doc_mask: tuple[str, Any] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         Apply self-attention.
@@ -415,55 +537,160 @@ class TrainLMAttention(nn.Module):
             )
             _assert_finite(attn_output, "attention.custom")
         else:
-            key_states = _repeat_kv(
-                key_states,
-                self.num_key_value_groups,
-            )
-            value_states = _repeat_kv(
-                value_states,
-                self.num_key_value_groups,
-            )
-
-            sdpa_mask = attention_mask
-            if sdpa_mask is not None and sdpa_mask.ndim == 2:
-                causal_mask = torch.ones(
-                    (sequence_length, sequence_length),
-                    dtype=torch.bool,
-                    device=query_states.device,
-                ).tril()
-                sdpa_mask = causal_mask[None, None, :, :] & sdpa_mask.bool()[:, None, None, :]
-            if segment_ids is not None:
-                seg_mask = (
-                    segment_ids[:, None, :, None] == segment_ids[:, None, None, :]
+            dropout_p = self.attention_dropout if self.training else 0.0
+            is_gqa = self.num_key_value_heads != self.num_attention_heads
+            resolved_doc_mask = gpu_doc_mask
+            if (
+                resolved_doc_mask is None
+                and attention_mask is None
+                and segment_ids is not None
+                and _is_cuda_device(query_states)
+            ):
+                resolved_doc_mask = build_gpu_doc_mask(
+                    segment_ids,
+                    head_dim=self.head_dim,
+                    dropout_p=dropout_p,
                 )
-                if sdpa_mask is None:
+
+            dispatched_attn_output: torch.Tensor | None = None
+            if (
+                resolved_doc_mask is not None
+                and attention_mask is None
+                and _is_cuda_device(query_states)
+            ):
+                mask_kind, mask_payload = resolved_doc_mask
+                if mask_kind == "flash_varlen":
+                    varlen_fn = _resolve_flash_attn_varlen_func()
+                    if callable(varlen_fn):
+                        cu_seqlens, max_seqlen = mask_payload
+                        q_flat = (
+                            query_states.transpose(1, 2)
+                            .reshape(
+                                batch_size * sequence_length,
+                                self.num_attention_heads,
+                                self.head_dim,
+                            )
+                            .contiguous()
+                        )
+                        k_flat = (
+                            key_states.transpose(1, 2)
+                            .reshape(
+                                batch_size * sequence_length,
+                                self.num_key_value_heads,
+                                self.head_dim,
+                            )
+                            .contiguous()
+                        )
+                        v_flat = (
+                            value_states.transpose(1, 2)
+                            .reshape(
+                                batch_size * sequence_length,
+                                self.num_key_value_heads,
+                                self.head_dim,
+                            )
+                            .contiguous()
+                        )
+                        varlen_out = varlen_fn(
+                            q_flat,
+                            k_flat,
+                            v_flat,
+                            cu_seqlens_q=cu_seqlens,
+                            cu_seqlens_k=cu_seqlens,
+                            max_seqlen_q=max_seqlen,
+                            max_seqlen_k=max_seqlen,
+                            dropout_p=dropout_p,
+                            causal=True,
+                        )
+                        _assert_finite(varlen_out, "attention.flash_varlen")
+                        dispatched_attn_output = varlen_out.reshape(
+                            batch_size,
+                            sequence_length,
+                            self.num_attention_heads,
+                            self.head_dim,
+                        )
+                elif mask_kind == "flex_attention":
+                    flex_fn, _ = _resolve_flex_attention()
+                    if callable(flex_fn):
+                        supports_flex_gqa = False
+                        try:
+                            params = inspect.signature(flex_fn).parameters
+                            supports_flex_gqa = "enable_gqa" in params or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in params.values()
+                            )
+                        except (TypeError, ValueError):
+                            supports_flex_gqa = False
+                        flex_k = key_states
+                        flex_v = value_states
+                        if is_gqa and not supports_flex_gqa:
+                            flex_k = _repeat_kv(flex_k, self.num_key_value_groups)
+                            flex_v = _repeat_kv(flex_v, self.num_key_value_groups)
+                        flex_kwargs: dict[str, Any] = {"block_mask": mask_payload}
+                        if supports_flex_gqa:
+                            flex_kwargs["enable_gqa"] = is_gqa
+                        flex_out = flex_fn(query_states, flex_k, flex_v, **flex_kwargs)
+                        _assert_finite(flex_out, "attention.flex")
+                        dispatched_attn_output = flex_out.transpose(1, 2)
+
+            if dispatched_attn_output is not None:
+                attn_output = dispatched_attn_output
+            else:
+                supports_enable_gqa = _sdpa_supports_enable_gqa()
+                if not supports_enable_gqa:
+                    key_states = _repeat_kv(
+                        key_states,
+                        self.num_key_value_groups,
+                    )
+                    value_states = _repeat_kv(
+                        value_states,
+                        self.num_key_value_groups,
+                    )
+
+                sdpa_mask = attention_mask
+                if sdpa_mask is not None and sdpa_mask.ndim == 2:
                     causal_mask = torch.ones(
                         (sequence_length, sequence_length),
                         dtype=torch.bool,
                         device=query_states.device,
                     ).tril()
-                    sdpa_mask = causal_mask[None, None, :, :] & seg_mask
-                elif sdpa_mask.dtype == torch.bool:
-                    sdpa_mask = sdpa_mask & seg_mask
-                else:
-                    sdpa_mask = sdpa_mask.masked_fill(
-                        ~seg_mask, torch.finfo(sdpa_mask.dtype).min
+                    sdpa_mask = (
+                        causal_mask[None, None, :, :]
+                        & sdpa_mask.bool()[:, None, None, :]
                     )
+                if segment_ids is not None:
+                    seg_mask = (
+                        segment_ids[:, None, :, None]
+                        == segment_ids[:, None, None, :]
+                    )
+                    if sdpa_mask is None:
+                        causal_mask = torch.ones(
+                            (sequence_length, sequence_length),
+                            dtype=torch.bool,
+                            device=query_states.device,
+                        ).tril()
+                        sdpa_mask = causal_mask[None, None, :, :] & seg_mask
+                    elif sdpa_mask.dtype == torch.bool:
+                        sdpa_mask = sdpa_mask & seg_mask
+                    else:
+                        sdpa_mask = sdpa_mask.masked_fill(
+                            ~seg_mask, torch.finfo(sdpa_mask.dtype).min
+                        )
 
-            attn_output = F.scaled_dot_product_attention(
-                query_states,
-                key_states,
-                value_states,
-                attn_mask=sdpa_mask,
-                dropout_p=(
-                    self.attention_dropout
-                    if self.training
-                    else 0.0
-                ),
-                is_causal=sdpa_mask is None,
-            )
-            _assert_finite(attn_output, "attention.sdpa")
-            attn_output = attn_output.transpose(1, 2)
+                sdpa_kwargs: dict[str, Any] = {
+                    "attn_mask": sdpa_mask,
+                    "dropout_p": dropout_p,
+                    "is_causal": sdpa_mask is None,
+                }
+                if supports_enable_gqa:
+                    sdpa_kwargs["enable_gqa"] = is_gqa
+                attn_output = F.scaled_dot_product_attention(
+                    query_states,
+                    key_states,
+                    value_states,
+                    **sdpa_kwargs,
+                )
+                _assert_finite(attn_output, "attention.sdpa")
+                attn_output = attn_output.transpose(1, 2)
 
         if self.o_gate_proj is not None:
             gate = torch.sigmoid(self.o_gate_proj(hidden_states)).unsqueeze(-1)
