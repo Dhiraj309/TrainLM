@@ -3508,7 +3508,11 @@ class TrainLMTrainer:
                     remaining -= 1
                 except StopIteration:
                     iterator = iter(engine.train_dataloader)
-        engine._train_iterator = iterator
+        engine._train_iterator = (
+            engine._wrap_train_iterator(iterator)
+            if callable(getattr(engine, "_wrap_train_iterator", None))
+            else iterator
+        )
         # Iterator reconstruction may execute dataset code. Restore training
         # RNG only after positioning so the next model operation sees the
         # exact checkpoint state.

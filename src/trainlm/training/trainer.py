@@ -573,9 +573,8 @@ class Trainer:
             return _PreparedHostBatch(task_batch, counts)
         return raw_batch
 
-    def _new_train_iterator(self) -> Iterator:
+    def _wrap_train_iterator(self, raw_iter: Iterator) -> Iterator:
         self._close_prefetcher()
-        raw_iter = iter(self.train_dataloader)
         if getattr(self, "_prefetch_batches", False):
             from trainlm.runtime.prefetch import AsyncBatchPrefetcher
 
@@ -603,6 +602,9 @@ class Trainer:
             self._active_prefetcher = prefetcher
             return prefetcher
         return raw_iter
+
+    def _new_train_iterator(self) -> Iterator:
+        return self._wrap_train_iterator(iter(self.train_dataloader))
 
     def _next_batch(self):
         if self._train_iterator is None:
@@ -1632,9 +1634,8 @@ class Trainer:
         success = False
         try:
             self.runtime.before_checkpoint("resume")
-            result = self._checkpoint_loader(self, source)
             self._close_prefetcher()
-            self._train_iterator = None
+            result = self._checkpoint_loader(self, source)
             self._compiled_stateless_opt_fn = None
             self._compiled_stateless_opt_active = False
             self._compiled_stateless_opt_params = ()
