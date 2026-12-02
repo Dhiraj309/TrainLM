@@ -9,16 +9,20 @@ keeping legacy direct-dataset contracts intact), moved `prepare_batch_on_host`
 off-thread into [`AsyncBatchPrefetcher`](../src/trainlm/runtime/prefetch.py) with
 deterministic `last_consumed_state` checkpoint resume, and vectorized
 [`manifest.py`](../src/trainlm/data/manifest.py) / `_inspect_legacy_uint16_bin`
-shard scanning with reusable `bytearray` buffers and `torch.frombuffer` across
-`uint16`/`uint32`/`int32`/`int64` (`little`/`big` endian). Verified on GitHub
-Actions CPU CI (`core-current` & `core-minimum`: `1236 passed, 3 skipped`); (2)
-Phase 2 added standalone [`benchmarks/ablation_abc_ceiling.py`](../benchmarks/ablation_abc_ceiling.py)
+shard scanning with reusable `bytearray` buffers, `_read_up_to` partial-read
+reassembly, and `torch.frombuffer` across `uint16`/`uint32`/`int32`/`int64`
+(`little`/`big` endian); (2) Phase 2 added standalone
+[`benchmarks/ablation_abc_ceiling.py`](../benchmarks/ablation_abc_ceiling.py)
 and smoke tests [`tests/benchmarks/test_ablation_abc_ceiling.py`](../tests/benchmarks/test_ablation_abc_ceiling.py)
 comparing Run A (production host pipeline), Run B (pinned dummy CPU batches),
-and Run C (device-staged dummy batches with deferred `.item()` sync) alongside
-`BenchmarkResult` schema alignment and optional profiler/shard/checkpoint pause
-probes. No Rust/PyO3 dependencies were added; live TPU v5e-1 / MI300X A/B/C
-hardware runs remain owner-run.
+and Run C (device-staged dummy batches) under identical `logging_steps` /
+`materialize_loss_every_steps` sync cadence alongside `BenchmarkResult` schema
+alignment and optional profiler/shard/checkpoint pause probes. Pre-merge checks
+verified `AsyncBatchPrefetcher` unaliased tensor ownership and `last_consumed_state`
+isolation, `uint32 >= 2^31` high-bit parity, truncated tail errors, `O(1)`
+`_prepare_task_batch` execution, and Arm A/B/C sync parity. No Rust/PyO3
+dependencies were added; live TPU v5e-1 / MI300X A/B/C hardware runs remain
+owner-run.
 
 **AMD Instinct MI300X (`gfx942`) / ROCm Attention, Compile, Dataloader & Peak FLOPs Fast Path (2026-11-29):**
 on branch `feat/mi300x-rocm-mfu-fastpath` (from merged `main` `8ae148d`): (1) added

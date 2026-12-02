@@ -85,6 +85,17 @@ def test_ablation_abc_ceiling_cpu_smoke_and_schema_contract(tmp_path: Path) -> N
         restored = BenchmarkResult.from_dict(bench_dict)
         assert restored.device_synchronized is True
 
+    assert (
+        report["arms"]["A"]["logging_steps"]
+        == report["arms"]["B"]["logging_steps"]
+        == report["arms"]["C"]["logging_steps"]
+    )
+    assert (
+        report["arms"]["A"]["materialize_loss_every_steps"]
+        == report["arms"]["B"]["materialize_loss_every_steps"]
+        == report["arms"]["C"]["materialize_loss_every_steps"]
+    )
+
     assert report["arms"]["A"]["checkpoint_pause_seconds"] is not None
     assert report["arms"]["A"]["checkpoint_pause_seconds"] > 0.0
     assert (trace_dir / "arm_A_steps_3_6.json").is_file()

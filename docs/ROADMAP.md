@@ -4,14 +4,18 @@
 on branch `perf/zero-rust-host-fastpath` (PR #210): (1) completed Phase 1 zero-Rust
 hot-path optimizations across `src/trainlm/data/` (`reader.py`, `partition.py`,
 `cursor.py`, `public.py`, `manifest.py`), `src/trainlm/runtime/prefetch.py`,
-`src/trainlm/training/trainer.py`, and `src/trainlm/api.py`, with parity and
-`100 MB` shard validation tests in `tests/data/test_zero_rust_hotpath_optimizations.py`
-(`1236 passed, 3 skipped` on CPU CI); and (2) added the Phase 2 standalone
-Run A/B/C ceiling ablation harness `benchmarks/ablation_abc_ceiling.py` and CPU
-smoke/schema tests `tests/benchmarks/test_ablation_abc_ceiling.py` plus
-read-only audits of `loop_depth_schedule` graph compilation, multi-GPU
-`TorchRuntime` gaps, and synchronous checkpoint stalls. No Rust dependencies were
-added; live TPU v5e-1 / MI300X A/B/C hardware measurements remain owner-run.
+`src/trainlm/training/trainer.py`, and `src/trainlm/api.py`, including `_read_up_to`
+partial-read reassembly in `_inspect_legacy_uint16_bin` and regression tests for
+`uint32 >= 2^31`, truncated tail bytes, `O(1)` `_prepare_task_batch`, prefetch
+`last_consumed_state` isolation, and `104 MiB` shard validation speedup in
+`tests/data/test_zero_rust_hotpath_optimizations.py`; and (2) added the Phase 2
+standalone Run A/B/C ceiling ablation harness `benchmarks/ablation_abc_ceiling.py`
+(with identical `logging_steps` / `materialize_loss_every_steps` sync cadence
+across Arms A, B, and C) and CPU smoke/schema tests
+`tests/benchmarks/test_ablation_abc_ceiling.py` plus read-only audits of
+`loop_depth_schedule` graph compilation, multi-GPU `TorchRuntime` gaps, and
+synchronous checkpoint stalls. No Rust dependencies were added; live TPU v5e-1 /
+MI300X A/B/C hardware measurements remain owner-run.
 
 **AMD Instinct MI300X (`gfx942`) / ROCm Attention, Compile, Dataloader & Peak FLOPs Fast Path (2026-11-29):**
 on branch `feat/mi300x-rocm-mfu-fastpath` (from merged `main` `8ae148d`): (1) updated

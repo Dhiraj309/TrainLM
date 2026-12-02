@@ -21,6 +21,7 @@ from .huggingface import HuggingFacePackedShardSource, HuggingFaceShardSourceCon
 from .manifest import (
     PackedBinaryShardManifest,
     ValidatedPackedBinaryShard,
+    _read_up_to,
     validate_packed_binary_shard,
 )
 from .partition import PartitionedPackedBatchReader, plan_packed_batch_partition
@@ -697,15 +698,12 @@ def _inspect_legacy_uint16_bin(
     with path.open("rb") as handle:
         remaining_header = header_bytes
         while remaining_header:
-            read_n = handle.readinto(mv[: min(chunk_cap, remaining_header)])
+            read_n = _read_up_to(handle, mv, min(chunk_cap, remaining_header))
             if not read_n:
                 raise ValueError("Packed token shard ends inside its header.")
             digest.update(mv[:read_n])
             remaining_header -= read_n
-        while True:
-            read_n = handle.readinto(buf)
-            if not read_n:
-                break
+        while read_n := _read_up_to(handle, mv, chunk_cap):
             chunk_mv = mv[:read_n]
             digest.update(chunk_mv)
             if read_n % 2:

@@ -11,9 +11,10 @@ steps 1..5, measured steady-state window steps 6..25):
   Pre-allocated CPU (pinned on CUDA/ROCm) ``_PreparedHostBatch`` iterator ->
   H2D -> device step (zero shard I/O, zero ``prepare_batch_on_host``).
 - Run C (Device-Staged Ceiling):
-  Pre-staged on-device HBM ``_PreparedHostBatch`` iterator with
-  ``materialize_loss_every_steps = steps`` (zero shard I/O, zero host prep,
-  zero H2D transfer, zero per-step loss ``.item()`` sync).
+  Pre-staged on-device HBM ``_PreparedHostBatch`` iterator with identical
+  ``logging_steps`` / ``materialize_loss_every_steps`` cadence to Arms A/B
+  (isolating zero shard I/O, zero host prep, zero H2D transfer without
+  confounding ``.item()`` sync cadence differences).
 
 Also supports optional 100 MiB shard validation throughput benchmarking,
 checkpoint pause measurement, and ``torch.profiler`` capture over steps 6..15.
@@ -351,7 +352,7 @@ def _execute_arm(
         except Exception:
             pass
 
-    logging_steps = max(1, warmup_steps) if arm_name != "C" else steps
+    logging_steps = max(1, warmup_steps)
     accelerator = args.device_mode
     use_prefetch = True if arm_name == "A" else False
 
@@ -602,6 +603,10 @@ def _execute_arm(
             "steps": steps,
             "warmup_steps": warmup_steps,
             "measured_steps": measured_steps,
+            "logging_steps": int(logging_steps),
+            "materialize_loss_every_steps": int(
+                getattr(trainer.engine.config.trainer, "materialize_loss_every_steps", logging_steps)
+            ),
             "step_timing_mode": (
                 "per_step_synchronized" if args.sync_each_step else "window_synchronized"
             ),

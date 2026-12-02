@@ -8,6 +8,7 @@ import hashlib
 import struct
 import sys
 import time
+import warnings
 
 import pytest
 
@@ -290,12 +291,240 @@ def test_manifest_validation_throughput_100mb_shard(tmp_path):
     vec_mb_s = size_mb / max(1e-9, vec_seconds)
     scalar_mb_s = size_mb / max(1e-9, scalar_seconds)
     speedup = scalar_seconds / max(1e-9, vec_seconds)
-    print(
-        f"\n[Shard 100MB Validation] vectorized={vec_seconds:.3f}s ({vec_mb_s:.1f} MB/s) | "
-        f"scalar_iter_unpack={scalar_seconds:.3f}s ({scalar_mb_s:.1f} MB/s) | speedup={speedup:.2f}x",
-        flush=True,
+    perf_summary = (
+        f"[Shard 100MB Validation] vectorized={vec_seconds:.3f}s ({vec_mb_s:.1f} MB/s) | "
+        f"scalar_iter_unpack={scalar_seconds:.3f}s ({scalar_mb_s:.1f} MB/s) | speedup={speedup:.2f}x"
     )
+    print(f"\n{perf_summary}", flush=True)
+    warnings.warn(perf_summary, UserWarning, stacklevel=1)
     assert speedup >= 3.0
+
+
+@pytest.mark.parametrize("byte_order", ["little", "big"])
+def test_manifest_uint32_high_bit_values_and_out_of_vocab(tmp_path, byte_order):
+    pytest.importorskip("torch")
+    from trainlm.data.manifest import (
+        PackedBinaryShardManifest,
+        validate_packed_binary_shard,
+    )
+
+    prefix = "<" if byte_order == "little" else ">"
+    high_bit_tokens = (0, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF)
+    raw = struct.pack(f"{prefix}4I", *high_bit_tokens)
+    path = tmp_path / f"uint32_high_{byte_order}.bin"
+    path.write_bytes(raw)
+
+    ok_manifest = PackedBinaryShardManifest(
+        schema_version=1,
+        shard_id=f"high_{byte_order}",
+        data_path=path.name,
+        compatibility_profile="explicit_v1",
+        header_bytes=0,
+        token_dtype="uint32",
+        byte_order=byte_order,
+        token_count=len(high_bit_tokens),
+        token_id_min=0,
+        token_id_max=0xFFFFFFFF,
+        vocab_size=0x1_0000_0000,
+        file_size_bytes=len(raw),
+        sha256=hashlib.sha256(raw).hexdigest(),
+    )
+    validated = validate_packed_binary_shard(
+        ok_manifest, path, chunk_bytes=8, chunk_tokens=2
+    )
+    assert validated.token_id_min == 0
+    assert validated.token_id_max == 0xFFFFFFFF
+
+    # Ensure uint32 >= 2^31 exceeding vocab_size is reported as positive unsigned ID.
+    bad_manifest = PackedBinaryShardManifest(
+        schema_version=1,
+        shard_id=f"high_oob_{byte_order}",
+        data_path=path.name,
+        compatibility_profile="explicit_v1",
+        header_bytes=0,
+        token_dtype="uint32",
+        byte_order=byte_order,
+        token_count=len(high_bit_tokens),
+        token_id_min=0,
+        token_id_max=2_200_000_000,
+        vocab_size=2_200_000_001,
+        file_size_bytes=len(raw),
+        sha256=hashlib.sha256(raw).hexdigest(),
+    )
+    with pytest.raises(ValueError, match="Token id 4294967295 is outside"):
+        validate_packed_binary_shard(
+            bad_manifest, path, chunk_bytes=8, chunk_tokens=2
+        )
+
+
+def test_manifest_and_legacy_bin_partial_readinto_and_truncated_tail_bytes(tmp_path):
+    pytest.importorskip("torch")
+    from trainlm.data.manifest import (
+        DocumentIndex,
+        PackedBinaryShardManifest,
+        TokenSidecar,
+        _scan_and_hash_tokens,
+        _validate_document_index,
+        _validate_token_sidecar,
+    )
+    from trainlm.data.public import _inspect_legacy_uint16_bin
+
+    class _ShortReadHandle:
+        def __init__(self, inner, max_read: int = 3) -> None:
+            self._inner = inner
+            self._max_read = max_read
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+        def readinto(self, buf):
+            view = memoryview(buf).cast("B")
+            n = min(len(view), self._max_read)
+            data = self._inner.read(n)
+            if not data:
+                return 0
+            view[: len(data)] = data
+            return len(data)
+
+    class _ShortReadPath:
+        def __init__(self, real_path, max_read: int = 3) -> None:
+            self._real_path = real_path
+            self._max_read = max_read
+
+        def stat(self):
+            return self._real_path.stat()
+
+        def open(self, mode="rb"):
+            return _ShortReadHandle(self._real_path.open(mode), max_read=self._max_read)
+
+    # 1. Partial/short readinto (3 bytes/call) must reassemble cleanly without false truncation.
+    u32_tokens = (1, 0x80000001, 7, 19, 25)
+    u32_raw = struct.pack("<5I", *u32_tokens)
+    u32_path = tmp_path / "short_u32.bin"
+    u32_path.write_bytes(u32_raw)
+    u32_manifest = PackedBinaryShardManifest(
+        schema_version=1,
+        shard_id="short_u32",
+        data_path=u32_path.name,
+        compatibility_profile="explicit_v1",
+        header_bytes=0,
+        token_dtype="uint32",
+        byte_order="little",
+        token_count=len(u32_tokens),
+        token_id_min=min(u32_tokens),
+        token_id_max=max(u32_tokens),
+        vocab_size=0x90000000,
+        file_size_bytes=len(u32_raw),
+        sha256=hashlib.sha256(u32_raw).hexdigest(),
+    )
+    cnt, tmin, tmax, sha, bad = _scan_and_hash_tokens(
+        u32_manifest, _ShortReadPath(u32_path, max_read=3), chunk_bytes=8, chunk_tokens=2
+    )
+    assert (cnt, tmin, tmax, sha, bad) == (
+        len(u32_tokens),
+        min(u32_tokens),
+        max(u32_tokens),
+        hashlib.sha256(u32_raw).hexdigest(),
+        None,
+    )
+
+    u16_tokens = (3, 17, 42, 65000, 9)
+    u16_raw = bytes(10) + struct.pack("<5H", *u16_tokens)
+    u16_path = tmp_path / "short_u16.bin"
+    u16_path.write_bytes(u16_raw)
+    legacy_manifest, legacy_val = _inspect_legacy_uint16_bin(
+        _ShortReadPath(u16_path, max_read=3),
+        shard_id="short_u16",
+        data_path=u16_path.name,
+        header_bytes=10,
+        vocab_size=65536,
+    )
+    assert (legacy_val.token_count, legacy_val.token_id_min, legacy_val.token_id_max) == (
+        5,
+        3,
+        65000,
+    )
+    assert legacy_manifest.sha256 == hashlib.sha256(u16_raw).hexdigest()
+
+    # 2. Truncated tail bytes must raise ValueError matching pre-PR contracts.
+    trunc_path = tmp_path / "trunc_u32.bin"
+    trunc_path.write_bytes(u32_raw[:-1])
+    with pytest.raises(ValueError, match="incomplete value"):
+        _scan_and_hash_tokens(u32_manifest, trunc_path, chunk_bytes=8, chunk_tokens=2)
+
+    offsets = struct.pack("<3Q", 0, 2, 5)
+    # Force _validate_document_index partial tail check cleanly
+    idx_exact = tmp_path / "exact_trunc.u64"
+    idx_exact.write_bytes(offsets[:21])
+    idx_manifest_trunc = PackedBinaryShardManifest(
+        schema_version=1,
+        shard_id="trunc_idx2",
+        data_path=u32_path.name,
+        compatibility_profile="explicit_v1",
+        header_bytes=0,
+        token_dtype="uint32",
+        byte_order="little",
+        token_count=len(u32_tokens),
+        token_id_min=min(u32_tokens),
+        token_id_max=max(u32_tokens),
+        vocab_size=0x90000000,
+        file_size_bytes=len(u32_raw),
+        sha256=hashlib.sha256(u32_raw).hexdigest(),
+        documents=DocumentIndex(
+            storage="uint64_offsets",
+            document_count=2,
+            path=idx_exact.name,
+            sha256=hashlib.sha256(offsets[:21]).hexdigest(),
+            size_bytes=24,
+        ),
+    )
+    class _FakeStatPath:
+        def __init__(self, p, fake_size):
+            self._p = p
+            self._size = fake_size
+
+        def is_file(self):
+            return True
+
+        def stat(self):
+            return type("_S", (), {"st_size": self._size})()
+
+        def open(self, mode="rb"):
+            return self._p.open(mode)
+
+    with pytest.raises(ValueError, match="incomplete offset"):
+        _validate_document_index(
+            idx_manifest_trunc, _FakeStatPath(idx_exact, 24), chunk_bytes=16
+        )
+
+    tgt_bytes = struct.pack("<5q", 1, 2, 3, 4, 5)[:37]
+    tgt_path = tmp_path / "trunc.targets"
+    tgt_path.write_bytes(tgt_bytes)
+    tgt_sidecar = TokenSidecar(
+        path=tgt_path.name,
+        dtype="int64",
+        sha256=hashlib.sha256(tgt_bytes).hexdigest(),
+        size_bytes=40,
+    )
+    with pytest.raises(ValueError, match="target_ids sidecar ends with an incomplete value"):
+        _validate_token_sidecar(
+            u32_manifest, tgt_sidecar, _FakeStatPath(tgt_path, 40), name="target_ids", chunk_bytes=16
+        )
+
+    u16_trunc_path = tmp_path / "trunc_u16.bin"
+    u16_trunc_path.write_bytes(u16_raw[:-1])
+    with pytest.raises(ValueError, match="incomplete token"):
+        _inspect_legacy_uint16_bin(
+            _FakeStatPath(u16_trunc_path, len(u16_raw)),
+            shard_id="trunc_u16",
+            data_path=u16_trunc_path.name,
+            header_bytes=10,
+            vocab_size=65536,
+        )
 
 
 def test_packed_bin_trainer_fast_path_and_24_step_loss_parity(tmp_path):
@@ -372,7 +601,36 @@ def test_packed_bin_trainer_fast_path_and_24_step_loss_parity(tmp_path):
         assert opt_trainer.engine.task.assume_all_supervised is True
         first_batch = next(iter(opt_trainer.engine.train_dataloader))
         assert "attention_mask" not in first_batch and "loss_mask" not in first_batch
-        tb, cnts = opt_trainer.engine.task.prepare_batch_on_host(first_batch)
+
+        orig_clone = torch.Tensor.clone
+        orig_masked_fill = torch.Tensor.masked_fill_
+        orig_item = torch.Tensor.item
+        op_counts = {"clone": 0, "masked_fill_": 0, "item": 0}
+
+        def _count_clone(self, *args, **kwargs):
+            op_counts["clone"] += 1
+            return orig_clone(self, *args, **kwargs)
+
+        def _count_masked_fill(self, *args, **kwargs):
+            op_counts["masked_fill_"] += 1
+            return orig_masked_fill(self, *args, **kwargs)
+
+        def _count_item(self, *args, **kwargs):
+            op_counts["item"] += 1
+            return orig_item(self, *args, **kwargs)
+
+        torch.Tensor.clone = _count_clone
+        torch.Tensor.masked_fill_ = _count_masked_fill
+        torch.Tensor.item = _count_item
+        try:
+            tb, cnts = opt_trainer.engine.task.prepare_batch_on_host(first_batch)
+        finally:
+            torch.Tensor.clone = orig_clone
+            torch.Tensor.masked_fill_ = orig_masked_fill
+            torch.Tensor.item = orig_item
+
+        assert op_counts == {"clone": 0, "masked_fill_": 0, "item": 0}
+        assert tb["labels"] is first_batch["input_ids"]
         assert cnts.supervised_tokens == 2 * 15
         assert cnts.ignored_tokens == 0
         assert "loss_mask" not in tb
@@ -426,6 +684,7 @@ def test_async_batch_prefetcher_cursor_resume_determinism(tmp_path):
     from types import SimpleNamespace
     from trainlm import PackedBinDataset, TrainLMTrainer, TrainLMTrainingArguments
     from trainlm.data.writer import write_packed_binary_shard
+    from trainlm.runtime.prefetch import AsyncBatchPrefetcher
 
     class TinyLM(nn.Module):
         def __init__(self):
@@ -440,6 +699,28 @@ def test_async_batch_prefetcher_cursor_resume_determinism(tmp_path):
     tokens = [((i * 7 + 3) % 15) + 1 for i in range(64 * 8)]
     data_dir = tmp_path / "prefetch_resume"
     write_packed_binary_shard([tokens], data_dir, shard_id="train", vocab_size=16)
+
+    # 0. Verify background worker prefetching ahead does NOT advance last_consumed_state
+    ds_probe = PackedBinDataset.from_directory(data_dir, sequence_length=8, split="train", seed=11)
+    try:
+        loader_probe = torch.utils.data.DataLoader(ds_probe, batch_size=2, num_workers=0)
+        pf = AsyncBatchPrefetcher(iter(loader_probe), snapshot_state=ds_probe.state_dict, prefetch_depth=2)
+        try:
+            # Give background worker time to prefetch ahead while main thread has not consumed yet.
+            time.sleep(0.05)
+            assert pf.last_consumed_state is None
+            first = next(pf)
+            assert pf.last_consumed_state["cursor"]["next_partition_index"] == 2
+            second = next(pf)
+            assert pf.last_consumed_state["cursor"]["next_partition_index"] == 4
+            assert first["input_ids"].data_ptr() != second["input_ids"].data_ptr()
+            time.sleep(0.05)
+        finally:
+            pf.close()
+        # Underlying dataset cursor prefetched past the 2 consumed batches (index > 4).
+        assert ds_probe.state_dict()["cursor"]["next_partition_index"] > 4
+    finally:
+        ds_probe.close()
 
     torch.manual_seed(11)
     init_model = TinyLM()
