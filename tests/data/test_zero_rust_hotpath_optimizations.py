@@ -630,7 +630,8 @@ def test_packed_bin_trainer_fast_path_and_24_step_loss_parity(tmp_path):
             torch.Tensor.item = orig_item
 
         assert op_counts == {"clone": 0, "masked_fill_": 0, "item": 0}
-        assert tb["labels"] is first_batch["input_ids"]
+        assert tb["labels"] is first_batch["labels"]
+        assert torch.equal(tb["labels"], first_batch["input_ids"])
         assert cnts.supervised_tokens == 2 * 15
         assert cnts.ignored_tokens == 0
         assert "loss_mask" not in tb
