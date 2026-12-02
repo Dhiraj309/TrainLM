@@ -52,10 +52,15 @@ def test_ablation_abc_ceiling_cpu_smoke_and_schema_contract(tmp_path: Path) -> N
             "--output-json",
             str(out_json),
         ],
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
     )
+    if proc.returncode != 0:
+        pytest.fail(
+            f"ablation_abc_ceiling.py failed with exit code {proc.returncode}\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
     assert out_json.is_file()
     report = json.loads(out_json.read_text(encoding="utf-8"))
     assert report["schema_version"] == 1

@@ -200,13 +200,12 @@ def _create_synthetic_shard_dir(
     micro_batch_size: int,
     grad_accum: int,
     steps: int,
-    token_dtype: str,
 ) -> Path:
     import torch
     from trainlm.data.writer import write_packed_binary_shard
 
     shard_dir = root / "synthetic_shards"
-    total_seqs = micro_batch_size * grad_accum * steps + 4
+    total_seqs = micro_batch_size * grad_accum * (steps + 2) + 4
     total_tokens = total_seqs * sequence_length + 64
     gen = torch.Generator().manual_seed(2026)
     tokens = torch.randint(1, vocab_size, (total_tokens,), generator=gen).tolist()
@@ -218,7 +217,6 @@ def _create_synthetic_shard_dir(
         shard_dir,
         shard_id="ablation_0000",
         vocab_size=vocab_size,
-        token_dtype=token_dtype,
     )
     return shard_dir
 
@@ -327,7 +325,8 @@ def _execute_arm(
     from trainlm import PackedBinDataset, TrainLMTrainer, TrainLMTrainingArguments
     from trainlm.benchmark import BenchmarkResult, calculate_causal_lm_flops
     from trainlm.training.callback import TrainerCallback
-    from trainlm.training.performance import build_performance_summary
+    from dataclasses import replace
+    from trainlm.training.performance import _model_geometry
     from trainlm.training.trainer import _PreparedHostBatch
 
     model = deepcopy(base_model)
@@ -370,7 +369,6 @@ def _execute_arm(
         fp16=(args.precision == "fp16"),
         torch_compile=bool(args.torch_compile),
         torch_compile_mode=args.torch_compile_mode,
-        compile_training_step=bool(args.compile_training_step),
         dataloader_num_workers=0,
         prefetch_batches=use_prefetch,
         loss_implementation="chunked_linear",
@@ -466,6 +464,14 @@ def _execute_arm(
         callbacks=[timing_cb],
     )
     timing_cb.runtime = trainer.runtime
+    if args.compile_training_step:
+        trainer.engine.config = replace(
+            trainer.engine.config,
+            trainer=replace(
+                trainer.engine.config.trainer,
+                compile_training_step=True,
+            ),
+        )
 
     try:
         if arm_name in {"B", "C"}:
@@ -485,9 +491,6 @@ def _execute_arm(
                 num_batches=steps * args.grad_accum + 2,
                 batch_size=args.micro_batch_size,
             )
-            if arm_name == "C":
-                # Suppress intermediate host .item() loss syncs inside the ceiling arm.
-                trainer.engine.config.trainer.materialize_loss_every_steps = steps
 
         trainer.train()
 
@@ -523,17 +526,7 @@ def _execute_arm(
 
         geom = summary.get("model_geometry")
         if not isinstance(geom, dict):
-            geom = build_performance_summary(
-                measurements={
-                    "measured_optimizer_steps": measured_steps,
-                    "supervised_tokens": steady_tokens_local,
-                    "wall_seconds": steady_wall,
-                    "tokens_per_second": steady_tokens_local / steady_wall,
-                },
-                model=trainer.model,
-                runtime=trainer.runtime,
-                sequence_length=args.sequence_length,
-            ).get("model_geometry")
+            geom = _model_geometry(trainer.model, getattr(trainer.model, "config", None))
 
         flops = calculate_causal_lm_flops(
             parameter_count=int(geom["parameter_count"]),
@@ -676,7 +669,6 @@ def run_ablation(args: argparse.Namespace) -> dict[str, Any]:
                 micro_batch_size=args.micro_batch_size,
                 grad_accum=args.grad_accum,
                 steps=args.steps,
-                token_dtype=args.dtype,
             )
 
         arms: dict[str, Any] = {}
