@@ -380,7 +380,12 @@ class PartitionedPackedBatchReader:
     def __len__(self) -> int:
         return len(self.plan.batch_indices)
 
-    def read_batch(self, partition_index: int) -> dict[str, Any]:
+    def read_batch(
+        self,
+        partition_index: int,
+        *,
+        include_trivial_masks: bool = True,
+    ) -> dict[str, Any]:
         if isinstance(partition_index, bool) or not isinstance(
             partition_index, int
         ):
@@ -388,7 +393,10 @@ class PartitionedPackedBatchReader:
         if partition_index < 0 or partition_index >= len(self):
             raise IndexError(f"Partition index out of range: {partition_index}")
         global_index = self.plan.batch_indices[partition_index]
-        batch = self.reader.read_batch(global_index)
+        batch = self.reader.read_batch(
+            global_index,
+            include_trivial_masks=include_trivial_masks,
+        )
         return {
             **batch,
             "global_batch_index": global_index,

@@ -19,12 +19,15 @@ class AsyncBatchPrefetcher(Iterator[Any]):
         source: Iterator[Any],
         *,
         transform: Callable[[Any], Any] | None = None,
+        snapshot_state: Callable[[], Any] | None = None,
         prefetch_depth: int = 2,
     ) -> None:
         if isinstance(prefetch_depth, bool) or not isinstance(prefetch_depth, int) or prefetch_depth < 1:
             raise ValueError("prefetch_depth must be a positive integer.")
         self._source = source
         self._transform = transform
+        self._snapshot_state = snapshot_state
+        self._last_consumed_state: Any = None
         self._queue: queue.Queue[Any] = queue.Queue(maxsize=prefetch_depth)
         self._stop_event = threading.Event()
         self._closed = False
@@ -35,20 +38,29 @@ class AsyncBatchPrefetcher(Iterator[Any]):
         )
         self._thread.start()
 
+    @property
+    def last_consumed_state(self) -> Any:
+        return self._last_consumed_state
+
     def _worker(self) -> None:
         try:
             while not self._stop_event.is_set():
                 try:
                     item = next(self._source)
                 except StopIteration:
-                    self._put_or_stop((_SENTINEL, None))
+                    self._put_or_stop((_SENTINEL, None, None))
                     return
+                item_state = (
+                    self._snapshot_state()
+                    if self._snapshot_state is not None
+                    else None
+                )
                 if self._transform is not None:
                     item = self._transform(item)
-                if not self._put_or_stop((None, item)):
+                if not self._put_or_stop((None, item, item_state)):
                     return
         except BaseException as exc:  # pragma: no cover - defensive forwarding
-            self._put_or_stop((exc, None))
+            self._put_or_stop((exc, None, None))
 
     def _put_or_stop(self, payload: Any) -> bool:
         while not self._stop_event.is_set():
@@ -65,13 +77,14 @@ class AsyncBatchPrefetcher(Iterator[Any]):
     def __next__(self) -> Any:
         if self._closed:
             raise StopIteration
-        payload, value = self._queue.get()
+        payload, value, item_state = self._queue.get()
         if payload is _SENTINEL:
             self.close()
             raise StopIteration
         if isinstance(payload, BaseException):
             self.close()
             raise payload
+        self._last_consumed_state = item_state
         return value
 
     def close(self) -> None:

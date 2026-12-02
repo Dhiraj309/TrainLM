@@ -38,6 +38,16 @@ def resolve_scheduled_num_loops(
     return int(schedule[idx])
 
 
+class _PreparedHostBatch:
+    """Container for host-prepared tensors produced on the prefetcher thread."""
+
+    __slots__ = ("task_batch", "counts")
+
+    def __init__(self, task_batch: Any, counts: Any) -> None:
+        self.task_batch = task_batch
+        self.counts = counts
+
+
 class Trainer:
     """Coordinates the end-to-end training lifecycle."""
 
@@ -554,13 +564,42 @@ class Trainer:
             finally:
                 self._active_prefetcher = None
 
+    def _prepare_batch_for_prefetch(self, raw_batch: Any) -> Any:
+        prepare_fn = getattr(self.task, "prepare_batch_on_host", None)
+        if not callable(prepare_fn) or not self._can_prepare_on_host(raw_batch):
+            return raw_batch
+        task_batch, counts = prepare_fn(raw_batch)
+        if getattr(counts, "exact", False) and getattr(counts, "supervised_tokens", 0) > 0:
+            return _PreparedHostBatch(task_batch, counts)
+        return raw_batch
+
     def _new_train_iterator(self) -> Iterator:
         self._close_prefetcher()
         raw_iter = iter(self.train_dataloader)
         if getattr(self, "_prefetch_batches", False):
             from trainlm.runtime.prefetch import AsyncBatchPrefetcher
 
-            prefetcher = AsyncBatchPrefetcher(raw_iter, prefetch_depth=2)
+            transform = (
+                self._prepare_batch_for_prefetch
+                if callable(getattr(self.task, "prepare_batch_on_host", None))
+                and callable(getattr(self.task, "training_step_prepared", None))
+                else None
+            )
+            dataset = getattr(self.train_dataloader, "dataset", None)
+            snapshot_state = (
+                dataset.state_dict
+                if (
+                    getattr(self.train_dataloader, "num_workers", 0) == 0
+                    and callable(getattr(dataset, "state_dict", None))
+                )
+                else None
+            )
+            prefetcher = AsyncBatchPrefetcher(
+                raw_iter,
+                transform=transform,
+                snapshot_state=snapshot_state,
+                prefetch_depth=2,
+            )
             self._active_prefetcher = prefetcher
             return prefetcher
         return raw_iter
@@ -710,8 +749,12 @@ class Trainer:
             and callable(getattr(self.task, "training_step_prepared", None))
         ):
             raw_batch = self._next_batch()
-            if self._can_prepare_on_host(raw_batch):
-                task_batch, counts = self.task.prepare_batch_on_host(raw_batch)
+            prepared_from_prefetch = isinstance(raw_batch, _PreparedHostBatch)
+            if prepared_from_prefetch or self._can_prepare_on_host(raw_batch):
+                if prepared_from_prefetch:
+                    task_batch, counts = raw_batch.task_batch, raw_batch.counts
+                else:
+                    task_batch, counts = self.task.prepare_batch_on_host(raw_batch)
                 self.state.micro_step += 1
                 if self._train_batches_per_epoch:
                     self.state.epoch = (
@@ -780,8 +823,12 @@ class Trainer:
             )
             if use_compiled_microbatch:
                 raw_batch = self._next_batch()
-                if self._can_prepare_on_host(raw_batch):
-                    task_batch, counts = self.task.prepare_batch_on_host(raw_batch)
+                prepared_from_prefetch = isinstance(raw_batch, _PreparedHostBatch)
+                if prepared_from_prefetch or self._can_prepare_on_host(raw_batch):
+                    if prepared_from_prefetch:
+                        task_batch, counts = raw_batch.task_batch, raw_batch.counts
+                    else:
+                        task_batch, counts = self.task.prepare_batch_on_host(raw_batch)
                     if counts.exact and counts.supervised_tokens > 0:
                         self.state.micro_step += 1
                         if self._train_batches_per_epoch:
@@ -816,17 +863,34 @@ class Trainer:
                         continue
                 self._train_iterator = self._prepend_batch(raw_batch)
 
-            if active_loops is not None:
+            next_item = self._next_batch()
+            if isinstance(next_item, _PreparedHostBatch):
+                if active_loops is not None:
+                    result = self.task.training_step_prepared(
+                        self.model,
+                        next_item.task_batch,
+                        next_item.counts,
+                        self.runtime,
+                        num_loops=active_loops,
+                    )
+                else:
+                    result = self.task.training_step_prepared(
+                        self.model,
+                        next_item.task_batch,
+                        next_item.counts,
+                        self.runtime,
+                    )
+            elif active_loops is not None:
                 result = self.task.training_step(
                     self.model,
-                    self._next_batch(),
+                    next_item,
                     self.runtime,
                     num_loops=active_loops,
                 )
             else:
                 result = self.task.training_step(
                     self.model,
-                    self._next_batch(),
+                    next_item,
                     self.runtime,
                 )
             self.state.micro_step += 1
@@ -1569,6 +1633,8 @@ class Trainer:
         try:
             self.runtime.before_checkpoint("resume")
             result = self._checkpoint_loader(self, source)
+            self._close_prefetcher()
+            self._train_iterator = None
             self._compiled_stateless_opt_fn = None
             self._compiled_stateless_opt_active = False
             self._compiled_stateless_opt_params = ()

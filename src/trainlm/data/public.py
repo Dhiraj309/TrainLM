@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from array import array
 from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import sys
 from typing import Any, Iterable, Mapping
 
 import torch
@@ -56,6 +58,7 @@ class PackedBinDataset(IterableDataset):
         epoch: int = 0,
         world_size: int = 1,
         rank: int = 0,
+        include_trivial_masks: bool = True,
     ) -> None:
         super().__init__()
         self.shards = tuple(shards)
@@ -75,6 +78,20 @@ class PackedBinDataset(IterableDataset):
         self._cursor: PackedDataCursor | None = None
         self._source_revision: str | None = None
         self._supervised_tokens_per_epoch_cache: int | None = None
+        self._emit_trivial_masks: bool = bool(include_trivial_masks)
+
+    @property
+    def has_supervision_sidecars(self) -> bool:
+        return any(
+            shard.manifest.target_ids is not None
+            or shard.manifest.loss_mask is not None
+            for shard in self.shards
+        )
+
+    def set_emit_trivial_masks(self, enabled: bool) -> None:
+        self._emit_trivial_masks = bool(enabled)
+        if self._cursor is not None:
+            self._cursor._include_trivial_masks = self._emit_trivial_masks
 
     @classmethod
     def from_directory(
@@ -392,34 +409,46 @@ class PackedBinDataset(IterableDataset):
         return count
 
     def __iter__(self):
+        include_masks = self._emit_trivial_masks or self.has_supervision_sidecars
         worker = get_worker_info()
         if worker is not None:
             for index in range(worker.id, len(self._partition), worker.num_workers):
-                yield self._public_example(self._partition.read_batch(index))
+                yield self._public_example(
+                    self._partition.read_batch(
+                        index, include_trivial_masks=include_masks
+                    )
+                )
             return
 
         if self._cursor is None or self._cursor.position >= len(self._partition):
             self._cursor = PackedDataCursor(
                 self._partition,
                 source_revision=self._source_revision,
+                include_trivial_masks=include_masks,
             )
+        else:
+            self._cursor._include_trivial_masks = include_masks
         for batch in self._cursor:
             yield self._public_example(batch)
 
     @staticmethod
     def _public_example(batch: Mapping[str, Any]) -> dict[str, torch.Tensor]:
-        return {
+        example = {
             "input_ids": batch["input_ids"].squeeze(0),
             "labels": batch["labels"].squeeze(0),
-            "attention_mask": batch["attention_mask"].squeeze(0),
-            "loss_mask": batch["loss_mask"].squeeze(0),
         }
+        if "attention_mask" in batch:
+            example["attention_mask"] = batch["attention_mask"].squeeze(0)
+        if "loss_mask" in batch:
+            example["loss_mask"] = batch["loss_mask"].squeeze(0)
+        return example
 
     def state_dict(self) -> dict[str, Any]:
         """Return the exact next-batch cursor for zero-worker iteration."""
         cursor = self._cursor or PackedDataCursor(
             self._partition,
             source_revision=self._source_revision,
+            include_trivial_masks=(self._emit_trivial_masks or self.has_supervision_sidecars),
         )
         return {"schema_version": 1, "cursor": cursor.state.to_dict()}
 
@@ -444,6 +473,7 @@ class PackedBinDataset(IterableDataset):
             self._partition,
             cursor_state,
             source_revision=self._source_revision,
+            include_trivial_masks=(self._emit_trivial_masks or self.has_supervision_sidecars),
         )
 
     def close(self) -> None:
@@ -661,21 +691,40 @@ def _inspect_legacy_uint16_bin(
     digest = hashlib.sha256()
     minimum: int | None = None
     maximum: int | None = None
+    chunk_cap = 8 * 1024 * 1024
+    buf = bytearray(chunk_cap)
+    mv = memoryview(buf)
     with path.open("rb") as handle:
         remaining_header = header_bytes
         while remaining_header:
-            chunk = handle.read(min(8 * 1024 * 1024, remaining_header))
-            if not chunk:
+            read_n = handle.readinto(mv[: min(chunk_cap, remaining_header)])
+            if not read_n:
                 raise ValueError("Packed token shard ends inside its header.")
-            digest.update(chunk)
-            remaining_header -= len(chunk)
-        while chunk := handle.read(8 * 1024 * 1024):
-            digest.update(chunk)
-            if len(chunk) % 2:
+            digest.update(mv[:read_n])
+            remaining_header -= read_n
+        while True:
+            read_n = handle.readinto(buf)
+            if not read_n:
+                break
+            chunk_mv = mv[:read_n]
+            digest.update(chunk_mv)
+            if read_n % 2:
                 raise ValueError("Packed uint16 shard ends with an incomplete token.")
-            tokens = torch.frombuffer(bytearray(chunk), dtype=torch.uint16).to(
-                dtype=torch.int32
-            )
+            if sys.byteorder == "little":
+                tokens = (
+                    torch.frombuffer(chunk_mv, dtype=torch.int16)
+                    .to(dtype=torch.int32)
+                    .bitwise_and_(0xFFFF)
+                )
+            else:
+                swapped = array("H")
+                swapped.frombytes(chunk_mv)
+                swapped.byteswap()
+                tokens = (
+                    torch.frombuffer(memoryview(swapped), dtype=torch.int16)
+                    .to(dtype=torch.int32)
+                    .bitwise_and_(0xFFFF)
+                )
             chunk_minimum = int(tokens.min().item())
             chunk_maximum = int(tokens.max().item())
             minimum = (

@@ -1651,6 +1651,19 @@ class TrainLMTrainer:
             )
         else:
             resolved_remat = self.args.loss_rematerialization
+        from trainlm.data import PackedBinDataset
+
+        all_dense_packed = (
+            isinstance(train_dataset, PackedBinDataset)
+            and not train_dataset.has_supervision_sidecars
+            and (
+                eval_dataset is None
+                or (
+                    isinstance(eval_dataset, PackedBinDataset)
+                    and not eval_dataset.has_supervision_sidecars
+                )
+            )
+        )
         self.engine = EngineTrainer(
             config=self._make_config(),
             model=self.model,
@@ -1662,6 +1675,7 @@ class TrainLMTrainer:
                 training_view=self.training_view,
                 logits_chunk_size=self.args.logits_chunk_size or 2048,
                 rematerialization=resolved_remat,
+                assume_all_supervised=all_dense_packed,
             ),
             train_dataloader=train_loader,
             eval_dataloader=eval_loader,
@@ -2004,6 +2018,10 @@ class TrainLMTrainer:
     ) -> DataLoader:
         if isinstance(source, DataLoader):
             return source
+        from trainlm.data import PackedBinDataset
+
+        if isinstance(source, PackedBinDataset) and not source.has_supervision_sidecars:
+            source.set_emit_trivial_masks(False)
         if not isinstance(source, (Dataset, IterableDataset)) and not (
             hasattr(source, "__getitem__") or hasattr(source, "__iter__")
         ):
@@ -2399,7 +2417,14 @@ class TrainLMTrainer:
         dataset_state_dict = getattr(dataset, "state_dict", None)
         if _is_iterable_dataset(dataset):
             self._validate_checkpoint_resume_data(engine)
-            dataset_state = dataset_state_dict()
+            prefetcher = getattr(engine, "_active_prefetcher", None)
+            if (
+                prefetcher is not None
+                and getattr(prefetcher, "last_consumed_state", None) is not None
+            ):
+                dataset_state = prefetcher.last_consumed_state
+            else:
+                dataset_state = dataset_state_dict()
             if dataset_state is None:
                 raise ValueError(
                     "The iterable dataset returned no cursor state; a resumable "
