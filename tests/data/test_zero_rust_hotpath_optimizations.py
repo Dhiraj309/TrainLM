@@ -378,6 +378,7 @@ def test_packed_bin_trainer_fast_path_and_24_step_loss_parity(tmp_path):
         assert "loss_mask" not in tb
         opt_ds._cursor = None
 
+        torch.manual_seed(42)
         opt_state = opt_trainer.train()
         assert opt_state.step == 24
         assert opt_state.tokens_seen == 24 * 2 * 15
@@ -409,6 +410,7 @@ def test_packed_bin_trainer_fast_path_and_24_step_loss_parity(tmp_path):
         # Force pre-edit trivial-mask slow path on the reference trainer
         ref_ds.set_emit_trivial_masks(True)
         ref_trainer.engine.task.assume_all_supervised = False
+        torch.manual_seed(42)
         ref_state = ref_trainer.train()
         assert ref_state.tokens_seen == opt_state.tokens_seen
         assert ref_state.loss == pytest.approx(opt_state.loss, abs=1e-6)
