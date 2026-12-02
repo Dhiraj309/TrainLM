@@ -1,5 +1,18 @@
 # TrainLM Roadmap
 
+**Zero-Rust Host Fast Path & Run A/B/C Ceiling Ablation Tooling (2026-12-01):**
+on branch `perf/zero-rust-host-fastpath` (PR #210): (1) completed Phase 1 zero-Rust
+hot-path optimizations across `src/trainlm/data/` (`reader.py`, `partition.py`,
+`cursor.py`, `public.py`, `manifest.py`), `src/trainlm/runtime/prefetch.py`,
+`src/trainlm/training/trainer.py`, and `src/trainlm/api.py`, with parity and
+`100 MB` shard validation tests in `tests/data/test_zero_rust_hotpath_optimizations.py`
+(`1236 passed, 3 skipped` on CPU CI); and (2) added the Phase 2 standalone
+Run A/B/C ceiling ablation harness `benchmarks/ablation_abc_ceiling.py` and CPU
+smoke/schema tests `tests/benchmarks/test_ablation_abc_ceiling.py` plus
+read-only audits of `loop_depth_schedule` graph compilation, multi-GPU
+`TorchRuntime` gaps, and synchronous checkpoint stalls. No Rust dependencies were
+added; live TPU v5e-1 / MI300X A/B/C hardware measurements remain owner-run.
+
 **AMD Instinct MI300X (`gfx942`) / ROCm Attention, Compile, Dataloader & Peak FLOPs Fast Path (2026-11-29):**
 on branch `feat/mi300x-rocm-mfu-fastpath` (from merged `main` `8ae148d`): (1) updated
 `src/trainlm/model/trainlm/attention.py`, `decoder.py`, `loop.py`, and
