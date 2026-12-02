@@ -482,9 +482,8 @@ def _execute_arm(
             if arm_name == "B":
                 staged_batch = _clone_batch_to_pinned_cpu(task_batch, torch)
             else:
-                staged_batch = trainer.engine.task.move_batch_to_device(
-                    task_batch, trainer.runtime
-                )
+                staged_batch = trainer.runtime.prepare_batch(task_batch)
+                trainer.runtime.synchronize()
             prepared = _PreparedHostBatch(staged_batch, counts)
             trainer.engine.train_dataloader = _RepeatingPreparedLoader(
                 prepared,
