@@ -119,6 +119,8 @@ class Trainer:
         self._checkpoint_saver = checkpoint_saver
         self._checkpoint_loader = checkpoint_loader
         self._last_checkpoint_step: int | None = None
+        self._async_checkpoint_writer: Any = None
+        self._async_checkpoint_active: bool = False
 
         self._train_iterator: Iterator | None = None
         self._active_prefetcher: Any = None
@@ -267,6 +269,8 @@ class Trainer:
             if self.state.phase != TrainerPhase.FAILED:
                 self._record_performance_window(emit_metrics=True)
             self._save_final_training_checkpoint()
+            if self.state.phase != TrainerPhase.FAILED:
+                self.flush_checkpoints()
             self.state.transition(TrainerPhase.STOPPING)
             self.callback_handler.on_train_end(
                 self.state,
@@ -278,21 +282,29 @@ class Trainer:
         finally:
             self._close_prefetcher()
             try:
-                self.runtime.on_train_end()
+                self._close_checkpoint_writer(
+                    raise_on_error=(self.state.phase != TrainerPhase.FAILED)
+                )
             except BaseException as exc:
                 self.state.mark_failed(exc)
                 raise
             finally:
                 try:
-                    self.runtime.finalize()
+                    self.runtime.on_train_end()
                 except BaseException as exc:
                     self.state.mark_failed(exc)
                     raise
                 finally:
-                    if self.state.phase == TrainerPhase.FAILED:
-                        self.state.transition(TrainerPhase.STOPPING)
-                    if self.state.phase == TrainerPhase.STOPPING:
-                        self.state.transition(TrainerPhase.FINALIZED)
+                    try:
+                        self.runtime.finalize()
+                    except BaseException as exc:
+                        self.state.mark_failed(exc)
+                        raise
+                    finally:
+                        if self.state.phase == TrainerPhase.FAILED:
+                            self.state.transition(TrainerPhase.STOPPING)
+                        if self.state.phase == TrainerPhase.STOPPING:
+                            self.state.transition(TrainerPhase.FINALIZED)
 
     def _save_final_training_checkpoint(self) -> None:
         """Save a successful terminal step when periodic saves are enabled."""
@@ -1574,6 +1586,29 @@ class Trainer:
             if self.state.phase == TrainerPhase.EVALUATING:
                 self.state.transition(previous_phase)
 
+    def _get_async_checkpoint_writer(self):
+        writer = getattr(self, "_async_checkpoint_writer", None)
+        if writer is None:
+            from trainlm.runtime.async_checkpoint import AsyncCheckpointWriter
+
+            writer = AsyncCheckpointWriter()
+            self._async_checkpoint_writer = writer
+        return writer
+
+    def flush_checkpoints(self) -> None:
+        """Wait for any pending async checkpoint write and propagate errors."""
+        writer = getattr(self, "_async_checkpoint_writer", None)
+        if writer is not None:
+            writer.flush()
+
+    def _close_checkpoint_writer(self, *, raise_on_error: bool = True) -> None:
+        writer = getattr(self, "_async_checkpoint_writer", None)
+        if writer is not None:
+            try:
+                writer.close(raise_on_error=raise_on_error)
+            finally:
+                self._async_checkpoint_writer = None
+
     def save_model(self):
         raise NotImplementedError
 
@@ -1595,11 +1630,26 @@ class Trainer:
             )
         name = str(destination) if destination is not None else "manual"
         saved_step = self.state.step
+        try:
+            self.flush_checkpoints()
+        except BaseException as exc:
+            self.state.mark_failed(exc)
+            raise
         self.state.transition(TrainerPhase.SAVING)
         success = False
         try:
             self.runtime.before_checkpoint(name)
-            result = self._checkpoint_saver(self, destination)
+            self._async_checkpoint_active = bool(
+                getattr(
+                    getattr(self.config, "checkpoint", None),
+                    "async_checkpoint",
+                    True,
+                )
+            )
+            try:
+                result = self._checkpoint_saver(self, destination)
+            finally:
+                self._async_checkpoint_active = False
             self.callback_handler.on_save_checkpoint(self.state, self.control)
             self._last_checkpoint_step = saved_step
             success = True
@@ -1630,6 +1680,11 @@ class Trainer:
             raise RuntimeError(
                 f"Cannot resume trainer in phase '{self.state.phase.value}'."
             )
+        try:
+            self.flush_checkpoints()
+        except BaseException as exc:
+            self.state.mark_failed(exc)
+            raise
         self.state.transition(TrainerPhase.RESUMING)
         success = False
         try:
@@ -1668,7 +1723,12 @@ class Trainer:
         if self.state.phase != TrainerPhase.FAILED:
             self.state.transition(TrainerPhase.STOPPING)
         try:
-            self.runtime.finalize()
+            try:
+                self._close_checkpoint_writer(
+                    raise_on_error=(self.state.phase != TrainerPhase.FAILED)
+                )
+            finally:
+                self.runtime.finalize()
         finally:
             if self.state.phase == TrainerPhase.FAILED:
                 self.state.transition(TrainerPhase.STOPPING)

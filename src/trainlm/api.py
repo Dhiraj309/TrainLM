@@ -547,6 +547,7 @@ class TrainLMTrainingArguments:
     tpu_allow_excess_precision: bool | Literal["auto"] = "auto"
     tpu_compile_cache_dir: str | Literal["auto"] | None = "auto"
     prefetch_batches: bool = True
+    async_checkpoint: bool = True
     distributed_strategy: Literal["auto", "ddp", "fsdp2", "none"] = "auto"
     ddp_bucket_cap_mb: int = 50
     torch_compile_mode: Literal[
@@ -612,6 +613,8 @@ class TrainLMTrainingArguments:
             raise ValueError("tpu_compile_cache_dir must be 'auto', a non-empty path, or None.")
         if not isinstance(self.prefetch_batches, bool):
             raise ValueError("prefetch_batches must be a boolean.")
+        if not isinstance(self.async_checkpoint, bool):
+            raise ValueError("async_checkpoint must be a boolean.")
         if self.distributed_strategy not in {"auto", "ddp", "fsdp2", "none"}:
             raise ValueError(
                 f"Unsupported distributed_strategy: {self.distributed_strategy}"
@@ -2172,6 +2175,7 @@ class TrainLMTrainer:
                 save_training_at_epoch_end=(
                     self.args.resolved_save_strategy == "epoch"
                 ),
+                async_checkpoint=self.args.async_checkpoint,
             ),
             logging=LoggingConfig(
                 log_every_steps=self.args.logging_steps,
@@ -2958,6 +2962,13 @@ class TrainLMTrainer:
                 "source identity from its saved cursor."
             )
 
+    def flush_checkpoints(self) -> None:
+        """Block until any in-flight async checkpoint write finishes on disk."""
+        if self.engine is not None and callable(
+            getattr(self.engine, "flush_checkpoints", None)
+        ):
+            self.engine.flush_checkpoints()
+
     def _save_training_checkpoint(self, engine: EngineTrainer, destination: object | None):
         self._validate_checkpoint_resume_data(engine)
         self._validate_native_resume_data(engine)
@@ -2965,15 +2976,17 @@ class TrainLMTrainer:
         path = root / str(destination or f"checkpoint-{engine.state.step}")
         if path.is_symlink():
             raise ValueError(f"Checkpoint directory cannot be a symlink: {path}")
-        if getattr(engine.runtime, "is_primary_process", True):
+        is_primary = bool(getattr(engine.runtime, "is_primary_process", True))
+        temporary = path / "trainer_state.pt.tmp"
+        manifest_path: Path | None = None
+        pending_config = self._pending_scratch_run_configuration
+        if is_primary:
             path.mkdir(parents=True, exist_ok=True)
-            payload = self._training_checkpoint_payload(engine)
-            temporary = path / "trainer_state.pt.tmp"
             if temporary.is_symlink():
-                raise ValueError(f"Checkpoint temporary file cannot be a symlink: {temporary}")
-            torch.save(payload, temporary)
-            temporary.replace(path / "trainer_state.pt")
-            if self._pending_scratch_run_configuration is not None:
+                raise ValueError(
+                    f"Checkpoint temporary file cannot be a symlink: {temporary}"
+                )
+            if pending_config is not None:
                 manifest_path = (
                     Path(self.pretraining_config.output_dir) / "run_config.json"
                 )
@@ -2981,27 +2994,82 @@ class TrainLMTrainer:
                     raise ValueError(
                         f"Run configuration manifest cannot be a symlink: {manifest_path}"
                     )
-                self._write_scratch_run_configuration(
-                    manifest_path,
-                    self._pending_scratch_run_configuration,
-                )
-                self._run_configuration_manifest = (
-                    self._pending_scratch_run_configuration
-                )
-                self._pending_scratch_run_configuration = None
-        if not engine.runtime.is_distributed:
-            maintain_local_checkpoints(
-                output_dir=root,
-                just_saved=path,
-                step=engine.state.step,
-                limit=self.args.save_total_limit,
-                protected_steps=(
-                    (self._best_model_callback.best_step,)
-                    if self._best_model_callback is not None
-                    and self._best_model_callback.best_step is not None
-                    else ()
-                ),
+
+        step = int(engine.state.step)
+        limit = self.args.save_total_limit
+        is_distributed = bool(engine.runtime.is_distributed)
+        protected_steps = (
+            (self._best_model_callback.best_step,)
+            if self._best_model_callback is not None
+            and self._best_model_callback.best_step is not None
+            else ()
+        )
+        use_async = bool(
+            getattr(engine, "_async_checkpoint_active", False)
+            and getattr(
+                getattr(engine.config, "checkpoint", None),
+                "async_checkpoint",
+                self.args.async_checkpoint,
             )
+        )
+
+        if not use_async:
+            flush_fn = getattr(engine, "flush_checkpoints", None)
+            if callable(flush_fn):
+                flush_fn()
+            if is_primary:
+                payload = self._training_checkpoint_payload(engine)
+                torch.save(payload, temporary)
+                temporary.replace(path / "trainer_state.pt")
+                if pending_config is not None and manifest_path is not None:
+                    self._write_scratch_run_configuration(
+                        manifest_path,
+                        pending_config,
+                    )
+                    self._run_configuration_manifest = pending_config
+                    self._pending_scratch_run_configuration = None
+            if not is_distributed:
+                maintain_local_checkpoints(
+                    output_dir=root,
+                    just_saved=path,
+                    step=step,
+                    limit=limit,
+                    protected_steps=protected_steps,
+                )
+            return path
+
+        writer = engine._get_async_checkpoint_writer()
+        payload = self._training_checkpoint_payload(engine) if is_primary else None
+        cpu_payload = writer.snapshot_payload(payload)
+        pending_config_copy = (
+            deepcopy(pending_config)
+            if (is_primary and pending_config is not None)
+            else None
+        )
+        if is_primary and pending_config is not None:
+            self._run_configuration_manifest = pending_config
+            self._pending_scratch_run_configuration = None
+
+        if is_primary or not is_distributed:
+            def _write_and_prune() -> None:
+                if is_primary and cpu_payload is not None:
+                    torch.save(cpu_payload, temporary)
+                    temporary.replace(path / "trainer_state.pt")
+                    if pending_config_copy is not None and manifest_path is not None:
+                        self._write_scratch_run_configuration(
+                            manifest_path,
+                            pending_config_copy,
+                        )
+                if not is_distributed:
+                    maintain_local_checkpoints(
+                        output_dir=root,
+                        just_saved=path,
+                        step=step,
+                        limit=limit,
+                        protected_steps=protected_steps,
+                    )
+
+            writer.submit(_write_and_prune)
         return path
 
     def _preflight_training_checkpoint(
