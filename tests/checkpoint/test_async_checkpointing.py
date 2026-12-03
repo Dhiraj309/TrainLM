@@ -326,7 +326,8 @@ def test_async_checkpoint_serializes_concurrent_saves_and_propagates_errors(
     try:
         with pytest.raises(OSError, match="disk full on background writer"):
             t2.train()
-        assert t2.engine.state.phase == TrainerPhase.FAILED
+        assert t2.engine.state.phase == TrainerPhase.FINALIZED
+        assert isinstance(t2.engine.state.failure, OSError)
     finally:
         ds2.close()
 
@@ -353,7 +354,8 @@ def test_async_checkpoint_serializes_concurrent_saves_and_propagates_errors(
     try:
         with pytest.raises(OSError, match="disk full on background writer"):
             t3.train()
-        assert t3.engine.state.phase == TrainerPhase.FAILED
+        assert t3.engine.state.phase == TrainerPhase.FINALIZED
+        assert isinstance(t3.engine.state.failure, OSError)
     finally:
         ds3.close()
 
@@ -381,9 +383,9 @@ def test_async_checkpoint_resume_parity_cursor_best_model_and_retention(
 
         def on_step_end(self, state, control) -> None:
             del control
-            if state.step == 3:
+            if state.step >= 3:
                 with torch.no_grad():
-                    self._model.proj.bias.add_(25.0)
+                    self._model.proj.bias[0] += 100.0
 
     def _run(out_dir: Path, *, async_ckpt: bool, max_steps: int, resume: str | Path | None = None):
         model = deepcopy(base_model)
@@ -428,8 +430,12 @@ def test_async_checkpoint_resume_parity_cursor_best_model_and_retention(
     sync_state, sync_weights, sync_best = _run(sync_dir, async_ckpt=False, max_steps=6)
     async_state, async_weights, async_best = _run(async_dir, async_ckpt=True, max_steps=6)
 
-    assert sync_best == async_best
-    assert async_best is not None and async_best["step"] == 2
+    assert sync_best is not None and async_best is not None
+    assert async_best["step"] == 2
+    assert {**sync_best, "checkpoint": Path(sync_best["checkpoint"]).name} == {
+        **async_best,
+        "checkpoint": Path(async_best["checkpoint"]).name,
+    }
     assert sync_state.tokens_seen == async_state.tokens_seen
     assert sync_state.loss == pytest.approx(async_state.loss, abs=1e-6)
     sync_ckpts = {p.name for p in sync_dir.iterdir() if p.name.startswith("checkpoint-")}

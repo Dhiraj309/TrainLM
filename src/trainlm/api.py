@@ -3046,9 +3046,6 @@ class TrainLMTrainer:
             if (is_primary and pending_config is not None)
             else None
         )
-        if is_primary and pending_config is not None:
-            self._run_configuration_manifest = pending_config
-            self._pending_scratch_run_configuration = None
 
         if is_primary or not is_distributed:
             def _write_and_prune() -> None:
@@ -3060,6 +3057,8 @@ class TrainLMTrainer:
                             manifest_path,
                             pending_config_copy,
                         )
+                        self._run_configuration_manifest = pending_config_copy
+                        self._pending_scratch_run_configuration = None
                 if not is_distributed:
                     maintain_local_checkpoints(
                         output_dir=root,
