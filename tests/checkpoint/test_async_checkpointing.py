@@ -327,7 +327,7 @@ def test_async_checkpoint_serializes_concurrent_saves_and_propagates_errors(
         with pytest.raises(OSError, match="disk full on background writer"):
             t2.train()
         assert t2.engine.state.phase == TrainerPhase.FINALIZED
-        assert isinstance(t2.engine.state.failure, OSError)
+        assert t2.engine.state.failure == "disk full on background writer"
     finally:
         ds2.close()
 
@@ -355,7 +355,7 @@ def test_async_checkpoint_serializes_concurrent_saves_and_propagates_errors(
         with pytest.raises(OSError, match="disk full on background writer"):
             t3.train()
         assert t3.engine.state.phase == TrainerPhase.FINALIZED
-        assert isinstance(t3.engine.state.failure, OSError)
+        assert t3.engine.state.failure == "disk full on background writer"
     finally:
         ds3.close()
 
