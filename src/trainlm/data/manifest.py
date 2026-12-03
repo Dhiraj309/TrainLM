@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+from array import array
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
 import struct
+import sys
 from typing import Any, Literal, Mapping
+
+try:
+    import torch
+except ModuleNotFoundError:  # pragma: no cover - optional pure-Python fallback
+    torch = None  # type: ignore[assignment]
 
 TokenDType = Literal["uint16", "uint32", "int32", "int64"]
 ByteOrder = Literal["little", "big"]
@@ -247,11 +254,62 @@ class ValidatedPackedBinaryShard:
     document_count: int | None
 
 
+def _read_up_to(handle: Any, mv: memoryview, limit: int) -> int:
+    total = 0
+    while total < limit:
+        n = handle.readinto(mv[total:limit])
+        if not n:
+            break
+        total += n
+    return total
+
+
+def _decode_chunk_tensor(
+    chunk_mv: memoryview,
+    *,
+    token_dtype: str,
+    byte_order: str,
+    format_code: str,
+    item_size: int,
+) -> Any:
+    assert torch is not None
+    if byte_order != sys.byteorder and item_size > 1:
+        swapped = array(format_code)
+        swapped.frombytes(chunk_mv)
+        swapped.byteswap()
+        buf_view: memoryview = memoryview(swapped)
+    else:
+        buf_view = chunk_mv
+
+    if token_dtype == "uint16":
+        return (
+            torch.frombuffer(buf_view, dtype=torch.int16)
+            .to(dtype=torch.int32)
+            .bitwise_and_(0xFFFF)
+        )
+    if token_dtype == "uint32":
+        return (
+            torch.frombuffer(buf_view, dtype=torch.int32)
+            .to(dtype=torch.int64)
+            .bitwise_and_(0xFFFFFFFF)
+        )
+    if token_dtype == "int32":
+        return torch.frombuffer(buf_view, dtype=torch.int32)
+    if token_dtype == "int64":
+        return torch.frombuffer(buf_view, dtype=torch.int64)
+    raise ValueError(f"Unsupported token dtype: {token_dtype}")
+
+
 def _file_sha256(path: Path, *, chunk_bytes: int) -> str:
-    digest = hashlib.sha256()
+    file_digest = getattr(hashlib, "file_digest", None)
     with path.open("rb") as handle:
-        while chunk := handle.read(chunk_bytes):
-            digest.update(chunk)
+        if callable(file_digest):
+            return file_digest(handle, "sha256").hexdigest()
+        digest = hashlib.sha256()
+        buf = bytearray(chunk_bytes)
+        mv = memoryview(buf)
+        while read_n := _read_up_to(handle, mv, chunk_bytes):
+            digest.update(mv[:read_n])
     return digest.hexdigest()
 
 
@@ -263,36 +321,66 @@ def _scan_and_hash_tokens(
     chunk_tokens: int,
 ) -> tuple[int, int | None, int | None, str, int | None]:
     format_code, item_size = _DTYPE_FORMATS[manifest.token_dtype]
-    unpack = struct.Struct(f"{manifest.struct_prefix}{format_code}")
     digest = hashlib.sha256()
     observed_min: int | None = None
     observed_max: int | None = None
     observed_count = 0
     invalid_token: int | None = None
+    payload_chunk_bytes = chunk_tokens * item_size
+    buf_size = max(chunk_bytes, payload_chunk_bytes)
+    buf = bytearray(buf_size)
+    mv = memoryview(buf)
+    unpack = struct.Struct(f"{manifest.struct_prefix}{format_code}")
+
     with path.open("rb") as handle:
         remaining_header = manifest.header_bytes
         while remaining_header:
-            chunk = handle.read(min(chunk_bytes, remaining_header))
-            if not chunk:
+            read_n = _read_up_to(handle, mv, min(chunk_bytes, remaining_header))
+            if not read_n:
                 raise ValueError("Packed token shard ends inside its header.")
-            digest.update(chunk)
-            remaining_header -= len(chunk)
-        while chunk := handle.read(chunk_tokens * item_size):
-            digest.update(chunk)
-            if len(chunk) % item_size:
+            digest.update(mv[:read_n])
+            remaining_header -= read_n
+        while read_n := _read_up_to(handle, mv, payload_chunk_bytes):
+            chunk_mv = mv[:read_n]
+            digest.update(chunk_mv)
+            if read_n % item_size:
                 raise ValueError("Token payload ends with an incomplete value.")
-            for (token,) in struct.iter_unpack(unpack.format, chunk):
+            if torch is not None:
+                values = _decode_chunk_tensor(
+                    chunk_mv,
+                    token_dtype=manifest.token_dtype,
+                    byte_order=manifest.byte_order,
+                    format_code=format_code,
+                    item_size=item_size,
+                )
+                chunk_min = int(values.min().item())
+                chunk_max = int(values.max().item())
                 if invalid_token is None and (
-                    token < 0 or token >= manifest.vocab_size
+                    chunk_min < 0 or chunk_max >= manifest.vocab_size
                 ):
-                    invalid_token = token
-                observed_min = token if observed_min is None else min(
-                    observed_min, token
+                    bad = (values < 0) | (values >= manifest.vocab_size)
+                    first_bad = int(torch.nonzero(bad, as_tuple=False)[0].item())
+                    invalid_token = int(values[first_bad].item())
+                observed_min = (
+                    chunk_min if observed_min is None else min(observed_min, chunk_min)
                 )
-                observed_max = token if observed_max is None else max(
-                    observed_max, token
+                observed_max = (
+                    chunk_max if observed_max is None else max(observed_max, chunk_max)
                 )
-                observed_count += 1
+                observed_count += read_n // item_size
+            else:
+                for (token,) in struct.iter_unpack(unpack.format, chunk_mv):
+                    if invalid_token is None and (
+                        token < 0 or token >= manifest.vocab_size
+                    ):
+                        invalid_token = token
+                    observed_min = token if observed_min is None else min(
+                        observed_min, token
+                    )
+                    observed_max = token if observed_max is None else max(
+                        observed_max, token
+                    )
+                    observed_count += 1
     return (
         observed_count,
         observed_min,
@@ -324,20 +412,45 @@ def _validate_document_index(
 
     unpack = struct.Struct(f"{manifest.struct_prefix}Q")
     read_size = max(1, chunk_bytes // unpack.size) * unpack.size
+    buf = bytearray(read_size)
+    mv = memoryview(buf)
     first_offset: int | None = None
     previous_offset: int | None = None
     offset_count = 0
     with path.open("rb") as handle:
-        while chunk := handle.read(read_size):
-            if len(chunk) % unpack.size:
+        while read_n := _read_up_to(handle, mv, read_size):
+            chunk_mv = mv[:read_n]
+            if read_n % unpack.size:
                 raise ValueError("Document index ends with an incomplete offset.")
-            for (offset,) in struct.iter_unpack(unpack.format, chunk):
-                if first_offset is None:
-                    first_offset = offset
-                if previous_offset is not None and previous_offset >= offset:
-                    raise ValueError("Document offsets must be strictly increasing.")
-                previous_offset = offset
-                offset_count += 1
+            used_vector = False
+            if torch is not None:
+                if manifest.byte_order != sys.byteorder:
+                    swapped = array("Q")
+                    swapped.frombytes(chunk_mv)
+                    swapped.byteswap()
+                    buf_view: memoryview = memoryview(swapped)
+                else:
+                    buf_view = chunk_mv
+                values = torch.frombuffer(buf_view, dtype=torch.int64)
+                if not bool((values < 0).any().item()):
+                    used_vector = True
+                    first_val = int(values[0].item())
+                    if first_offset is None:
+                        first_offset = first_val
+                    if previous_offset is not None and previous_offset >= first_val:
+                        raise ValueError("Document offsets must be strictly increasing.")
+                    if values.numel() > 1 and bool((values[1:] <= values[:-1]).any().item()):
+                        raise ValueError("Document offsets must be strictly increasing.")
+                    previous_offset = int(values[-1].item())
+                    offset_count += values.numel()
+            if not used_vector:
+                for (offset,) in struct.iter_unpack(unpack.format, chunk_mv):
+                    if first_offset is None:
+                        first_offset = offset
+                    if previous_offset is not None and previous_offset >= offset:
+                        raise ValueError("Document offsets must be strictly increasing.")
+                    previous_offset = offset
+                    offset_count += 1
     if offset_count != documents.document_count + 1:
         raise ValueError("Document offset count does not match the manifest.")
     if first_offset != 0 or previous_offset != manifest.token_count:
@@ -370,22 +483,53 @@ def _validate_token_sidecar(
     format_code = {"int64": "q", "uint8": "B"}[sidecar.dtype]
     unpack = struct.Struct(f"<{format_code}")
     read_size = max(1, chunk_bytes // item_size) * item_size
+    buf = bytearray(read_size)
+    mv = memoryview(buf)
     observed_count = 0
     with path.open("rb") as handle:
-        while chunk := handle.read(read_size):
-            if len(chunk) % item_size:
+        while read_n := _read_up_to(handle, mv, read_size):
+            chunk_mv = mv[:read_n]
+            if read_n % item_size:
                 raise ValueError(f"{name} sidecar ends with an incomplete value.")
-            for (value,) in struct.iter_unpack(unpack.format, chunk):
-                if sidecar.dtype == "int64" and value != -100 and not (
-                    0 <= value < manifest.vocab_size
-                ):
-                    raise ValueError(
-                        f"{name} token id {value} is outside "
-                        f"[-100, {manifest.vocab_size})."
+            if torch is not None:
+                if sidecar.dtype == "uint8":
+                    values = torch.frombuffer(chunk_mv, dtype=torch.uint8)
+                    if bool((values > 1).any().item()):
+                        raise ValueError(f"{name} values must be 0 or 1.")
+                else:
+                    values = _decode_chunk_tensor(
+                        chunk_mv,
+                        token_dtype="int64",
+                        byte_order="little",
+                        format_code="q",
+                        item_size=8,
                     )
-                if sidecar.dtype == "uint8" and value not in {0, 1}:
-                    raise ValueError(f"{name} values must be 0 or 1.")
-                observed_count += 1
+                    t_min = int(values.min().item())
+                    t_max = int(values.max().item())
+                    if t_min < 0 or t_max >= manifest.vocab_size:
+                        bad = (values != -100) & (
+                            (values < 0) | (values >= manifest.vocab_size)
+                        )
+                        if bool(bad.any().item()):
+                            bad_idx = int(torch.nonzero(bad, as_tuple=False)[0].item())
+                            bad_val = int(values[bad_idx].item())
+                            raise ValueError(
+                                f"{name} token id {bad_val} is outside "
+                                f"[-100, {manifest.vocab_size})."
+                            )
+                observed_count += read_n // item_size
+            else:
+                for (value,) in struct.iter_unpack(unpack.format, chunk_mv):
+                    if sidecar.dtype == "int64" and value != -100 and not (
+                        0 <= value < manifest.vocab_size
+                    ):
+                        raise ValueError(
+                            f"{name} token id {value} is outside "
+                            f"[-100, {manifest.vocab_size})."
+                        )
+                    if sidecar.dtype == "uint8" and value not in {0, 1}:
+                        raise ValueError(f"{name} values must be 0 or 1.")
+                    observed_count += 1
     if observed_count != manifest.token_count:
         raise ValueError(f"{name} sidecar count does not match the token count.")
 

@@ -291,7 +291,12 @@ class ContiguousPackedBatchReader:
             token_count=self.layout.tokens_per_batch,
         )
 
-    def read_batch(self, batch_index: int) -> dict[str, Any]:
+    def read_batch(
+        self,
+        batch_index: int,
+        *,
+        include_trivial_masks: bool = True,
+    ) -> dict[str, Any]:
         if self._closed:
             raise RuntimeError("Packed batch reader is closed.")
         location = self.locate(batch_index)
@@ -303,26 +308,34 @@ class ContiguousPackedBatchReader:
             location.token_offset,
             location.token_count,
         ).reshape(self.batch_size, self.sequence_length)
-        mask = torch.ones_like(input_ids, dtype=torch.bool)
         labels = mapped.read_target_ids(
             location.token_offset, location.token_count
         )
         loss_mask = mapped.read_loss_mask(
             location.token_offset, location.token_count
         )
-        return {
+        batch: dict[str, Any] = {
             "input_ids": input_ids,
             "labels": input_ids if labels is None else labels.reshape(
-                self.batch_size, self.sequence_length
-            ),
-            "attention_mask": mask,
-            "loss_mask": mask if loss_mask is None else loss_mask.reshape(
                 self.batch_size, self.sequence_length
             ),
             "shard_id": location.shard_id,
             "batch_index": location.batch_index,
             "token_offset": location.token_offset,
         }
+        if include_trivial_masks:
+            mask = torch.ones_like(input_ids, dtype=torch.bool)
+            batch["attention_mask"] = mask
+            batch["loss_mask"] = (
+                mask
+                if loss_mask is None
+                else loss_mask.reshape(self.batch_size, self.sequence_length)
+            )
+        elif loss_mask is not None:
+            batch["loss_mask"] = loss_mask.reshape(
+                self.batch_size, self.sequence_length
+            )
+        return batch
 
     def __iter__(self):
         for batch_index in range(len(self)):

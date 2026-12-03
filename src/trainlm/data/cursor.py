@@ -133,6 +133,7 @@ class PackedDataCursor:
         source_revision: str | None = None,
         rng_state: Any = None,
         state: PackedDataCursorState | None = None,
+        include_trivial_masks: bool = True,
     ) -> None:
         if not isinstance(reader, PartitionedPackedBatchReader):
             raise TypeError("reader must be a PartitionedPackedBatchReader.")
@@ -143,6 +144,7 @@ class PackedDataCursor:
         self.reader = reader
         self._source_revision = source_revision
         self._rng_state = deepcopy(rng_state)
+        self._include_trivial_masks = bool(include_trivial_masks)
         self._position = 0
         if state is not None:
             self._restore_state(state)
@@ -154,8 +156,14 @@ class PackedDataCursor:
         state: PackedDataCursorState,
         *,
         source_revision: str | None = None,
+        include_trivial_masks: bool = True,
     ) -> "PackedDataCursor":
-        return cls(reader, source_revision=source_revision, state=state)
+        return cls(
+            reader,
+            source_revision=source_revision,
+            state=state,
+            include_trivial_masks=include_trivial_masks,
+        )
 
     def __iter__(self) -> "PackedDataCursor":
         return self
@@ -166,7 +174,10 @@ class PackedDataCursor:
     def __next__(self) -> dict[str, Any]:
         if self._position >= len(self.reader):
             raise StopIteration
-        batch = self.reader.read_batch(self._position)
+        batch = self.reader.read_batch(
+            self._position,
+            include_trivial_masks=self._include_trivial_masks,
+        )
         self._position += 1
         return batch
 
