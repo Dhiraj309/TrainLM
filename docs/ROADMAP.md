@@ -1,5 +1,17 @@
 # TrainLM Roadmap
 
+**Non-Blocking Async Checkpointing & `ablation_abc_ceiling.py` Step-Sync Alignment (2026-12-03):**
+on branch `perf/async-checkpointing` (from merged `main` `fb528de`, PR #210):
+implemented [`AsyncCheckpointWriter`](../src/trainlm/runtime/async_checkpoint.py)
+(`ThreadPoolExecutor(max_workers=1)`, reusable pinned CUDA async D2H staging +
+stream sync, `.detach().cpu().clone()` host snapshots on CPU/TPU), added
+`async_checkpoint: bool = True` to `CheckpointConfig` / `TrainLMTrainingArguments`,
+wired flush/error-propagation boundaries in `EngineTrainer` and `TrainLMTrainer`,
+set `logging_steps = steps` identically across Arms A, B, and C in
+`benchmarks/ablation_abc_ceiling.py`, and added regression tests in
+`tests/checkpoint/test_async_checkpointing.py` and
+`tests/benchmarks/test_ablation_abc_ceiling.py`.
+
 **Zero-Rust Host Fast Path & Run A/B/C Ceiling Ablation Tooling (2026-12-01):**
 on branch `perf/zero-rust-host-fastpath` (PR #210): (1) completed Phase 1 zero-Rust
 hot-path optimizations across `src/trainlm/data/` (`reader.py`, `partition.py`,
