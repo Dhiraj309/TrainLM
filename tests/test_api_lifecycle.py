@@ -706,13 +706,62 @@ def test_checkpoint_save_refuses_symlink_destinations(tmp_path, link):
     assert protected.read_bytes() == b"preserve user file"
 
 
-def test_checkpoint_retention_rejects_distributed_runtime(tmp_path):
-    with pytest.raises(ValueError, match="requires a single-device"):
-        TrainLMTrainer(
-            model=TinyModel(), train_dataset=_dataset(),
-            runtime=SimpleNamespace(is_distributed=True),
-            args=TrainLMTrainingArguments(output_dir=tmp_path, save_total_limit=2),
-        )
+def test_checkpoint_retention_allows_distributed_runtime_with_rank0_pruning(tmp_path):
+    barriers: list[str | None] = []
+    worker_runtime = SimpleNamespace(
+        device=torch.device("cpu"),
+        precision="fp32",
+        world_size=2,
+        rank=1,
+        local_rank=1,
+        is_distributed=True,
+        is_primary_process=False,
+        is_main_process=False,
+        name="pytorch",
+        initialize=lambda: None,
+        finalize=lambda: None,
+        on_train_begin=lambda: None,
+        on_train_end=lambda: None,
+        on_step_begin=lambda step: None,
+        on_step_end=lambda step: None,
+        prepare_model=lambda model: model,
+        prepare_optimizer=lambda opt: opt,
+        prepare_dataloader=lambda loader: loader,
+        prepare_batch=lambda batch: batch,
+        autocast=lambda: __import__("contextlib").nullcontext(),
+        barrier=lambda name=None: barriers.append(name),
+        before_checkpoint=lambda name: barriers.append(f"before:{name}"),
+        after_checkpoint=lambda name, *, success: barriers.append(f"after:{name}:{success}"),
+        reduce_sum=lambda t: t,
+        clip_gradients=lambda params, max_norm: None,
+        scale_gradients=lambda params, scale: None,
+        needs_explicit_grad_all_reduce=lambda **kw: False,
+        all_reduce_gradients=lambda grads: None,
+        optimizer_step=lambda opt: opt.step(),
+        zero_grad=lambda opt: opt.zero_grad(set_to_none=True),
+        state_dict=lambda: {},
+        load_state_dict=lambda state: None,
+    )
+    trainer = TrainLMTrainer(
+        model=TinyModel(),
+        train_dataset=_dataset(),
+        runtime=worker_runtime,
+        args=TrainLMTrainingArguments(
+            output_dir=tmp_path,
+            max_steps=2,
+            sequence_length=4,
+            accelerator="cpu",
+            save_strategy="steps",
+            save_steps=1,
+            save_total_limit=1,
+            async_checkpoint=False,
+        ),
+    )
+    trainer.train()
+    assert not any(p.name.startswith("checkpoint-") for p in tmp_path.iterdir())
+    assert "before-checkpoint-save" in barriers
+    assert "after-checkpoint-save" in barriers
+    assert "after-flush-checkpoints" in barriers
 
 
 def test_custom_dataset_preflight_rejects_state_before_trainer_mutation(tmp_path):
