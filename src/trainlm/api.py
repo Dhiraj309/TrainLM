@@ -462,6 +462,19 @@ def _load_public_config(source: Mapping[str, Any] | str | Path) -> dict[str, Any
     return data
 
 
+def _is_rank_zero_runtime(runtime: Any) -> bool:
+    """Return True when ``runtime`` represents rank 0 / primary process."""
+    if runtime is None:
+        return True
+    is_main = getattr(runtime, "is_main_process", None)
+    if is_main is not None:
+        return bool(is_main)
+    is_primary = getattr(runtime, "is_primary_process", None)
+    if is_primary is not None:
+        return bool(is_primary)
+    return int(getattr(runtime, "rank", 0)) == 0
+
+
 @dataclass(frozen=True, slots=True)
 class TrainLMTrainingArguments:
     """Small, HF-recognizable training argument surface.
@@ -548,6 +561,7 @@ class TrainLMTrainingArguments:
     tpu_compile_cache_dir: str | Literal["auto"] | None = "auto"
     prefetch_batches: bool = True
     async_checkpoint: bool = True
+    graceful_sigterm_checkpoint: bool = True
     distributed_strategy: Literal["auto", "ddp", "fsdp2", "none"] = "auto"
     ddp_bucket_cap_mb: int = 50
     torch_compile_mode: Literal[
@@ -615,6 +629,8 @@ class TrainLMTrainingArguments:
             raise ValueError("prefetch_batches must be a boolean.")
         if not isinstance(self.async_checkpoint, bool):
             raise ValueError("async_checkpoint must be a boolean.")
+        if not isinstance(self.graceful_sigterm_checkpoint, bool):
+            raise ValueError("graceful_sigterm_checkpoint must be a boolean.")
         if self.distributed_strategy not in {"auto", "ddp", "fsdp2", "none"}:
             raise ValueError(
                 f"Unsupported distributed_strategy: {self.distributed_strategy}"
@@ -1582,8 +1598,6 @@ class TrainLMTrainer:
             raise NotImplementedError(
                 "load_best_model_at_end currently requires a single-device runtime."
             )
-        if self.args.save_total_limit is not None and self.runtime.is_distributed:
-            raise ValueError("save_total_limit requires a single-device trainer.")
         self._kernel_plan = None
         self._apply_kernel_and_attention_plan(optimizer_injected=optimizer is not None)
         if optimizer is None:
@@ -1686,14 +1700,14 @@ class TrainLMTrainer:
                 self.callbacks
                 + ((_ConsoleLoggingCallback(total_steps=self._effective_max_steps),)
                    if self.args.logging_verbosity != "quiet"
-                   and getattr(self.runtime, "is_primary_process", True)
+                   and _is_rank_zero_runtime(self.runtime)
                    else ())
                 + ((_MetricsReporterCallback(
                     Path(self.args.output_dir),
                     (self.args.report_to,) if isinstance(self.args.report_to, str)
                     else self.args.report_to,
                 ),) if self.args.report_to != "none"
-                    and getattr(self.runtime, "is_primary_process", True)
+                    and _is_rank_zero_runtime(self.runtime)
                     else ())
                 + ((self._best_model_callback,)
                    if self._best_model_callback is not None else ())
@@ -2176,6 +2190,7 @@ class TrainLMTrainer:
                     self.args.resolved_save_strategy == "epoch"
                 ),
                 async_checkpoint=self.args.async_checkpoint,
+                graceful_sigterm_checkpoint=self.args.graceful_sigterm_checkpoint,
             ),
             logging=LoggingConfig(
                 log_every_steps=self.args.logging_steps,
@@ -2274,7 +2289,10 @@ class TrainLMTrainer:
                 else:
                     self._activate_scratch_budget_extension()
         state = self.engine.train()
-        if self._best_model_callback is not None:
+        if (
+            self._best_model_callback is not None
+            and not getattr(self.engine, "preempted", False)
+        ):
             self._load_best_model_at_end()
         return state
 
@@ -2547,6 +2565,8 @@ class TrainLMTrainer:
         if not config.gradient_checkpointing:
             pretraining.pop("gradient_checkpointing", None)
         training_args.pop("save_total_limit", None)
+        if self.args.graceful_sigterm_checkpoint:
+            training_args.pop("graceful_sigterm_checkpoint", None)
         # Omit compatibility defaults so existing scratch manifests keep the
         # same fingerprint after step/epoch strategy fields are introduced.
         if self.args.save_strategy is None:
@@ -2974,9 +2994,11 @@ class TrainLMTrainer:
         self._validate_native_resume_data(engine)
         root = Path(self.args.output_dir)
         path = root / str(destination or f"checkpoint-{engine.state.step}")
-        if path.is_symlink():
+        is_primary = _is_rank_zero_runtime(engine.runtime)
+        is_distributed = bool(getattr(engine.runtime, "is_distributed", False))
+        barrier = getattr(engine.runtime, "barrier", None)
+        if is_primary and path.is_symlink():
             raise ValueError(f"Checkpoint directory cannot be a symlink: {path}")
-        is_primary = bool(getattr(engine.runtime, "is_primary_process", True))
         temporary = path / "trainer_state.pt.tmp"
         manifest_path: Path | None = None
         pending_config = self._pending_scratch_run_configuration
@@ -2997,7 +3019,6 @@ class TrainLMTrainer:
 
         step = int(engine.state.step)
         limit = self.args.save_total_limit
-        is_distributed = bool(engine.runtime.is_distributed)
         protected_steps = (
             (self._best_model_callback.best_step,)
             if self._best_model_callback is not None
@@ -3017,6 +3038,8 @@ class TrainLMTrainer:
             flush_fn = getattr(engine, "flush_checkpoints", None)
             if callable(flush_fn):
                 flush_fn()
+            if is_distributed and callable(barrier):
+                barrier("before-checkpoint-save")
             if is_primary:
                 payload = self._training_checkpoint_payload(engine)
                 torch.save(payload, temporary)
@@ -3028,7 +3051,6 @@ class TrainLMTrainer:
                     )
                     self._run_configuration_manifest = pending_config
                     self._pending_scratch_run_configuration = None
-            if not is_distributed:
                 maintain_local_checkpoints(
                     output_dir=root,
                     just_saved=path,
@@ -3036,8 +3058,12 @@ class TrainLMTrainer:
                     limit=limit,
                     protected_steps=protected_steps,
                 )
+            if is_distributed and callable(barrier):
+                barrier("after-checkpoint-save")
             return path
 
+        if is_distributed and callable(barrier):
+            barrier("before-checkpoint-snapshot")
         writer = engine._get_async_checkpoint_writer()
         payload = self._training_checkpoint_payload(engine) if is_primary else None
         cpu_payload = writer.snapshot_payload(payload)
@@ -3047,9 +3073,9 @@ class TrainLMTrainer:
             else None
         )
 
-        if is_primary or not is_distributed:
+        if is_primary:
             def _write_and_prune() -> None:
-                if is_primary and cpu_payload is not None:
+                if cpu_payload is not None:
                     torch.save(cpu_payload, temporary)
                     temporary.replace(path / "trainer_state.pt")
                     if pending_config_copy is not None and manifest_path is not None:
@@ -3059,16 +3085,17 @@ class TrainLMTrainer:
                         )
                         self._run_configuration_manifest = pending_config_copy
                         self._pending_scratch_run_configuration = None
-                if not is_distributed:
-                    maintain_local_checkpoints(
-                        output_dir=root,
-                        just_saved=path,
-                        step=step,
-                        limit=limit,
-                        protected_steps=protected_steps,
-                    )
+                maintain_local_checkpoints(
+                    output_dir=root,
+                    just_saved=path,
+                    step=step,
+                    limit=limit,
+                    protected_steps=protected_steps,
+                )
 
             writer.submit(_write_and_prune)
+        if is_distributed and callable(barrier):
+            barrier("after-checkpoint-snapshot")
         return path
 
     def _preflight_training_checkpoint(

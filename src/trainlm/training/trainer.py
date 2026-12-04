@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
+import logging
+import signal
+import threading
 import time
 from typing import Any
 import torch
@@ -22,6 +25,8 @@ from .callback_handler import CallbackHandler
 from .control import TrainerControl
 from .loss import Loss
 from .state import TrainerPhase, TrainerState
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def resolve_scheduled_num_loops(
@@ -119,8 +124,12 @@ class Trainer:
         self._checkpoint_saver = checkpoint_saver
         self._checkpoint_loader = checkpoint_loader
         self._last_checkpoint_step: int | None = None
+        self._last_checkpoint_path: Any = None
         self._async_checkpoint_writer: Any = None
         self._async_checkpoint_active: bool = False
+        self._sigterm_event = threading.Event()
+        self._previous_sigterm_handler: Any = None
+        self._sigterm_handler_installed: bool = False
 
         self._train_iterator: Iterator | None = None
         self._active_prefetcher: Any = None
@@ -188,10 +197,57 @@ class Trainer:
                 raise
         return self.state
 
+    @property
+    def preempted(self) -> bool:
+        """Whether training stopped due to an OS preemption signal (SIGTERM)."""
+        return self._sigterm_event.is_set()
+
+    def _install_sigterm_handler(self) -> None:
+        checkpoint = getattr(self.config, "checkpoint", None)
+        if not getattr(checkpoint, "graceful_sigterm_checkpoint", True):
+            return
+        sigterm = getattr(signal, "SIGTERM", None)
+        if sigterm is None or threading.current_thread() is not threading.main_thread():
+            return
+        try:
+            previous = signal.getsignal(sigterm)
+
+            def _handle_sigterm(signum: int, frame: Any) -> None:
+                del signum, frame
+                self._sigterm_event.set()
+                self.control.should_stop = True
+                self.state.should_stop = True
+
+            self._previous_sigterm_handler = previous
+            signal.signal(sigterm, _handle_sigterm)
+            self._sigterm_handler_installed = True
+        except (ValueError, OSError):
+            self._previous_sigterm_handler = None
+            self._sigterm_handler_installed = False
+
+    def _restore_sigterm_handler(self) -> None:
+        if not self._sigterm_handler_installed:
+            return
+        sigterm = getattr(signal, "SIGTERM", None)
+        previous = self._previous_sigterm_handler
+        self._sigterm_handler_installed = False
+        self._previous_sigterm_handler = None
+        if sigterm is None or threading.current_thread() is not threading.main_thread():
+            return
+        try:
+            signal.signal(
+                sigterm,
+                signal.SIG_DFL if previous is None else previous,
+            )
+        except (ValueError, OSError):
+            pass
+
     def train(self) -> TrainerState:
+        self._sigterm_event.clear()
         self.prepare()
         self.state.transition(TrainerPhase.TRAINING)
         self.state.is_training = True
+        self._install_sigterm_handler()
 
         try:
             self._initialize_global_token_budget()
@@ -228,7 +284,10 @@ class Trainer:
             self.state.mark_failed(exc)
             raise
         finally:
-            self._finish_training()
+            try:
+                self._finish_training()
+            finally:
+                self._restore_sigterm_handler()
 
         return self.state
 
@@ -264,6 +323,9 @@ class Trainer:
         """Run end hooks and finalize resources exactly once."""
 
         self.state.is_training = False
+        preempted = self._sigterm_event.is_set()
+        if preempted:
+            self.state.should_stop = True
         self.state.should_stop = self.state.should_stop or self.control.should_stop
         try:
             if self.state.phase != TrainerPhase.FAILED:
@@ -271,6 +333,30 @@ class Trainer:
             self._save_final_training_checkpoint()
             if self.state.phase != TrainerPhase.FAILED:
                 self.flush_checkpoints()
+                if self.runtime.is_distributed:
+                    self.runtime.barrier("after-flush-checkpoints")
+                if preempted:
+                    is_main = getattr(self.runtime, "is_main_process", None)
+                    is_primary = (
+                        bool(is_main)
+                        if is_main is not None
+                        else bool(getattr(self.runtime, "is_primary_process", True))
+                    )
+                    if is_primary:
+                        if self._last_checkpoint_path is not None:
+                            _LOGGER.warning(
+                                "SIGTERM received; saved emergency checkpoint at step %d to %s. "
+                                "Resume with resume_from_checkpoint=%r (CLI: --resume %s).",
+                                self.state.step,
+                                self._last_checkpoint_path,
+                                str(self._last_checkpoint_path),
+                                self._last_checkpoint_path,
+                            )
+                        else:
+                            _LOGGER.warning(
+                                "SIGTERM received at step %d before saving an emergency checkpoint.",
+                                self.state.step,
+                            )
             self.state.transition(TrainerPhase.STOPPING)
             self.callback_handler.on_train_end(
                 self.state,
@@ -307,13 +393,14 @@ class Trainer:
                             self.state.transition(TrainerPhase.FINALIZED)
 
     def _save_final_training_checkpoint(self) -> None:
-        """Save a successful terminal step when periodic saves are enabled."""
+        """Save a terminal or SIGTERM emergency step checkpoint when needed."""
         checkpoint = getattr(self.config, "checkpoint", None)
         save_interval = getattr(checkpoint, "save_training_every_steps", None)
         save_at_epoch_end = getattr(checkpoint, "save_training_at_epoch_end", False)
+        preempted = self._sigterm_event.is_set()
         if (
             self.state.phase == TrainerPhase.FAILED
-            or (save_interval is None and not save_at_epoch_end)
+            or (not preempted and save_interval is None and not save_at_epoch_end)
             or self._checkpoint_saver is None
             or self.state.step < 1
             or self._last_checkpoint_step == self.state.step
@@ -322,6 +409,9 @@ class Trainer:
         self.save_checkpoint(f"checkpoint-{self.state.step}")
 
     def _should_stop(self) -> bool:
+        if self._sigterm_event.is_set():
+            self.state.should_stop = True
+            return True
         if self.control.should_stop or self.state.should_stop:
             return True
 
@@ -1652,6 +1742,7 @@ class Trainer:
                 self._async_checkpoint_active = False
             self.callback_handler.on_save_checkpoint(self.state, self.control)
             self._last_checkpoint_step = saved_step
+            self._last_checkpoint_path = result
             success = True
             return result
         except BaseException as exc:
