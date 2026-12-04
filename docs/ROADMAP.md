@@ -45,6 +45,9 @@
 
 ---
 
+**TRC Multi-Chip Retention & `SIGTERM` Preemption Hardening (2026-12-04):**
+on branch `feat/trc-multichip-preemption` (from merged `main` `2084adf`): (1) lifted the `is_distributed=True` `save_total_limit` `ValueError` in [`src/trainlm/api.py`](../src/trainlm/api.py) so rank-0 single-writer serialization + [`maintain_local_checkpoints`](../src/trainlm/checkpoint/retention.py) run cleanly under `runtime.barrier()` sync across both sync and [`AsyncCheckpointWriter`](../src/trainlm/runtime/async_checkpoint.py) saves (retaining the legacy `accelerator="tpu"` XLA coordinator guard); (2) added default-on `graceful_sigterm_checkpoint: bool = True` across [`CheckpointConfig`](../src/trainlm/config/checkpoint.py), `TrainLMTrainingArguments`, and [`EngineTrainer`](../src/trainlm/training/trainer.py) with clean `finally:` signal handler restoration, completing the active optimizer step, saving & flushing an atomic emergency checkpoint, and logging the exact resume path; (3) updated [`docs/TRC_RUNBOOK.md`](TRC_RUNBOOK.md); and (4) added distributed retention/resume parity and deterministic `SIGTERM` preemption tests in [`tests/checkpoint/test_trc_multichip_preemption.py`](../tests/checkpoint/test_trc_multichip_preemption.py) and [`tests/test_api_lifecycle.py`](../tests/test_api_lifecycle.py). Live multi-chip TPU `v5e-8`/`v6e-8` slice validation remains owner-run.
+
 **Non-Blocking Async Checkpointing & `ablation_abc_ceiling.py` Step-Sync Alignment (2026-12-03):**
 on branch `perf/async-checkpointing` (from merged `main` `fb528de`, PR #210):
 implemented [`AsyncCheckpointWriter`](../src/trainlm/runtime/async_checkpoint.py)

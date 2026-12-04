@@ -46,11 +46,15 @@ class CheckpointConfig:
 
     async_checkpoint: bool = True
 
+    graceful_sigterm_checkpoint: bool = True
+
     def __post_init__(self) -> None:
         if not isinstance(self.save_training_at_epoch_end, bool):
             raise ValueError("'save_training_at_epoch_end' must be a boolean.")
         if not isinstance(self.async_checkpoint, bool):
             raise ValueError("'async_checkpoint' must be a boolean.")
+        if not isinstance(self.graceful_sigterm_checkpoint, bool):
+            raise ValueError("'graceful_sigterm_checkpoint' must be a boolean.")
         for name in (
             "save_training_every_steps",
             "save_training_every_tokens",

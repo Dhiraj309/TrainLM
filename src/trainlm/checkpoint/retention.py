@@ -63,9 +63,11 @@ def maintain_local_checkpoints(
     """Mark a published save and prune older owned directories within its root.
 
     The caller must finish publishing checkpoint state and run metadata first.
-    Only single-writer, numbered, local training saves participate. Separately
-    named manual saves and unmarked legacy directories are left intact. The new
-    save is protected even when a caller resumes from an older step.
+    Only rank-0 single-writer, numbered, local training saves participate.
+    In distributed runs only rank 0 invokes retention under caller barriers.
+    Separately named manual saves and unmarked legacy directories are left
+    intact. The new save is protected even when a caller resumes from an
+    older step.
     """
     try:
         if (
