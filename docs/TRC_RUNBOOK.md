@@ -99,21 +99,19 @@ python benchmarks/ablation_abc_ceiling.py \
 
 ## 3. Spot / Preemptible TPU Safety & Checkpoint Recovery
 
-Preemptible / Spot TRC slices can terminate on short notice. Configure regular step checkpoints and keep the XLA compilation cache in persistent local or single-region `gs://` storage so restarts avoid cold recompilation.
+Preemptible / Spot TRC slices can terminate on short notice (~30s after `SIGTERM`). Configure regular step checkpoints and keep the XLA compilation cache in persistent local or single-region `gs://` storage so restarts avoid cold recompilation.
 
-### Save Cadence & Preemption Recovery
+### Graceful `SIGTERM` Preemption Hook (`graceful_sigterm_checkpoint=True`)
 
-- **Cadence:** Pass `--save-steps 500` (or `2000` on large slices) to `scripts/laughlm/stage1_base_30b.py`. Only `rank == 0` emits periodic saves (`resolve_save_strategy_and_steps()` in `scripts/laughlm/common.py`).
+- **Automatic Preemption Checkpoint:** By default (`TrainLMTrainingArguments.graceful_sigterm_checkpoint=True` / `CheckpointConfig.graceful_sigterm_checkpoint=True`), `EngineTrainer.train()` installs a thread-safe `SIGTERM` handler (and cleanly restores any prior signal handler in `finally:`).
+- **On `SIGTERM` Delivery:** Training finishes the active optimizer step (`_train_step()`), writes an emergency checkpoint (`checkpoint-<step>`) even if periodic `save_strategy="no"`, calls `flush_checkpoints()` so `AsyncCheckpointWriter` completes its atomic `.replace("trainer_state.pt")`, logs the exact resume path (`resume_from_checkpoint=...` / `--resume ...`), and exits cleanly.
+
+### Save Cadence, Resume & Distributed `save_total_limit`
+
+- **Cadence:** Pass `--save-steps 500` (or `2000` on large slices) to `scripts/laughlm/stage1_base_30b.py`. Only rank 0 emits periodic saves (`resolve_save_strategy_and_steps()` in `scripts/laughlm/common.py`).
+- **Safe Distributed Retention (`save_total_limit`):** `TrainLMTrainingArguments.save_total_limit` works on both single-chip (`v5e-1`/`v6e-1`) and multi-chip (`v5e-8`/`v6e-8`, `is_distributed=True`) `TorchTPURuntime` / `TorchRuntime` runs. Checkpoint serialization, `.trainlm-checkpoint.json` marking, and `maintain_local_checkpoints()` pruning run strictly on rank 0 under distributed `runtime.barrier()` synchronization and are safe with `async_checkpoint=True`. (Note: the legacy XLA coordinator `accelerator="tpu"` remains unsupported.)
 - **Resume after preemption:** Re-run the exact same configuration with `--output-dir` pointing to the interrupted run directory and pass `--resume`:
   - `scripts/laughlm/stage1_base_30b.py` (and `stage2_anneal_5b.py` / `stage3_sft.py` / `stage4_dpo.py`): `--resume latest` or `--resume runs/my_run/checkpoint-1000`
   - `trainlm train` CLI (`src/trainlm/cli.py`): `--resume-from-checkpoint runs/my_run/checkpoint-1000`
   - Python API: `trainer.train(resume_from_checkpoint="latest")`
 
-### Current Distributed `save_total_limit` Guard (`src/trainlm/api.py`)
-
-> **Important Multi-Chip Limitation (`is_distributed=True`):**
-> `TrainLMTrainingArguments.save_total_limit` is currently restricted to **single-device** runs. When `runtime.is_distributed` is `True` (`world_size > 1`, such as `v5e-8` / `v6e-8` DDP or FSDP2), passing a non-`None` `save_total_limit` raises:
-> ```text
-> ValueError: save_total_limit requires a single-device trainer.
-> ```
-> Leave `save_total_limit=None` (the default) on multi-chip TPU slices and prune older `checkpoint-*` directories externally or archive them to single-region GCS until distributed retention support lands in a follow-up hardening PR. Single-chip (`v5e-1` / `v6e-1`) runs support `save_total_limit` cleanly via `src/trainlm/checkpoint/retention.py`.
