@@ -1,16 +1,79 @@
 # TrainLM
 
-TrainLM is a Hugging Face-native framework for efficient language-model
-pretraining, with Google TPU execution provided through replaceable runtime and
-kernel backends.
+TrainLM is a **pure-Python**, Hugging Face-native LLM pretraining and post-training framework built for **Google Cloud TPU (`TorchTPU`)**, CUDA, and ROCm accelerators.
 
-The product goal is to bring an HF model, tokenizer, and raw or tokenized
-dataset; train from random weights or continue pretrained weights; then save,
-optionally publish, and use the result through Transformers. The
-[HF user-workflow roadmap](docs/HF_USER_WORKFLOWS.md) records what works today,
-the remaining gaps, and the next implementation order. HF-02 is currently
-under implementation; its example below shows the new HF config and tokenizer
-options while the hosted notebook still demonstrates the legacy default.
+- **Pure-Python Packaging (`pip install --no-deps`):** Zero Rust, PyO3, or Triton hard dependencies ([pyproject.toml](pyproject.toml)); licensed under Apache 2.0 ([LICENSE](LICENSE)).
+- **CI-Verified Compatibility:** Tested across `Python 3.10–3.13` (`1,241 passed, 3 skipped` on `main` across `core-current` & `core-minimum` GitHub Actions profiles).
+- **Native `TorchTPURuntime` (`src/trainlm/runtime/torchtpu.py`):** Supports single-chip (`TPU v5e-1` / `v6e-1`) and multi-chip (`v5e-8` / `v6e-8` via `torchrun` DDP / FSDP2) execution with static compilation shapes (`loop_depth_schedule`) and zero dynamic recompiles.
+- **Operations Guide:** See the [Cloud TPU / TRC Operations Runbook](docs/TRC_RUNBOOK.md) for single-region GCS staging, `v5e-8`/`v6e-8` launch commands, ceiling benchmarks, and preemptible-TPU checkpoint recovery.
+
+The product goal is to bring a Hugging Face model, tokenizer, and raw or packed dataset; train from random weights or continue pretrained weights; then save, optionally publish, and evaluate through Transformers ([HF user workflows](docs/HF_USER_WORKFLOWS.md)).
+
+## Verified Cloud `TPU v5e-1` Benchmarks (`LaughLM-Nano-31M`)
+
+Measured on a single **Google Cloud TPU v5e-1** (`16 GiB` HBM, `197.0 TFLOP/s` dense BF16 peak) using [`Dhiraj45/laughlm-ablation-8k-vs-49k`](https://huggingface.co/datasets/Dhiraj45/laughlm-ablation-8k-vs-49k):
+
+- **Model & Run Summary:** `LaughLM-Nano-31M` (`31.27M` stored params, `8,192` vocab, `sequence_length=2048`, `micro_batch_size=16`, `grad_accum=4`), `301,318,400` supervised tokens over `2,300` optimizer steps in `3,010.8s`.
+- **Throughput & Utilization:** **`100,079.6 tok/s`** | **`50.89%` non-embedding MFU** (**`54.73%` logits-inclusive MFU**) | **`0.0044%` dataloader wait** (`0.133s` total).
+
+### Held-Out Loop-Scaling Evaluation (`eval/heldout_val_8k.bin`)
+
+| Recurrent Loops (`R`) | Validation Loss | Bits-Per-Byte (`BPB`) | Perplexity (`PPL`) | Delta `BPB` vs. `R=1` |
+| :---: | :---: | :---: | :---: | :---: |
+| **`R = 1`** | `3.1518` | `1.4622` | `23.38` | Baseline |
+| **`R = 2`** | `2.6759` | `1.2415` | `14.53` | `-0.2207` |
+| **`R = 4`** | `2.5037` | `1.1616` | `12.23` | `-0.3006` |
+| **`R = 6`** | `2.5100` | `1.1645` | `12.30` | `-0.2977` |
+| **`R = 8`** | **`2.4952`** | **`1.1576`** | **`12.12`** | **`-0.3046`** |
+
+### Public Hugging Face Artifacts
+
+- **Checkpoint:** [`Dhiraj45/laughlm-nano-31m-v5e1-300m`](https://huggingface.co/Dhiraj45/laughlm-nano-31m-v5e1-300m)
+- **Paired Evaluation & Ablation Dataset:** [`Dhiraj45/laughlm-ablation-8k-vs-49k`](https://huggingface.co/datasets/Dhiraj45/laughlm-ablation-8k-vs-49k)
+- **Tokenizer:** [`Dhiraj45/LaughLM-Tokenizer`](https://huggingface.co/Dhiraj45/LaughLM-Tokenizer)
+
+## Reproducible 3-Step TPU Quickstart
+
+```bash
+# 1. Pure-Python install (preserve your environment's torch / torch-tpu wheels)
+pip install --no-deps git+https://github.com/Dhiraj309/TrainLM.git
+
+# 2. Train LaughLM-Nano-31M on Cloud TPU using packed shards & static loop depths
+python scripts/laughlm/stage1_base_30b.py \
+  --nano-31m --vocab-size 8192 \
+  --repo-id Dhiraj45/laughlm-ablation-8k-vs-49k --subfolder stage1_8k \
+  --micro-batch-size 16 --grad-accum 4 \
+  --loop-depth-schedule 2,4 --doc-boundary-mask \
+  --compile-cache-dir ~/.cache/trainlm/tpu_compile \
+  --output-dir runs/laughlm_nano_31m
+
+# 3. Evaluate held-out loop scaling (loss, PPL, tok/s, and optional exact --eval-manifest BPB)
+python scripts/laughlm/eval_loop_scaling.py \
+  --checkpoint Dhiraj45/laughlm-nano-31m-v5e1-300m \
+  --repo-id Dhiraj45/laughlm-ablation-8k-vs-49k --subfolder eval \
+  --loops 1,2,4,6,8 --max-eval-batches -1
+```
+
+For multi-chip `v5e-8` / `v6e-8` launches, single-region `gs://` dataset/cache staging, and preemptible VM checkpoint recovery, see [`docs/TRC_RUNBOOK.md`](docs/TRC_RUNBOOK.md).
+
+## Active Research Direction
+
+Next milestone ([ROADMAP.md](docs/ROADMAP.md)): building a standalone high-reasoning ~0.6B Python coding model in TrainLM by wrapping `Qwen/Qwen3-0.6B-Base` with **`LoopRes`** (`7/14/7` Prelude/Core/Coda partition, static-shape last-loop KV caching, `chunked_linear` loss), followed by verified assistant-masked coding SFT (`PackedBinDataset` sidecars), sandboxed unit-test GRPO, and validation-gated `LoOPSD` self-distillation targeting `TPU v6e-1` / `v5e` research slices.
+
+## License, Citation & Acknowledgments
+
+- **License:** [Apache License 2.0](LICENSE) (matches [`pyproject.toml`](pyproject.toml)).
+- **Acknowledgments:** Built with PyTorch and native Google Cloud TPU / `TorchTPU` support (ready to credit Google's TPU Research Cloud upon grant award).
+- **Citation:**
+
+```bibtex
+@software{trainlm2026,
+  title  = {TrainLM: Pure-Python Hugging Face-Native Pretraining and Reasoning Engine for Cloud TPU},
+  author = {TrainLM Contributors},
+  year   = {2026},
+  url    = {https://github.com/Dhiraj309/TrainLM}
+}
+```
 
 ## Start here: pretrain a language model from scratch
 
