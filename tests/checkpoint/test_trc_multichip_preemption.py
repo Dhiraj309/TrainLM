@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from copy import deepcopy
 import logging
 from pathlib import Path
@@ -22,52 +21,50 @@ def _make_distributed_mock_runtime(
     world_size: int = 2,
     use_is_main_process: bool = False,
 ):
+    del torch
+    from trainlm.runtime import TorchRuntime
+
     barriers: list[str | None] = []
-    attrs: dict[str, object] = {}
+
+    class _BaseDistributedMockRuntime(TorchRuntime):
+        @property
+        def world_size(self) -> int:
+            return world_size
+
+        @property
+        def rank(self) -> int:
+            return rank
+
+        @property
+        def local_rank(self) -> int:
+            return rank
+
+        @property
+        def is_distributed(self) -> bool:
+            return True
+
+        @property
+        def is_primary_process(self) -> bool:
+            return rank == 0
+
+        def barrier(self, name: str | None = None) -> None:
+            barriers.append(name)
+
+        def before_checkpoint(self, name: str) -> None:
+            barriers.append(f"before:{name}")
+
+        def after_checkpoint(self, name: str, *, success: bool) -> None:
+            barriers.append(f"after:{name}:{success}")
+
     if use_is_main_process:
-        attrs["is_main_process"] = rank == 0
-        attrs["is_primary_process"] = rank == 0
-    else:
-        attrs["is_primary_process"] = rank == 0
-    return (
-        SimpleNamespace(
-            device=torch.device("cpu"),
-            precision="fp32",
-            world_size=world_size,
-            rank=rank,
-            local_rank=rank,
-            is_distributed=True,
-            name="pytorch",
-            mean_reduces_gradients_before_clipping=False,
-            initialize=lambda: None,
-            finalize=lambda: None,
-            on_train_begin=lambda: None,
-            on_train_end=lambda: None,
-            on_step_begin=lambda step: None,
-            on_step_end=lambda step: None,
-            prepare_model=lambda model: model,
-            prepare_optimizer=lambda opt: opt,
-            prepare_dataloader=lambda loader: loader,
-            prepare_batch=lambda batch: batch,
-            autocast=lambda: nullcontext(),
-            barrier=lambda name=None: barriers.append(name),
-            before_checkpoint=lambda name: barriers.append(f"before:{name}"),
-            after_checkpoint=lambda name, *, success: barriers.append(
-                f"after:{name}:{success}"
-            ),
-            reduce_sum=lambda t: t,
-            clip_gradients=lambda params, max_norm: None,
-            scale_gradients=lambda params, scale: None,
-            needs_explicit_grad_all_reduce=lambda **kw: False,
-            all_reduce_gradients=lambda grads: None,
-            optimizer_step=lambda opt: opt.step(),
-            zero_grad=lambda opt: opt.zero_grad(set_to_none=True),
-            state_dict=lambda: {},
-            load_state_dict=lambda state: None,
-            **attrs,
-        ),
-        barriers,
-    )
+        class _MainFlagDistributedMockRuntime(_BaseDistributedMockRuntime):
+            @property
+            def is_main_process(self) -> bool:
+                return rank == 0
+
+        return _MainFlagDistributedMockRuntime(device="cpu", precision="fp32"), barriers
+
+    return _BaseDistributedMockRuntime(device="cpu", precision="fp32"), barriers
 
 
 def _tiny_lm_and_shard(tmp_path: Path, torch, *, seed: int = 17):

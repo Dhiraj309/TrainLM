@@ -707,45 +707,48 @@ def test_checkpoint_save_refuses_symlink_destinations(tmp_path, link):
 
 
 def test_checkpoint_retention_allows_distributed_runtime_with_rank0_pruning(tmp_path):
+    from trainlm.runtime import TorchRuntime
+
     barriers: list[str | None] = []
-    worker_runtime = SimpleNamespace(
-        device=torch.device("cpu"),
-        precision="fp32",
-        world_size=2,
-        rank=1,
-        local_rank=1,
-        is_distributed=True,
-        is_primary_process=False,
-        is_main_process=False,
-        name="pytorch",
-        initialize=lambda: None,
-        finalize=lambda: None,
-        on_train_begin=lambda: None,
-        on_train_end=lambda: None,
-        on_step_begin=lambda step: None,
-        on_step_end=lambda step: None,
-        prepare_model=lambda model: model,
-        prepare_optimizer=lambda opt: opt,
-        prepare_dataloader=lambda loader: loader,
-        prepare_batch=lambda batch: batch,
-        autocast=lambda: __import__("contextlib").nullcontext(),
-        barrier=lambda name=None: barriers.append(name),
-        before_checkpoint=lambda name: barriers.append(f"before:{name}"),
-        after_checkpoint=lambda name, *, success: barriers.append(f"after:{name}:{success}"),
-        reduce_sum=lambda t: t,
-        clip_gradients=lambda params, max_norm: None,
-        scale_gradients=lambda params, scale: None,
-        needs_explicit_grad_all_reduce=lambda **kw: False,
-        all_reduce_gradients=lambda grads: None,
-        optimizer_step=lambda opt: opt.step(),
-        zero_grad=lambda opt: opt.zero_grad(set_to_none=True),
-        state_dict=lambda: {},
-        load_state_dict=lambda state: None,
-    )
+
+    class _WorkerRuntime(TorchRuntime):
+        @property
+        def world_size(self) -> int:
+            return 2
+
+        @property
+        def rank(self) -> int:
+            return 1
+
+        @property
+        def local_rank(self) -> int:
+            return 1
+
+        @property
+        def is_distributed(self) -> bool:
+            return True
+
+        @property
+        def is_primary_process(self) -> bool:
+            return False
+
+        @property
+        def is_main_process(self) -> bool:
+            return False
+
+        def barrier(self, name: str | None = None) -> None:
+            barriers.append(name)
+
+        def before_checkpoint(self, name: str) -> None:
+            barriers.append(f"before:{name}")
+
+        def after_checkpoint(self, name: str, *, success: bool) -> None:
+            barriers.append(f"after:{name}:{success}")
+
     trainer = TrainLMTrainer(
         model=TinyModel(),
         train_dataset=_dataset(),
-        runtime=worker_runtime,
+        runtime=_WorkerRuntime(device="cpu", precision="fp32"),
         args=TrainLMTrainingArguments(
             output_dir=tmp_path,
             max_steps=2,
