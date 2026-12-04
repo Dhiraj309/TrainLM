@@ -1,5 +1,26 @@
 # TrainLM implementation context
 
+**Non-Blocking Async Checkpointing & `ablation_abc_ceiling.py` Step-Sync Alignment (2026-12-03):**
+on branch `perf/async-checkpointing` (from merged `main` `fb528de`, PR #210):
+(1) added [`AsyncCheckpointWriter`](../src/trainlm/runtime/async_checkpoint.py)
+with bounded `ThreadPoolExecutor(max_workers=1)`, reusable pinned CPU staging
+buffers synchronized on a dedicated CUDA D2H copy stream before returning to step
+`N+1`, and independent `.detach().cpu().clone()` snapshots for CPU/TPU tensors;
+(2) added `async_checkpoint: bool = True` to [`CheckpointConfig`](../src/trainlm/config/checkpoint.py)
+and `TrainLMTrainingArguments`, wired `EngineTrainer.flush_checkpoints()` /
+`_close_checkpoint_writer()` across `save_checkpoint`, `load_checkpoint`,
+`_finish_training`, and `finalize` so background write failures propagate to
+the main thread and prior saves flush before subsequent checkpoints or
+`load_best_model_at_end`, while keeping synchronous direct `_save_training_checkpoint`
+calls and immutable `protected_steps` / `maintain_local_checkpoints` contracts
+intact; (3) added unit, mock-CUDA D2H stream, corruption-isolation, exception
+propagation, and resume/best-model/retention parity tests in
+[`tests/checkpoint/test_async_checkpointing.py`](../tests/checkpoint/test_async_checkpointing.py);
+and (4) updated [`benchmarks/ablation_abc_ceiling.py`](../benchmarks/ablation_abc_ceiling.py)
+so Arms A, B, and C all use `logging_steps = steps` (`materialize_loss_every_steps = steps`).
+CPU CI passes; live CUDA/TPU D2H stream and hardware checkpoint pause benchmarks
+remain owner-run.
+
 **Zero-Rust Host Fast Path & Run A/B/C Ceiling Ablation Tooling (2026-12-01):**
 on branch `perf/zero-rust-host-fastpath` (PR #210): (1) Phase 1 eliminated trivial
 all-`True` mask allocations from dense [`PackedBinDataset`](../src/trainlm/data/public.py)

@@ -89,11 +89,13 @@ def test_ablation_abc_ceiling_cpu_smoke_and_schema_contract(tmp_path: Path) -> N
         report["arms"]["A"]["logging_steps"]
         == report["arms"]["B"]["logging_steps"]
         == report["arms"]["C"]["logging_steps"]
+        == report["arms"]["A"]["steps"]
     )
     assert (
         report["arms"]["A"]["materialize_loss_every_steps"]
         == report["arms"]["B"]["materialize_loss_every_steps"]
         == report["arms"]["C"]["materialize_loss_every_steps"]
+        == report["arms"]["A"]["steps"]
     )
 
     assert report["arms"]["A"]["checkpoint_pause_seconds"] is not None
