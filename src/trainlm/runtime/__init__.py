@@ -24,10 +24,12 @@ from .distributed_overlap import (
     apply_fsdp2_fully_shard,
     prepare_distributed_model,
 )
+from .async_checkpoint import AsyncCheckpointWriter
 from .prefetch import AsyncBatchPrefetcher
 
 __all__ = [
     "AsyncBatchPrefetcher",
+    "AsyncCheckpointWriter",
     "BackendDiagnostics",
     "CheckpointLayout",
     "DistributedWrapResult",

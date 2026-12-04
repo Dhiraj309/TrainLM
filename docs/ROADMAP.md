@@ -5,7 +5,8 @@
 **Live Baseline Snapshot (2026-12-04):**
 - **PR #209 (`feat/mi300x-rocm-mfu-fastpath`):** **Merged** into `main` (2026-11-29).
 - **PR #210 (`perf/zero-rust-host-fastpath`):** **Merged** into `main` at `fb528de` (2026-12-02).
-- **PR #211 (`perf/async-checkpointing`, commit `07767f3`):** **Open** (`MERGEABLE` / CI-green with `1,247 passed, 3 skipped` on both `core-current` and `core-minimum` in run `47101352270`). Queued as **Step 0** to merge ahead of PR #212.
+- **PR #211 (`perf/async-checkpointing`, `07767f3`):** **Merged** into `main` at `eb83522` (2026-12-04).
+- **PR #213 (`docs/trc-readiness`):** **Merged** into `main` at `fb8bca2` (2026-12-04; TRC reviewer `README.md` + `docs/TRC_RUNBOOK.md`).
 
 ### A. Objective & Hardware Envelope
 - **Goal:** Build a standalone high-reasoning Python coding model (~0.6B parameters) inside `Dhiraj309/TrainLM` targeting dense 1.5B-class coding quality on `HumanEval` / `HumanEval+`, `MBPP` / `MBPP+`, and `LiveCodeBench`, without multi-billion-token from-scratch pretraining.
@@ -18,7 +19,7 @@
 2. **Looped Reasoning Architecture (`LoopRes`, arXiv:2611.31094, MIT ref `NUS-HPC-AI-Lab/LoopRes`):**
    - **Fixed 28-Layer Partition:** `Prelude = 7`, `Core = 14`, `Coda = 7` (half-layer core), bounded residual window `W = 1`, `max_loops = 8`, integrated with TrainLM's static `loop_depth_schedule` (zero TorchTPU dynamic recompiles).
    - **Step-0 `R = 1` Equivalence Contract:** Because stock `LoopRes` softmax weights with zero-init queries yield an average (`1/|S|`) rather than a standard residual sum, default to a zero-initialized residual gate wrapping the `LoopRes` mixer (`h_in = h_std + gamma * (loopres(S) - h_std)`, `gamma = 0`) to guarantee exact `atol <= 1e-5` FP32 equivalence to stock `Qwen/Qwen3-0.6B-Base` at step 0 (`R = 1`), with an opt-in strict `LoopRes` mode tested for parity against `NUS-HPC-AI-Lab/LoopRes`.
-   - **Static-Shape Last-Loop KV Caching (Mandatory in PR #212):** Existing `TrainLMModel` / `LaughLMLoopModel` forwards discard `past_key_values`; PR #212 implements static-shape last-loop KV caching with a unit test verifying full-prefill vs. incremental-decode logit parity (`atol <= 1e-4` FP32) so `EvalPlus`, `LiveCodeBench`, and GRPO rollouts run at full speed.
+   - **Static-Shape Last-Loop KV Caching (Mandatory in `feat/loopres-qwen3`):** Existing `TrainLMModel` / `LaughLMLoopModel` forwards discard `past_key_values`; `feat/loopres-qwen3` implements static-shape last-loop KV caching with a unit test verifying full-prefill vs. incremental-decode logit parity (`atol <= 1e-4` FP32) so `EvalPlus`, `LiveCodeBench`, and GRPO rollouts run at full speed.
    - **Pure-PyTorch / XLA Default:** No Triton hard dependency (optional CUDA acceleration path only).
 3. **Verified Coding SFT Data Pipeline (Reuse `PackedBinDataset` Sidecars):**
    - Stream `KodCode/KodCode-V1-SFT-R1` (`CC-BY-NC-4.0` non-commercial license — add `--commercial-only` flag to exclude when targeting Apache-2.0 weight releases), `nvidia/OpenCodeReasoning` (`split_0`, filtering `split != "test"` + `ast.parse` on `solution`), and `PrimeIntellect/SYNTHETIC-1-SFT-Data` (coding `task_type`, `score == 1.0`, Python code fences only).
@@ -31,18 +32,30 @@
    - **Eval Harness:** Report base (`HumanEval`, `MBPP`) and `+` (`HumanEval+`, `MBPP+`) separately alongside a pinned `LiveCodeBench` version/date slice and fixed decoding parameters across `R = 1, 2, 4`.
 
 ### C. Ordered PR Sequence (Updated Against Live Repo)
-- [~] **Step 0 (In Flight):** Merge open **PR #211** (`perf/async-checkpointing`, `07767f3`, CI green `1,247 passed, 3 skipped`) into `main`, then run owner-side live TPU `benchmarks/ablation_abc_ceiling.py`.
-- [ ] **PR #212 (`feat/loopres-qwen3`):** `Qwen3-0.6B-Base` + `LoopRes` (`7/14/7` partition, `max_loops=8`), zero-init step-0 equivalence + strict mode, static `loop_depth_schedule`, `chunked_linear` integration, HF `save_pretrained`/`from_pretrained` parity, and static-shape last-loop KV-cache decode parity tests.
-- [ ] **PR #213 (`feat/sft-code-packer`):** `scripts/prepare_code_sft.py` writing assistant-only `loss_mask` sidecars compatible with `PackedBinDataset` + `AsyncBatchPrefetcher`, `--commercial-only` flag, `split != "test"` / `score == 1.0` / `ast.parse` filtering, survival logging, and 13-gram decontamination test.
-- [ ] **PR #214 (`feat/rlvr-grpo-loopsd`):** Sandboxed CPU `pytest` runner, GRPO trainer with static KV-cached batched rollouts, validation-gated `LoOPSD` KL self-distillation, and `EvalPlus` + `LiveCodeBench` loop-scaling runner (`R = 1, 2, 4`).
-- [ ] **PR #215 (`feat/soft-mtp`, Optional / Deferred):** 6-line straight-through KL gradient hook in `src/trainlm/tasks/chunked_loss.py` + `src/trainlm/tasks/causal_lm.py` (float64 gradient parity test; deferred until `mtp_num_heads > 0` pretraining resumes).
-- [ ] **PR #216 (`feat/torch-runtime-distributed`, Conditional — Multi-GPU Only):** Wire `WORLD_SIZE`/`RANK`/`LOCAL_RANK` + NCCL DDP into `src/trainlm/runtime/runtime.py` (`TorchRuntime`) and fix the distributed `save_total_limit` guard in `src/trainlm/api.py` before `2x T4` DDP or `8x MI300X` runs.
+- [~] **Step 0 (PR #211 Merged; Hardware Probe Pending):** Merged **PR #211** (`perf/async-checkpointing`, `eb83522`) and **PR #213** (`docs/trc-readiness`, `fb8bca2`) into `main`; owner-side live TPU `benchmarks/ablation_abc_ceiling.py` run remains pending.
+- [ ] **`feat/loopres-qwen3`:** `Qwen3-0.6B-Base` + `LoopRes` (`7/14/7` partition, `max_loops=8`), zero-init step-0 equivalence + strict mode, static `loop_depth_schedule`, `chunked_linear` integration, HF `save_pretrained`/`from_pretrained` parity, and static-shape last-loop KV-cache decode parity tests.
+- [ ] **`feat/sft-code-packer`:** `scripts/prepare_code_sft.py` writing assistant-only `loss_mask` sidecars compatible with `PackedBinDataset` + `AsyncBatchPrefetcher`, `--commercial-only` flag, `split != "test"` / `score == 1.0` / `ast.parse` filtering, survival logging, and 13-gram decontamination test.
+- [ ] **`feat/rlvr-grpo-loopsd`:** Sandboxed CPU `pytest` runner, GRPO trainer with static KV-cached batched rollouts, validation-gated `LoOPSD` KL self-distillation, and `EvalPlus` + `LiveCodeBench` loop-scaling runner (`R = 1, 2, 4`).
+- [ ] **`feat/soft-mtp` (Optional / Deferred):** 6-line straight-through KL gradient hook in `src/trainlm/tasks/chunked_loss.py` + `src/trainlm/tasks/causal_lm.py` (float64 gradient parity test; deferred until `mtp_num_heads > 0` pretraining resumes).
+- [ ] **`feat/torch-runtime-distributed` (Conditional — Multi-GPU Only):** Wire `WORLD_SIZE`/`RANK`/`LOCAL_RANK` + NCCL DDP into `src/trainlm/runtime/runtime.py` (`TorchRuntime`) and update distributed retention handling in `src/trainlm/api.py` before `2x T4` DDP or `8x MI300X` runs.
 
 ### D. Run Plan & Go/No-Go Gates (Primary: `TPU v6e-1`)
 - **Run 1 (`LoopRes` + Verified SFT):** Start with **1 epoch** (`~150k–200k` verified concise Python examples, `~300M` tokens, `lr=5e-5`, cosine decay, 5% warmup, static `loop_depth_schedule=(2,4)` or `(2,4,6)`, BF16 + `chunked_linear`) — `~1.8–2.5 hrs` on `TPU v6e-1` (`~8–10 hrs` on `v5e-1`). Gate epoch 2 only if held-out `pass@1` is still climbing cleanly. **Mandatory gate:** `ast.parse` valid emission `> 95%` and monotonic `pass@1` (`R=4 > R=2 > R=1`) on held-out `HumanEval+` / `MBPP+`.
 - **Run 2 (Unit-Test GRPO + 1 Round `LoOPSD`):** `200–300` GRPO steps (`G=8`, `lr=1.5e-6`, `beta=0.01`, `~2.5–5 hrs` on `v6e-1`) + `LoOPSD` (`~0.8–1.5 hrs` on `v6e-1`). **Mandatory gate:** clear `pass@1` improvement over Run 1 on both base and `+` suites, and post-`LoOPSD` `R=2` closing the gap toward pre-`LoOPSD` `R=4`.
 
 ---
+
+**Non-Blocking Async Checkpointing & `ablation_abc_ceiling.py` Step-Sync Alignment (2026-12-03):**
+on branch `perf/async-checkpointing` (from merged `main` `fb528de`, PR #210):
+implemented [`AsyncCheckpointWriter`](../src/trainlm/runtime/async_checkpoint.py)
+(`ThreadPoolExecutor(max_workers=1)`, reusable pinned CUDA async D2H staging +
+stream sync, `.detach().cpu().clone()` host snapshots on CPU/TPU), added
+`async_checkpoint: bool = True` to `CheckpointConfig` / `TrainLMTrainingArguments`,
+wired flush/error-propagation boundaries in `EngineTrainer` and `TrainLMTrainer`,
+set `logging_steps = steps` identically across Arms A, B, and C in
+`benchmarks/ablation_abc_ceiling.py`, and added regression tests in
+`tests/checkpoint/test_async_checkpointing.py` and
+`tests/benchmarks/test_ablation_abc_ceiling.py`.
 
 **Zero-Rust Host Fast Path & Run A/B/C Ceiling Ablation Tooling (2026-12-01):**
 on branch `perf/zero-rust-host-fastpath` (PR #210): (1) completed Phase 1 zero-Rust

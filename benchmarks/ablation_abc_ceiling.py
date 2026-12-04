@@ -352,7 +352,7 @@ def _execute_arm(
         except Exception:
             pass
 
-    logging_steps = max(1, warmup_steps)
+    logging_steps = steps
     accelerator = args.device_mode
     use_prefetch = True if arm_name == "A" else False
 
