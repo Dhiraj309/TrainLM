@@ -572,7 +572,12 @@ class LaughLMLoopForCausalLM(TrainLMPreTrainedModel, GenerationMixin):
                 if past_length > 0 and input_ids.shape[1] > past_length:
                     input_ids = input_ids[:, past_length:]
 
-        if attention_mask is not None and position_ids is None:
+        if position_ids is not None and input_ids is not None and position_ids.shape[1] != input_ids.shape[1]:
+            if cache_position is not None and cache_position.shape[0] == input_ids.shape[1]:
+                position_ids = position_ids[:, cache_position]
+            else:
+                position_ids = position_ids[:, -input_ids.shape[1] :]
+        elif attention_mask is not None and position_ids is None:
             position_ids = attention_mask.long().cumsum(-1) - 1
             position_ids.masked_fill_(attention_mask == 0, 1)
             if past_key_values is not None and input_ids is not None:

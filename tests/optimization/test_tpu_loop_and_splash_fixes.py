@@ -13,7 +13,7 @@ import torch.nn as nn
 from trainlm import TrainLMTrainer, TrainLMTrainingArguments
 from trainlm.config import LaughLMLoopConfig
 from trainlm.model import LaughLMLoopForCausalLM
-from trainlm.runtime import prepare_distributed_model, resolve_distributed_strategy
+from trainlm.runtime import TorchRuntime, prepare_distributed_model, resolve_distributed_strategy
 
 
 def _tiny_loop_config(**overrides) -> LaughLMLoopConfig:
@@ -67,13 +67,14 @@ def test_auto_splash_enabled_on_tpu_with_packing_and_segment_ids(
         )[1],
     )
 
-    class _FakeTPURuntime:
-        name = "torchtpu"
-        device = SimpleNamespace(type="tpu")
-        is_distributed = False
-        world_size = 1
-        rank = 0
-        precision = "fp32"
+    class _FakeTPURuntime(TorchRuntime):
+        def __init__(self) -> None:
+            super().__init__(device="cpu", precision="fp32")
+            self._device = SimpleNamespace(type="tpu")
+
+        @property
+        def name(self) -> str:
+            return "torchtpu"
 
         def diagnostics(self):
             return SimpleNamespace(values={"device_name": "TPU v5e"})
@@ -226,13 +227,17 @@ def test_looped_model_defaults_auto_to_ddp_and_warns_on_explicit_fsdp2(
     assert fsdp_calls == []
 
     # TrainLMTrainer with distributed_strategy="fsdp2" on a looped model warns once.
-    class _FakeDistRuntime:
-        name = "pytorch"
-        device = torch.device("cpu")
-        is_distributed = True
-        world_size = 8
-        rank = 0
-        precision = "fp32"
+    class _FakeDistRuntime(TorchRuntime):
+        def __init__(self) -> None:
+            super().__init__(device="cpu", precision="fp32")
+
+        @property
+        def is_distributed(self) -> bool:
+            return True
+
+        @property
+        def world_size(self) -> int:
+            return 8
 
         def prepare_model(self, m):
             return m

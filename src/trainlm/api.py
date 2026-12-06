@@ -1619,7 +1619,7 @@ class TrainLMTrainer:
         ):
             self.model, self._distributed_wrap_result = prepare_distributed_model(
                 self.model,
-                strategy=resolved_dist_strategy,
+                strategy=self.args.distributed_strategy,
                 device=getattr(self.runtime, "device", None),
                 bucket_cap_mb=self.args.ddp_bucket_cap_mb,
             )
