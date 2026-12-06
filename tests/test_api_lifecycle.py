@@ -706,13 +706,65 @@ def test_checkpoint_save_refuses_symlink_destinations(tmp_path, link):
     assert protected.read_bytes() == b"preserve user file"
 
 
-def test_checkpoint_retention_rejects_distributed_runtime(tmp_path):
-    with pytest.raises(ValueError, match="requires a single-device"):
-        TrainLMTrainer(
-            model=TinyModel(), train_dataset=_dataset(),
-            runtime=SimpleNamespace(is_distributed=True),
-            args=TrainLMTrainingArguments(output_dir=tmp_path, save_total_limit=2),
-        )
+def test_checkpoint_retention_allows_distributed_runtime_with_rank0_pruning(tmp_path):
+    from trainlm.runtime import TorchRuntime
+
+    barriers: list[str | None] = []
+
+    class _WorkerRuntime(TorchRuntime):
+        @property
+        def world_size(self) -> int:
+            return 2
+
+        @property
+        def rank(self) -> int:
+            return 1
+
+        @property
+        def local_rank(self) -> int:
+            return 1
+
+        @property
+        def is_distributed(self) -> bool:
+            return True
+
+        @property
+        def is_primary_process(self) -> bool:
+            return False
+
+        @property
+        def is_main_process(self) -> bool:
+            return False
+
+        def barrier(self, name: str | None = None) -> None:
+            barriers.append(name)
+
+        def before_checkpoint(self, name: str) -> None:
+            barriers.append(f"before:{name}")
+
+        def after_checkpoint(self, name: str, *, success: bool) -> None:
+            barriers.append(f"after:{name}:{success}")
+
+    trainer = TrainLMTrainer(
+        model=TinyModel(),
+        train_dataset=_dataset(),
+        runtime=_WorkerRuntime(device="cpu", precision="fp32"),
+        args=TrainLMTrainingArguments(
+            output_dir=tmp_path,
+            max_steps=2,
+            sequence_length=4,
+            accelerator="cpu",
+            save_strategy="steps",
+            save_steps=1,
+            save_total_limit=1,
+            async_checkpoint=False,
+        ),
+    )
+    trainer.train()
+    assert not any(p.name.startswith("checkpoint-") for p in tmp_path.iterdir())
+    assert "before-checkpoint-save" in barriers
+    assert "after-checkpoint-save" in barriers
+    assert "after-flush-checkpoints" in barriers
 
 
 def test_custom_dataset_preflight_rejects_state_before_trainer_mutation(tmp_path):
