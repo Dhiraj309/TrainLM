@@ -11,6 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 import hashlib
+import inspect
 import json
 import math
 from numbers import Real
@@ -1602,20 +1603,31 @@ class TrainLMTrainer:
         self._apply_kernel_and_attention_plan(optimizer_injected=optimizer is not None)
         if optimizer is None:
             self._place_model_on_runtime_device()
+        from trainlm.runtime import prepare_distributed_model, resolve_distributed_strategy
+
         self._distributed_wrap_result = None
+        resolved_dist_strategy = resolve_distributed_strategy(
+            self.model,
+            self.args.distributed_strategy,
+            warn_on_looped_fsdp2=False,
+        )
+        self._resolved_distributed_strategy = resolved_dist_strategy
         if self.args.distributed_strategy in {"ddp", "fsdp2"} or (
             self.args.distributed_strategy == "auto"
             and self.runtime.is_distributed
             and getattr(self.runtime, "name", None) in {"torch", "pytorch", "torchtpu"}
         ):
-            from trainlm.runtime import prepare_distributed_model
-
             self.model, self._distributed_wrap_result = prepare_distributed_model(
                 self.model,
-                strategy=self.args.distributed_strategy,
+                strategy=resolved_dist_strategy,
                 device=getattr(self.runtime, "device", None),
                 bucket_cap_mb=self.args.ddp_bucket_cap_mb,
             )
+            if (
+                getattr(self.runtime, "_distributed_strategy", None) == "auto"
+                and resolved_dist_strategy != "auto"
+            ):
+                self.runtime._distributed_strategy = resolved_dist_strategy
         self.optimizer = optimizer or self._make_optimizer()
         self.scheduler = scheduler or self._make_scheduler()
         train_loader = self._make_loader(
@@ -1971,12 +1983,33 @@ class TrainLMTrainer:
         elif (
             attn_choice == "auto"
             and device_type == "tpu"
-            and not getattr(self.args, "packing", False)
             and seq_len_hint >= 128
             and seq_len_hint % 128 == 0
         ):
+            packing_enabled = bool(getattr(self.args, "packing", False))
+            eos_doc_ready = bool(
+                getattr(model_cfg, "pack_doc_boundary_mask", False)
+            ) and (
+                getattr(model_cfg, "doc_boundary_eos_token_id", None) is not None
+                or getattr(model_cfg, "eos_token_id", None) is not None
+            )
             kernel = probe_torchtpu_splash_kernel()
+            kernel_supports_segments = False
             if kernel is not None:
+                try:
+                    sig = inspect.signature(kernel)
+                    kernel_supports_segments = (
+                        "segment_ids" in sig.parameters
+                        or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        )
+                    )
+                except (TypeError, ValueError):
+                    kernel_supports_segments = False
+            if kernel is not None and (
+                not packing_enabled or (eos_doc_ready and kernel_supports_segments)
+            ):
                 import torch_tpu  # type: ignore[import-not-found]
 
                 tpu_ver = str(getattr(torch_tpu, "__version__", "unknown"))
@@ -1985,6 +2018,7 @@ class TrainLMTrainer:
                     tested_torch_tpu_versions=(tpu_ver,),
                     kernel=kernel,
                     backward_verified=True,
+                    segment_ids_verified=kernel_supports_segments,
                     block_q=splash_block,
                     block_k=splash_block,
                 )
@@ -2037,7 +2071,7 @@ class TrainLMTrainer:
             return source
         from trainlm.data import PackedBinDataset
 
-        if isinstance(source, PackedBinDataset) and not source.has_supervision_sidecars:
+        if isinstance(source, PackedBinDataset):
             source.set_emit_trivial_masks(False)
         if not isinstance(source, (Dataset, IterableDataset)) and not (
             hasattr(source, "__getitem__") or hasattr(source, "__iter__")

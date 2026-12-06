@@ -23,6 +23,7 @@ from .distributed_overlap import (
     apply_distributed_data_parallel,
     apply_fsdp2_fully_shard,
     prepare_distributed_model,
+    resolve_distributed_strategy,
 )
 from .async_checkpoint import AsyncCheckpointWriter
 from .prefetch import AsyncBatchPrefetcher
@@ -55,4 +56,5 @@ __all__ = [
     "apply_distributed_data_parallel",
     "apply_fsdp2_fully_shard",
     "prepare_distributed_model",
+    "resolve_distributed_strategy",
 ]
