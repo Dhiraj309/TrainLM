@@ -59,7 +59,7 @@ class PackedBinDataset(IterableDataset):
         epoch: int = 0,
         world_size: int = 1,
         rank: int = 0,
-        include_trivial_masks: bool = True,
+        include_trivial_masks: bool | None = None,
     ) -> None:
         super().__init__()
         self.shards = tuple(shards)
@@ -79,7 +79,10 @@ class PackedBinDataset(IterableDataset):
         self._cursor: PackedDataCursor | None = None
         self._source_revision: str | None = None
         self._supervised_tokens_per_epoch_cache: int | None = None
-        self._emit_trivial_masks: bool = bool(include_trivial_masks)
+        if include_trivial_masks is None:
+            self._emit_trivial_masks: bool = not self.has_supervision_sidecars
+        else:
+            self._emit_trivial_masks = bool(include_trivial_masks)
 
     @property
     def has_supervision_sidecars(self) -> bool:
@@ -396,21 +399,22 @@ class PackedBinDataset(IterableDataset):
 
         count = 0
         for batch_index in range(len(self._partition)):
-            batch = self._partition.read_batch(batch_index)
-            labels = batch["labels"][..., 1:]
-            target_mask = (
-                batch["attention_mask"][..., :-1]
-                & batch["attention_mask"][..., 1:]
-                & batch["loss_mask"][..., 1:]
-                & labels.ne(-100)
+            batch = self._partition.read_batch(
+                batch_index, include_trivial_masks=False
             )
+            labels = batch["labels"][..., 1:]
+            target_mask = labels.ne(-100)
+            if "loss_mask" in batch:
+                target_mask = target_mask & batch["loss_mask"][..., 1:].to(
+                    dtype=torch.bool
+                )
             count += int(target_mask.sum().item())
 
         self._supervised_tokens_per_epoch_cache = count
         return count
 
     def __iter__(self):
-        include_masks = self._emit_trivial_masks or self.has_supervision_sidecars
+        include_masks = self._emit_trivial_masks
         worker = get_worker_info()
         if worker is not None:
             for index in range(worker.id, len(self._partition), worker.num_workers):
@@ -449,7 +453,7 @@ class PackedBinDataset(IterableDataset):
         cursor = self._cursor or PackedDataCursor(
             self._partition,
             source_revision=self._source_revision,
-            include_trivial_masks=(self._emit_trivial_masks or self.has_supervision_sidecars),
+            include_trivial_masks=self._emit_trivial_masks,
         )
         return {"schema_version": 1, "cursor": cursor.state.to_dict()}
 
@@ -474,7 +478,7 @@ class PackedBinDataset(IterableDataset):
             self._partition,
             cursor_state,
             source_revision=self._source_revision,
-            include_trivial_masks=(self._emit_trivial_masks or self.has_supervision_sidecars),
+            include_trivial_masks=self._emit_trivial_masks,
         )
 
     def close(self) -> None:

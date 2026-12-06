@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from array import array
 from collections.abc import Iterable
+from contextlib import ExitStack
 import hashlib
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any
 from .manifest import (
     DocumentIndex,
     PackedBinaryShardManifest,
+    TokenSidecar,
 )
 
 _SHARD_ID = re.compile(r"[A-Za-z0-9._-]{1,96}\Z")
@@ -31,7 +33,7 @@ def _write_little_endian(
     if not values:
         return
     block = array(typecode, values)
-    if sys.byteorder != "little":
+    if sys.byteorder != "little" and block.itemsize > 1:
         block.byteswap()
     payload = block.tobytes()
     stream.write(payload)
@@ -45,12 +47,17 @@ def write_packed_binary_shard(
     shard_id: str,
     vocab_size: int,
     flush_tokens: int = 65_536,
+    target_id_documents: Iterable[Iterable[int]] | None = None,
+    loss_mask_documents: Iterable[Iterable[int]] | None = None,
 ) -> Path:
     """Write documents as one little-endian uint32 shard plus a manifest.
 
     The source can be a generator, so token IDs are validated and written in
     bounded chunks. An explicit uint64 document-offset file preserves document
-    boundaries. The manifest is installed last, after both payload files.
+    boundaries. Optional ``target_id_documents`` (``int64``) and
+    ``loss_mask_documents`` (``uint8`` in ``{0, 1}``) stream into checksummed
+    ``TokenSidecar`` files. The manifest is installed last, after all payload
+    files.
 
     Returns the path to the created manifest.
     """
@@ -70,11 +77,17 @@ def write_packed_binary_shard(
         raise ValueError("flush_tokens must be a positive integer.")
     if array("I").itemsize != 4 or array("Q").itemsize != 8:
         raise RuntimeError("This platform does not provide 32-bit/64-bit array types.")
+    if target_id_documents is not None and array("q").itemsize != 8:
+        raise RuntimeError("This platform does not provide 64-bit signed array types.")
+    if loss_mask_documents is not None and array("B").itemsize != 1:
+        raise RuntimeError("This platform does not provide 8-bit unsigned array types.")
 
     root = Path(output_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     data_path = root / f"{shard_id}.bin"
     offsets_path = root / f"{shard_id}.documents.u64"
+    target_ids_path = root / f"{shard_id}.target_ids.i64"
+    loss_mask_path = root / f"{shard_id}.loss_mask.u8"
     manifest_path = root / f"{shard_id}.manifest.json"
     temporary_paths: list[Path] = []
 
@@ -93,17 +106,74 @@ def write_packed_binary_shard(
         offsets_digest = hashlib.sha256()
         token_buffer: list[int] = []
         offset_buffer = [0]
+
+        temporary_target_ids: Path | None = None
+        target_ids_fd: int | None = None
+        target_digest = hashlib.sha256() if target_id_documents is not None else None
+        target_buffer: list[int] = []
+        if target_id_documents is not None:
+            target_ids_fd, temporary_target_ids = temporary(".target_ids.i64.tmp")
+
+        temporary_loss_mask: Path | None = None
+        loss_mask_fd: int | None = None
+        mask_digest = hashlib.sha256() if loss_mask_documents is not None else None
+        mask_buffer: list[int] = []
+        if loss_mask_documents is not None:
+            loss_mask_fd, temporary_loss_mask = temporary(".loss_mask.u8.tmp")
+
         token_count = 0
         document_count = 0
         token_min: int | None = None
         token_max: int | None = None
 
-        with os.fdopen(data_fd, "wb") as data_stream, os.fdopen(
-            offsets_fd, "wb"
-        ) as offsets_stream:
+        target_iter = iter(target_id_documents) if target_id_documents is not None else None
+        mask_iter = iter(loss_mask_documents) if loss_mask_documents is not None else None
+
+        with ExitStack() as stack:
+            data_stream = stack.enter_context(os.fdopen(data_fd, "wb"))
+            offsets_stream = stack.enter_context(os.fdopen(offsets_fd, "wb"))
+            target_stream = (
+                stack.enter_context(os.fdopen(target_ids_fd, "wb"))
+                if target_ids_fd is not None
+                else None
+            )
+            mask_stream = (
+                stack.enter_context(os.fdopen(loss_mask_fd, "wb"))
+                if loss_mask_fd is not None
+                else None
+            )
+
             for document in token_documents:
                 if isinstance(document, (str, bytes, bytearray)):
                     raise TypeError("Each document must be an iterable of token IDs.")
+                target_doc_list: list[int] | None = None
+                if target_iter is not None:
+                    try:
+                        target_doc = next(target_iter)
+                    except StopIteration as exc:
+                        raise ValueError(
+                            "target_id_documents has fewer documents than token_documents."
+                        ) from exc
+                    if isinstance(target_doc, (str, bytes, bytearray)):
+                        raise TypeError(
+                            "Each target_ids document must be an iterable of integers."
+                        )
+                    target_doc_list = list(target_doc)
+
+                mask_doc_list: list[int] | None = None
+                if mask_iter is not None:
+                    try:
+                        mask_doc = next(mask_iter)
+                    except StopIteration as exc:
+                        raise ValueError(
+                            "loss_mask_documents has fewer documents than token_documents."
+                        ) from exc
+                    if isinstance(mask_doc, (str, bytes, bytearray)):
+                        raise TypeError(
+                            "Each loss_mask document must be an iterable of 0/1 integers."
+                        )
+                    mask_doc_list = list(mask_doc)
+
                 document_tokens = 0
                 for token in document:
                     if isinstance(token, bool) or not isinstance(token, int):
@@ -123,6 +193,57 @@ def write_packed_binary_shard(
                             digest=token_digest,
                         )
                         token_buffer.clear()
+
+                if target_doc_list is not None:
+                    if len(target_doc_list) != document_tokens:
+                        raise ValueError(
+                            "target_ids document length does not match token document length."
+                        )
+                    assert target_stream is not None and target_digest is not None
+                    for target in target_doc_list:
+                        if isinstance(target, bool) or not isinstance(target, int):
+                            raise TypeError(
+                                "target_ids values must be integers, not booleans."
+                            )
+                        if target != -100 and not (0 <= target < vocab_size):
+                            raise ValueError(
+                                f"target_id {target} is outside [-100, {vocab_size})."
+                            )
+                        target_buffer.append(target)
+                        if len(target_buffer) >= flush_tokens:
+                            _write_little_endian(
+                                target_stream,
+                                target_buffer,
+                                typecode="q",
+                                digest=target_digest,
+                            )
+                            target_buffer.clear()
+
+                if mask_doc_list is not None:
+                    if len(mask_doc_list) != document_tokens:
+                        raise ValueError(
+                            "loss_mask document length does not match token document length."
+                        )
+                    assert mask_stream is not None and mask_digest is not None
+                    for mask_val in mask_doc_list:
+                        if isinstance(mask_val, bool) or not isinstance(mask_val, int):
+                            raise TypeError(
+                                "loss_mask values must be 0 or 1 integers, not booleans."
+                            )
+                        if mask_val not in (0, 1):
+                            raise ValueError(
+                                f"loss_mask values must be 0 or 1, got {mask_val}."
+                            )
+                        mask_buffer.append(mask_val)
+                        if len(mask_buffer) >= flush_tokens:
+                            _write_little_endian(
+                                mask_stream,
+                                mask_buffer,
+                                typecode="B",
+                                digest=mask_digest,
+                            )
+                            mask_buffer.clear()
+
                 if document_tokens:
                     document_count += 1
                     offset_buffer.append(token_count)
@@ -132,6 +253,26 @@ def write_packed_binary_shard(
                             digest=offsets_digest,
                         )
                         offset_buffer.clear()
+
+            if target_iter is not None:
+                try:
+                    next(target_iter)
+                except StopIteration:
+                    pass
+                else:
+                    raise ValueError(
+                        "target_id_documents has more documents than token_documents."
+                    )
+
+            if mask_iter is not None:
+                try:
+                    next(mask_iter)
+                except StopIteration:
+                    pass
+                else:
+                    raise ValueError(
+                        "loss_mask_documents has more documents than token_documents."
+                    )
 
             _write_little_endian(
                 data_stream, token_buffer, typecode="I", digest=token_digest
@@ -143,6 +284,24 @@ def write_packed_binary_shard(
             data_stream.flush()
             offsets_stream.flush()
 
+            if target_stream is not None and target_digest is not None:
+                _write_little_endian(
+                    target_stream,
+                    target_buffer,
+                    typecode="q",
+                    digest=target_digest,
+                )
+                target_stream.flush()
+
+            if mask_stream is not None and mask_digest is not None:
+                _write_little_endian(
+                    mask_stream,
+                    mask_buffer,
+                    typecode="B",
+                    digest=mask_digest,
+                )
+                mask_stream.flush()
+
         if (
             token_count == 0
             or document_count == 0
@@ -150,6 +309,27 @@ def write_packed_binary_shard(
             or token_max is None
         ):
             raise ValueError("At least one non-empty token document is required.")
+
+        target_sidecar = (
+            TokenSidecar(
+                path=target_ids_path.name,
+                dtype="int64",
+                sha256=target_digest.hexdigest(),
+                size_bytes=token_count * 8,
+            )
+            if target_digest is not None
+            else None
+        )
+        loss_mask_sidecar = (
+            TokenSidecar(
+                path=loss_mask_path.name,
+                dtype="uint8",
+                sha256=mask_digest.hexdigest(),
+                size_bytes=token_count,
+            )
+            if mask_digest is not None
+            else None
+        )
 
         manifest = PackedBinaryShardManifest(
             schema_version=1,
@@ -172,6 +352,8 @@ def write_packed_binary_shard(
                 sha256=offsets_digest.hexdigest(),
                 size_bytes=(document_count + 1) * 8,
             ),
+            target_ids=target_sidecar,
+            loss_mask=loss_mask_sidecar,
         )
         manifest_fd, temporary_manifest = temporary(".manifest.tmp")
         with os.fdopen(manifest_fd, "w", encoding="utf-8") as stream:
@@ -181,6 +363,12 @@ def write_packed_binary_shard(
         temporary_paths.remove(temporary_data)
         os.replace(temporary_offsets, offsets_path)
         temporary_paths.remove(temporary_offsets)
+        if temporary_target_ids is not None:
+            os.replace(temporary_target_ids, target_ids_path)
+            temporary_paths.remove(temporary_target_ids)
+        if temporary_loss_mask is not None:
+            os.replace(temporary_loss_mask, loss_mask_path)
+            temporary_paths.remove(temporary_loss_mask)
         os.replace(temporary_manifest, manifest_path)
         temporary_paths.remove(temporary_manifest)
         return manifest_path
