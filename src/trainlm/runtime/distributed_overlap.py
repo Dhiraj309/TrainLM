@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Literal
+import warnings
 
 import torch
 from torch import nn
+
+_LOOPED_MAX_DDP_PARAMS = 1_000_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +30,56 @@ def _is_distributed_ready() -> tuple[bool, int]:
         return False, 1
     world_size = int(dist.get_world_size())
     return world_size > 1, world_size
+
+
+def _is_looped_model(model: nn.Module) -> bool:
+    """Detect looped-depth prelude/core/coda models structurally without family name guesses."""
+    unwrapped = getattr(model, "_orig_mod", model)
+    for root in (unwrapped, *unwrapped.children()):
+        core = getattr(root, "core_layers", None)
+        if isinstance(core, nn.ModuleList) and len(core) > 0:
+            return True
+    cfg = getattr(unwrapped, "config", None)
+    return (
+        cfg is not None
+        and getattr(cfg, "num_core_layers", None) is not None
+        and getattr(cfg, "num_loop_iterations", None) is not None
+    )
+
+
+def _unique_param_count(model: nn.Module) -> int:
+    unwrapped = getattr(model, "_orig_mod", model)
+    return sum({id(p): p.numel() for p in unwrapped.parameters()}.values())
+
+
+def resolve_distributed_strategy(
+    model: nn.Module,
+    strategy: Literal["auto", "ddp", "fsdp2", "none"] = "auto",
+    *,
+    warn_on_looped_fsdp2: bool = True,
+) -> Literal["ddp", "fsdp2", "none"]:
+    """Resolve ``distributed_strategy='auto'`` cleanly, preferring DDP for <=1B looped models."""
+    if strategy == "none":
+        return "none"
+    if strategy not in {"auto", "ddp", "fsdp2"}:
+        raise ValueError(f"Unsupported distributed_strategy: {strategy!r}")
+
+    is_looped = _is_looped_model(model)
+    if strategy == "fsdp2":
+        if warn_on_looped_fsdp2 and is_looped:
+            warnings.warn(
+                "distributed_strategy='fsdp2' on looped models causes R-times core_layers "
+                "resharding and TPU compile graph breaks; prefer distributed_strategy='ddp' "
+                "or 'auto' for <=1B looped models.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        return "fsdp2"
+    if strategy == "ddp":
+        return "ddp"
+    if is_looped and _unique_param_count(model) <= _LOOPED_MAX_DDP_PARAMS:
+        return "ddp"
+    return "ddp"
 
 
 def _find_decoder_blocks(model: nn.Module) -> list[nn.Module]:
@@ -124,7 +177,8 @@ def prepare_distributed_model(
     reshard_after_forward: bool = True,
 ) -> tuple[nn.Module, DistributedWrapResult]:
     """Prepare ``model`` for multi-device training according to ``strategy``."""
-    if strategy == "none":
+    resolved = resolve_distributed_strategy(model, strategy, warn_on_looped_fsdp2=True)
+    if resolved == "none":
         return model, DistributedWrapResult(strategy="none", wrapped=False, reason="disabled")
     ready, world_size = _is_distributed_ready()
     if not ready:
@@ -141,7 +195,7 @@ def prepare_distributed_model(
             wrapped=False,
             reason=f"single-device or uninitialized distributed group (world_size={world_size})",
         )
-    if strategy == "fsdp2":
+    if resolved == "fsdp2":
         return apply_fsdp2_fully_shard(
             model,
             reshard_after_forward=reshard_after_forward,

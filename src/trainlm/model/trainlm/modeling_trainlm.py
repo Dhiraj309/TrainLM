@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import PreTrainedModel
+from transformers import GenerationMixin, PreTrainedModel
 from transformers.modeling_outputs import (
     BaseModelOutputWithPast,
     CausalLMOutputWithPast,
@@ -14,6 +14,7 @@ from transformers.modeling_outputs import (
 from trainlm.config import TrainLMConfig
 
 from .attention import build_gpu_doc_mask
+from .cache import TrainLMStaticKVCache
 from .decoder import TrainLMDecoderLayer
 
 
@@ -48,6 +49,8 @@ def _assert_finite(
     """
     is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
     if callable(is_compiling) and is_compiling():
+        return
+    if getattr(tensor.device, "type", "cpu") == "tpu":
         return
     if torch.is_floating_point(tensor) and not torch.isfinite(tensor).all():
         raise RuntimeError(f"Non-finite values detected in {name}.")
@@ -203,6 +206,23 @@ class TrainLMModel(TrainLMPreTrainedModel):
     ) -> None:
         self.embed_tokens = value
 
+    def allocate_kv_cache(
+        self,
+        batch_size: int,
+        max_cache_len: int | None = None,
+        *,
+        dtype: torch.dtype | None = None,
+        device: torch.device | str | None = None,
+    ) -> TrainLMStaticKVCache:
+        ref_param = self.embed_tokens.weight
+        return TrainLMStaticKVCache.from_config(
+            self.config,
+            batch_size=batch_size,
+            max_cache_len=max_cache_len,
+            dtype=dtype if dtype is not None else ref_param.dtype,
+            device=device if device is not None else ref_param.device,
+        )
+
     def forward(
         self,
         input_ids: Optional[torch.LongTensor] = None,
@@ -218,17 +238,12 @@ class TrainLMModel(TrainLMPreTrainedModel):
         **kwargs,
     ):
         """
-        Forward pass.
-
-        Transformer layers will be implemented in M3.
+        Forward pass with optional static-shape or Hugging Face KV caching.
         """
 
         del (
-            past_key_values,
-            use_cache,
             output_attentions,
             output_hidden_states,
-            cache_position,
             kwargs,
         )
 
@@ -256,37 +271,81 @@ class TrainLMModel(TrainLMPreTrainedModel):
         _assert_finite(hidden_states, "model.embed_tokens")
 
         batch_size, sequence_length = hidden_states.shape[:2]
+        active_use_cache = (past_key_values is not None) or (use_cache is True)
+        end_pos: int | None = None
 
-        if position_ids is None:
-            position_ids = (
-                torch.arange(
+        if active_use_cache:
+            if past_key_values is None:
+                cfg_max = int(self.config.max_position_embeddings)
+                default_max_len = max(
                     sequence_length,
+                    min(cfg_max, 4096) if cfg_max > 4096 else cfg_max,
+                )
+                past_key_values = self.allocate_kv_cache(
+                    batch_size,
+                    max_cache_len=default_max_len,
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+            if cache_position is None:
+                start_pos = (
+                    int(past_key_values.get_seq_length())
+                    if hasattr(past_key_values, "get_seq_length")
+                    else 0
+                )
+                end_pos = start_pos + sequence_length
+                if (
+                    isinstance(past_key_values, TrainLMStaticKVCache)
+                    and end_pos > past_key_values.max_cache_len
+                ):
+                    raise ValueError(
+                        f"Sequence length {end_pos} exceeds static KV cache capacity {past_key_values.max_cache_len}."
+                    )
+                cache_position = torch.arange(
+                    start_pos,
+                    end_pos,
                     device=hidden_states.device,
                     dtype=torch.long,
                 )
-                .unsqueeze(0)
-                .expand(batch_size, sequence_length)
-            )
+            if position_ids is None:
+                position_ids = cache_position.unsqueeze(0).expand(
+                    batch_size, sequence_length
+                )
+            segment_ids = None
+            gpu_doc_mask = None
+        else:
+            if position_ids is None:
+                position_ids = (
+                    torch.arange(
+                        sequence_length,
+                        device=hidden_states.device,
+                        dtype=torch.long,
+                    )
+                    .unsqueeze(0)
+                    .expand(batch_size, sequence_length)
+                )
 
-        segment_ids = resolve_packed_doc_ids(self.config, input_ids)
-        gpu_doc_mask = None
-        if attention_mask is None and segment_ids is not None:
-            head_dim = getattr(self.config, "head_dim", None) or (
-                self.config.hidden_size // self.config.num_attention_heads
-            )
-            attn_dropout = float(getattr(self.config, "attention_dropout", 0.0))
-            gpu_doc_mask = build_gpu_doc_mask(
-                segment_ids,
-                head_dim=int(head_dim),
-                dropout_p=attn_dropout if self.training else 0.0,
-            )
+            segment_ids = resolve_packed_doc_ids(self.config, input_ids)
+            gpu_doc_mask = None
+            if attention_mask is None and segment_ids is not None:
+                head_dim = getattr(self.config, "head_dim", None) or (
+                    self.config.hidden_size // self.config.num_attention_heads
+                )
+                attn_dropout = float(getattr(self.config, "attention_dropout", 0.0))
+                gpu_doc_mask = build_gpu_doc_mask(
+                    segment_ids,
+                    head_dim=int(head_dim),
+                    dropout_p=attn_dropout if self.training else 0.0,
+                )
+
         use_v_res = bool(getattr(self.config, "use_value_residual", False))
         v_anchor: torch.Tensor | None = None
 
         for layer_idx, layer in enumerate(self.layers):
             capture_v = use_v_res and v_anchor is None and layer_idx == 0
             if (
-                segment_ids is not None
+                active_use_cache
+                or segment_ids is not None
                 or v_anchor is not None
                 or capture_v
                 or gpu_doc_mask is not None
@@ -298,6 +357,10 @@ class TrainLMModel(TrainLMPreTrainedModel):
                 }
                 if gpu_doc_mask is not None:
                     layer_kwargs["gpu_doc_mask"] = gpu_doc_mask
+                if active_use_cache:
+                    layer_kwargs["past_key_values"] = past_key_values
+                    layer_kwargs["cache_position"] = cache_position
+                    layer_kwargs["cache_slot_idx"] = layer_idx
                 layer_out = layer(
                     hidden_states,
                     position_ids,
@@ -319,18 +382,27 @@ class TrainLMModel(TrainLMPreTrainedModel):
         hidden_states = self.norm(hidden_states)
         _assert_finite(hidden_states, "model.norm")
 
+        if active_use_cache and isinstance(past_key_values, TrainLMStaticKVCache):
+            past_key_values.mark_seen(
+                sequence_length,
+                end_position=end_pos,
+                cache_position=cache_position,
+            )
+
+        out_cache = past_key_values if active_use_cache else None
+
         if not return_dict:
-            return (hidden_states,)
+            return (hidden_states, out_cache) if out_cache is not None else (hidden_states,)
 
         return BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
-            past_key_values=None,
+            past_key_values=out_cache,
             hidden_states=None,
             attentions=None,
         )
 
 
-class TrainLMForCausalLM(TrainLMPreTrainedModel):
+class TrainLMForCausalLM(TrainLMPreTrainedModel, GenerationMixin):
     """
     TrainLM Model with a causal language modeling head.
 
@@ -400,6 +472,79 @@ class TrainLMForCausalLM(TrainLMPreTrainedModel):
     def set_decoder(self, decoder):
         self.model = decoder
 
+    def allocate_kv_cache(
+        self,
+        batch_size: int,
+        max_cache_len: int | None = None,
+        *,
+        dtype: torch.dtype | None = None,
+        device: torch.device | str | None = None,
+    ) -> TrainLMStaticKVCache:
+        return self.model.allocate_kv_cache(
+            batch_size,
+            max_cache_len=max_cache_len,
+            dtype=dtype,
+            device=device,
+        )
+
+    def prepare_inputs_for_generation(
+        self,
+        input_ids: torch.LongTensor,
+        past_key_values=None,
+        attention_mask: Optional[torch.Tensor] = None,
+        inputs_embeds: Optional[torch.FloatTensor] = None,
+        cache_position: Optional[torch.LongTensor] = None,
+        position_ids: Optional[torch.LongTensor] = None,
+        use_cache: Optional[bool] = None,
+        **kwargs,
+    ) -> dict[str, Any]:
+        del kwargs
+        if past_key_values is not None:
+            if inputs_embeds is not None and cache_position is not None and cache_position[0] == 0:
+                input_ids = None
+            elif cache_position is not None and input_ids.shape[1] != cache_position.shape[0]:
+                input_ids = input_ids[:, cache_position]
+            else:
+                past_length = (
+                    past_key_values.get_seq_length()
+                    if hasattr(past_key_values, "get_seq_length")
+                    else 0
+                )
+                if past_length > 0 and input_ids.shape[1] > past_length:
+                    input_ids = input_ids[:, past_length:]
+
+        if position_ids is not None and input_ids is not None and position_ids.shape[1] != input_ids.shape[1]:
+            if cache_position is not None and cache_position.shape[0] == input_ids.shape[1]:
+                position_ids = position_ids[:, cache_position]
+            else:
+                position_ids = position_ids[:, -input_ids.shape[1] :]
+        elif attention_mask is not None and position_ids is None:
+            position_ids = attention_mask.long().cumsum(-1) - 1
+            position_ids.masked_fill_(attention_mask == 0, 1)
+            if past_key_values is not None and input_ids is not None:
+                position_ids = position_ids[:, -input_ids.shape[1] :]
+                if position_ids.shape[1] > 0:
+                    position_ids = position_ids.clone()
+        elif position_ids is None and cache_position is not None and input_ids is not None:
+            position_ids = cache_position.unsqueeze(0).expand(input_ids.shape[0], -1)
+
+        model_inputs: dict[str, Any] = {}
+        if inputs_embeds is not None and (cache_position is None or cache_position[0] == 0):
+            model_inputs["inputs_embeds"] = inputs_embeds
+        else:
+            model_inputs["input_ids"] = input_ids
+
+        model_inputs.update(
+            {
+                "position_ids": position_ids,
+                "past_key_values": past_key_values,
+                "use_cache": use_cache,
+                "attention_mask": attention_mask,
+                "cache_position": cache_position,
+            }
+        )
+        return model_inputs
+
     def forward(
         self,
         input_ids=None,
@@ -430,7 +575,7 @@ class TrainLMForCausalLM(TrainLMPreTrainedModel):
             use_cache=use_cache,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
-            return_dict=return_dict,
+            return_dict=True,
             cache_position=cache_position,
             **kwargs,
         )
@@ -474,7 +619,15 @@ class TrainLMForCausalLM(TrainLMPreTrainedModel):
                 loss = loss + float(getattr(self.config, "mtp_loss_weight", 0.2)) * mtp_loss
 
         if not return_dict:
-            output = (logits,) + outputs[1:]
+            output = (logits,) + tuple(
+                v
+                for v in (
+                    outputs.past_key_values,
+                    outputs.hidden_states,
+                    outputs.attentions,
+                )
+                if v is not None
+            )
 
             if loss is not None:
                 return (loss,) + output

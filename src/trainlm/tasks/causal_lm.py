@@ -475,6 +475,23 @@ class CausalLMTask:
             else:
                 target_mask = effective_labels.ne(self.ignore_index)
                 supervised = int(target_mask.sum().item())
+        elif attention_mask is None and loss_mask is not None:
+            if not isinstance(loss_mask, torch.Tensor):
+                raise ValueError("'loss_mask' must be a tensor.")
+            if loss_mask.shape != input_ids.shape:
+                raise ValueError("'loss_mask' must match 'input_ids'.")
+            effective_labels = labels[..., 1:]
+            target_mask = loss_mask[..., 1:].to(dtype=torch.bool)
+            if not self.assume_all_supervised:
+                target_mask = target_mask & effective_labels.ne(self.ignore_index)
+            targets = effective_labels.numel()
+            supervised = int(target_mask.sum().item())
+            if supervised == targets:
+                model_labels = labels
+            else:
+                ignore_scalar = labels.new_full((), self.ignore_index)
+                masked_shifted = torch.where(target_mask, effective_labels, ignore_scalar)
+                model_labels = torch.cat((labels[..., :1], masked_shifted), dim=-1)
         else:
             model_labels = labels.clone()
             effective_labels = model_labels[..., 1:]
@@ -501,10 +518,9 @@ class CausalLMTask:
 
             if not self.assume_all_supervised:
                 target_mask &= effective_labels.ne(self.ignore_index)
-            effective_labels.masked_fill_(~target_mask, self.ignore_index)
             # Keep labels handed to models that own their causal loss consistent
             # with the same shifted target mask used by TrainLM's loss path.
-            model_labels[..., 1:].masked_fill_(~target_mask, self.ignore_index)
+            effective_labels.masked_fill_(~target_mask, self.ignore_index)
 
             targets = effective_labels.numel()
             supervised = int(target_mask.sum().item())

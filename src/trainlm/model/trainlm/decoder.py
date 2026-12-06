@@ -62,6 +62,10 @@ class TrainLMDecoderLayer(nn.Module):
         v_anchor: torch.Tensor | None = None,
         return_v_state: bool = False,
         gpu_doc_mask: tuple[str, object] | None = None,
+        past_key_values: object | None = None,
+        cache_position: torch.LongTensor | None = None,
+        cache_slot_idx: int = 0,
+        cache_read_only: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         Apply a decoder layer.
@@ -96,14 +100,23 @@ class TrainLMDecoderLayer(nn.Module):
             Updated hidden states (and optional raw ``v_proj`` states).
         """
 
+        attn_kwargs: dict[str, object] = {
+            "segment_ids": segment_ids,
+            "v_anchor": v_anchor,
+            "return_v_state": return_v_state,
+            "gpu_doc_mask": gpu_doc_mask,
+        }
+        if past_key_values is not None:
+            attn_kwargs["past_key_values"] = past_key_values
+            attn_kwargs["cache_position"] = cache_position
+            attn_kwargs["cache_slot_idx"] = cache_slot_idx
+            attn_kwargs["cache_read_only"] = cache_read_only
+
         attn_res = self.self_attn(
             self.input_layernorm(hidden_states),
             position_ids,
             attention_mask,
-            segment_ids=segment_ids,
-            v_anchor=v_anchor,
-            return_v_state=return_v_state,
-            gpu_doc_mask=gpu_doc_mask,
+            **attn_kwargs,
         )
         if return_v_state:
             attn_out, v_state = attn_res
