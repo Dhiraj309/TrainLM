@@ -8,6 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from trainlm.config import TrainLMConfig
+from .cache import TrainLMStaticKVCache, _hf_cache_get_kv
 from .rotary import TrainLMRotaryEmbedding
 
 
@@ -169,6 +170,8 @@ def _assert_finite(
     """
     is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
     if callable(is_compiling) and is_compiling():
+        return
+    if getattr(tensor.device, "type", "cpu") == "tpu":
         return
     if not torch.is_floating_point(tensor):
         return
@@ -420,6 +423,10 @@ class TrainLMAttention(nn.Module):
         v_anchor: torch.Tensor | None = None,
         return_v_state: bool = False,
         gpu_doc_mask: tuple[str, Any] | None = None,
+        past_key_values: Any = None,
+        cache_position: torch.LongTensor | None = None,
+        cache_slot_idx: int = 0,
+        cache_read_only: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         Apply self-attention.
@@ -534,14 +541,59 @@ class TrainLMAttention(nn.Module):
                 dtype=value_states.dtype
             )
 
+        if past_key_values is not None:
+            if isinstance(past_key_values, TrainLMStaticKVCache):
+                if cache_position is None:
+                    raise ValueError(
+                        "TrainLMStaticKVCache requires cache_position."
+                    )
+                if cache_read_only:
+                    key_states, value_states = past_key_values.peek_with_candidate(
+                        key_states, value_states, cache_slot_idx, cache_position
+                    )
+                else:
+                    key_states, value_states = past_key_values.update(
+                        key_states, value_states, cache_slot_idx, cache_position
+                    )
+            else:
+                if cache_read_only:
+                    past_k, past_v = _hf_cache_get_kv(
+                        past_key_values, cache_slot_idx
+                    )
+                    if past_k is not None and past_v is not None:
+                        key_states = torch.cat(
+                            [past_k, key_states.to(dtype=past_k.dtype)], dim=2
+                        )
+                        value_states = torch.cat(
+                            [past_v, value_states.to(dtype=past_v.dtype)], dim=2
+                        )
+                else:
+                    cache_kwargs = (
+                        {"cache_position": cache_position}
+                        if cache_position is not None
+                        else {}
+                    )
+                    key_states, value_states = past_key_values.update(
+                        key_states,
+                        value_states,
+                        cache_slot_idx,
+                        cache_kwargs,
+                    )
+
         attn_impl = getattr(self.config, "_attn_implementation", None)
         custom_attn_fn = None
-        if attention_mask is None and isinstance(attn_impl, str) and attn_impl not in {
-            "",
-            "auto",
-            "eager",
-            "sdpa",
-        }:
+        if (
+            past_key_values is None
+            and attention_mask is None
+            and isinstance(attn_impl, str)
+            and attn_impl
+            not in {
+                "",
+                "auto",
+                "eager",
+                "sdpa",
+            }
+        ):
             try:
                 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
@@ -568,9 +620,10 @@ class TrainLMAttention(nn.Module):
         else:
             dropout_p = self.attention_dropout if self.training else 0.0
             is_gqa = self.num_key_value_heads != self.num_attention_heads
-            resolved_doc_mask = gpu_doc_mask
+            resolved_doc_mask = gpu_doc_mask if past_key_values is None else None
             if (
-                resolved_doc_mask is None
+                past_key_values is None
+                and resolved_doc_mask is None
                 and attention_mask is None
                 and segment_ids is not None
                 and _is_cuda_device(query_states)
@@ -671,40 +724,115 @@ class TrainLMAttention(nn.Module):
                         self.num_key_value_groups,
                     )
 
-                sdpa_mask = attention_mask
-                if sdpa_mask is not None and sdpa_mask.ndim == 2:
-                    causal_mask = torch.ones(
-                        (sequence_length, sequence_length),
-                        dtype=torch.bool,
-                        device=query_states.device,
-                    ).tril()
-                    sdpa_mask = (
-                        causal_mask[None, None, :, :]
-                        & sdpa_mask.bool()[:, None, None, :]
-                    )
-                if segment_ids is not None:
-                    seg_mask = (
-                        segment_ids[:, None, :, None]
-                        == segment_ids[:, None, None, :]
-                    )
-                    if sdpa_mask is None:
+                if past_key_values is not None:
+                    kv_len = key_states.shape[2]
+                    if cache_position is not None:
+                        kv_positions = torch.arange(
+                            kv_len,
+                            device=query_states.device,
+                            dtype=cache_position.dtype,
+                        )
+                        causal_mask = kv_positions.unsqueeze(
+                            0
+                        ) <= cache_position.unsqueeze(1)
+                    else:
+                        past_len = kv_len - sequence_length
+                        q_positions = torch.arange(
+                            past_len,
+                            past_len + sequence_length,
+                            device=query_states.device,
+                            dtype=torch.long,
+                        )
+                        kv_positions = torch.arange(
+                            kv_len,
+                            device=query_states.device,
+                            dtype=torch.long,
+                        )
+                        causal_mask = kv_positions.unsqueeze(
+                            0
+                        ) <= q_positions.unsqueeze(1)
+
+                    if attention_mask is None:
+                        sdpa_mask = causal_mask[None, None, :, :]
+                    elif attention_mask.ndim == 2:
+                        mask_bool = attention_mask.to(dtype=torch.bool)
+                        if mask_bool.shape[1] < kv_len:
+                            mask_bool = F.pad(
+                                mask_bool,
+                                (0, kv_len - mask_bool.shape[1]),
+                                value=False,
+                            )
+                        elif mask_bool.shape[1] > kv_len:
+                            mask_bool = mask_bool[:, :kv_len]
+                        sdpa_mask = (
+                            causal_mask[None, None, :, :]
+                            & mask_bool[:, None, None, :]
+                        )
+                        row_has_any = sdpa_mask.any(dim=-1, keepdim=True)
+                        sdpa_mask = sdpa_mask | ~row_has_any
+                    else:
+                        sdpa_mask = attention_mask
+                        if sdpa_mask.shape[-1] < kv_len:
+                            pad_val: Any = (
+                                False
+                                if sdpa_mask.dtype == torch.bool
+                                else torch.finfo(sdpa_mask.dtype).min
+                            )
+                            sdpa_mask = F.pad(
+                                sdpa_mask,
+                                (0, kv_len - sdpa_mask.shape[-1]),
+                                value=pad_val,
+                            )
+                        elif sdpa_mask.shape[-1] > kv_len:
+                            sdpa_mask = sdpa_mask[..., :kv_len]
+                        if sdpa_mask.dtype == torch.bool:
+                            sdpa_mask = sdpa_mask & causal_mask[None, None, :, :]
+                            row_has_any = sdpa_mask.any(dim=-1, keepdim=True)
+                            sdpa_mask = sdpa_mask | ~row_has_any
+                        else:
+                            sdpa_mask = sdpa_mask.masked_fill(
+                                ~causal_mask[None, None, :, :],
+                                torch.finfo(sdpa_mask.dtype).min,
+                            )
+                    is_causal_sdpa = False
+                else:
+                    sdpa_mask = attention_mask
+                    if sdpa_mask is not None and sdpa_mask.ndim == 2:
                         causal_mask = torch.ones(
                             (sequence_length, sequence_length),
                             dtype=torch.bool,
                             device=query_states.device,
                         ).tril()
-                        sdpa_mask = causal_mask[None, None, :, :] & seg_mask
-                    elif sdpa_mask.dtype == torch.bool:
-                        sdpa_mask = sdpa_mask & seg_mask
-                    else:
-                        sdpa_mask = sdpa_mask.masked_fill(
-                            ~seg_mask, torch.finfo(sdpa_mask.dtype).min
+                        sdpa_mask = (
+                            causal_mask[None, None, :, :]
+                            & sdpa_mask.bool()[:, None, None, :]
                         )
+                        row_has_any = sdpa_mask.any(dim=-1, keepdim=True)
+                        sdpa_mask = sdpa_mask | ~row_has_any
+                    if segment_ids is not None:
+                        seg_mask = (
+                            segment_ids[:, None, :, None]
+                            == segment_ids[:, None, None, :]
+                        )
+                        if sdpa_mask is None:
+                            causal_mask = torch.ones(
+                                (sequence_length, sequence_length),
+                                dtype=torch.bool,
+                                device=query_states.device,
+                            ).tril()
+                            sdpa_mask = causal_mask[None, None, :, :] & seg_mask
+                        elif sdpa_mask.dtype == torch.bool:
+                            sdpa_mask = sdpa_mask & seg_mask
+                        else:
+                            sdpa_mask = sdpa_mask.masked_fill(
+                                ~seg_mask, torch.finfo(sdpa_mask.dtype).min
+                            )
+                    is_causal_sdpa = sdpa_mask is None
 
                 sdpa_kwargs: dict[str, Any] = {
                     "attn_mask": sdpa_mask,
                     "dropout_p": dropout_p,
-                    "is_causal": sdpa_mask is None,
+                    "is_causal": is_causal_sdpa,
                 }
                 if supports_enable_gqa:
                     sdpa_kwargs["enable_gqa"] = is_gqa

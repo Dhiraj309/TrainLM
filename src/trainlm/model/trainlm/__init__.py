@@ -1,3 +1,4 @@
+from .cache import TrainLMStaticKVCache
 from .loop import (
     LaughLMLoopForCausalLM,
     LaughLMLoopModel,
@@ -15,5 +16,6 @@ __all__ = [
     "TrainLMPreTrainedModel",
     "TrainLMModel",
     "TrainLMForCausalLM",
+    "TrainLMStaticKVCache",
     "compute_packed_doc_ids",
 ]

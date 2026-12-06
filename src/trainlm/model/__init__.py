@@ -37,6 +37,7 @@ from .trainlm import (
     TrainLMForCausalLM,
     TrainLMModel,
     TrainLMPreTrainedModel,
+    TrainLMStaticKVCache,
     compute_packed_doc_ids,
 )
 
@@ -59,6 +60,7 @@ __all__ = [
     "TrainLMPreTrainedModel",
     "TrainLMModel",
     "TrainLMForCausalLM",
+    "TrainLMStaticKVCache",
     "compute_packed_doc_ids",
     "dispatch_model_batch",
     "explain_huggingface_compatibility",

@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 import torch
 import torch.nn as nn
+from transformers import GenerationMixin
 from transformers.modeling_outputs import (
     BaseModelOutputWithPast,
     CausalLMOutputWithPast,
@@ -16,6 +17,7 @@ from trainlm.config.configuration_trainlm import LaughLMLoopConfig
 from trainlm.kernels.pallas.recurrent_norm import fused_recurrent_inject_rmsnorm
 
 from .attention import build_gpu_doc_mask
+from .cache import VALID_KV_CACHE_MODES, TrainLMStaticKVCache
 from .decoder import TrainLMDecoderLayer
 from .modeling_trainlm import (
     TrainLMPreTrainedModel,
@@ -106,6 +108,10 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
         v_anchor: torch.Tensor | None = None,
         return_v_state: bool = False,
         gpu_doc_mask: tuple[str, Any] | None = None,
+        past_key_values: Any = None,
+        cache_position: torch.LongTensor | None = None,
+        cache_slot_idx: int = 0,
+        cache_read_only: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if (
             self.gradient_checkpointing
@@ -129,7 +135,8 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
                 attention_mask,
             )
         if (
-            segment_ids is not None
+            past_key_values is not None
+            or segment_ids is not None
             or v_anchor is not None
             or return_v_state
             or gpu_doc_mask is not None
@@ -143,6 +150,11 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
             }
             if gpu_doc_mask is not None:
                 layer_kwargs["gpu_doc_mask"] = gpu_doc_mask
+            if past_key_values is not None:
+                layer_kwargs["past_key_values"] = past_key_values
+                layer_kwargs["cache_position"] = cache_position
+                layer_kwargs["cache_slot_idx"] = cache_slot_idx
+                layer_kwargs["cache_read_only"] = cache_read_only
             return layer(
                 hidden_states,
                 **layer_kwargs,
@@ -159,6 +171,8 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
             if loops <= 0:
                 raise ValueError(f"num_loops must be > 0, got {loops}.")
             return loops
+        if getattr(self.config, "loop_depth_schedule", None) is not None:
+            return int(self.config.num_loop_iterations)
         is_compiling_fn = getattr(getattr(torch, "compiler", None), "is_compiling", None)
         compiling = bool(callable(is_compiling_fn) and is_compiling_fn())
         if (
@@ -166,16 +180,48 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
             and self.training
             and self.config.train_min_loops < self.config.train_max_loops
         ):
-            # In eager mode draw uniformly from [train_min_loops, train_max_loops].
+            # In eager mode draw uniformly from [train_min_loops, train_max_loops]
+            # without calling Tensor.item() host syncs.
             return int(
                 torch.randint(
                     self.config.train_min_loops,
                     self.config.train_max_loops + 1,
                     (1,),
-                ).item()
+                    device="cpu",
+                ).tolist()[0]
             )
         # Strictly static loop bound inside compiled graphs (no graph breaks).
         return int(self.config.num_loop_iterations)
+
+    def allocate_kv_cache(
+        self,
+        batch_size: int,
+        max_cache_len: int | None = None,
+        *,
+        num_loops: int | None = None,
+        kv_cache_mode: str = "per_loop",
+        dtype: torch.dtype | None = None,
+        device: torch.device | str | None = None,
+    ) -> TrainLMStaticKVCache:
+        if kv_cache_mode not in VALID_KV_CACHE_MODES:
+            raise ValueError(
+                f"kv_cache_mode must be one of {VALID_KV_CACHE_MODES}, got {kv_cache_mode!r}."
+            )
+        ref_param = self.embed_tokens.weight
+        loops = (
+            int(num_loops)
+            if num_loops is not None
+            else int(self.config.num_loop_iterations)
+        )
+        return TrainLMStaticKVCache.from_config(
+            self.config,
+            batch_size=batch_size,
+            max_cache_len=max_cache_len,
+            dtype=dtype if dtype is not None else ref_param.dtype,
+            device=device if device is not None else ref_param.device,
+            num_loops=loops,
+            kv_cache_mode=kv_cache_mode,
+        )
 
     def forward(
         self,
@@ -190,9 +236,10 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
         return_dict: Optional[bool] = None,
         cache_position=None,
         num_loops: Optional[int] = None,
+        kv_cache_mode: Optional[str] = None,
         **kwargs,
     ):
-        del past_key_values, use_cache, cache_position, kwargs
+        del kwargs
         return_dict = (
             return_dict if return_dict is not None else getattr(self.config, "return_dict", True)
         )
@@ -213,34 +260,100 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
         _assert_finite(inputs_embeds, "loop.embeddings")
 
         batch_size, sequence_length, _ = inputs_embeds.shape
-        if position_ids is None:
-            position_ids = (
-                torch.arange(
+        active_loops = self._resolve_active_loops(num_loops)
+        active_use_cache = (past_key_values is not None) or (use_cache is True)
+        resolved_kv_mode = (
+            kv_cache_mode
+            if kv_cache_mode is not None
+            else getattr(past_key_values, "kv_cache_mode", "per_loop")
+        )
+        if resolved_kv_mode not in VALID_KV_CACHE_MODES:
+            raise ValueError(
+                f"kv_cache_mode must be one of {VALID_KV_CACHE_MODES}, got {resolved_kv_mode!r}."
+            )
+        end_pos: int | None = None
+
+        if active_use_cache:
+            if past_key_values is None:
+                cfg_max = int(self.config.max_position_embeddings)
+                default_max_len = max(
                     sequence_length,
+                    min(cfg_max, 4096) if cfg_max > 4096 else cfg_max,
+                )
+                past_key_values = self.allocate_kv_cache(
+                    batch_size,
+                    max_cache_len=default_max_len,
+                    num_loops=active_loops,
+                    kv_cache_mode=resolved_kv_mode,
+                    dtype=inputs_embeds.dtype,
+                    device=inputs_embeds.device,
+                )
+            elif (
+                isinstance(past_key_values, TrainLMStaticKVCache)
+                and past_key_values.kv_cache_mode != resolved_kv_mode
+            ):
+                raise ValueError(
+                    f"kv_cache_mode={resolved_kv_mode!r} does not match cache's "
+                    f"configured kv_cache_mode={past_key_values.kv_cache_mode!r}."
+                )
+            if cache_position is None:
+                start_pos = (
+                    int(past_key_values.get_seq_length())
+                    if hasattr(past_key_values, "get_seq_length")
+                    else 0
+                )
+                end_pos = start_pos + sequence_length
+                if (
+                    isinstance(past_key_values, TrainLMStaticKVCache)
+                    and end_pos > past_key_values.max_cache_len
+                ):
+                    raise ValueError(
+                        f"Sequence length {end_pos} exceeds static KV cache capacity {past_key_values.max_cache_len}."
+                    )
+                cache_position = torch.arange(
+                    start_pos,
+                    end_pos,
                     dtype=torch.long,
                     device=inputs_embeds.device,
                 )
-                .unsqueeze(0)
-                .expand(batch_size, sequence_length)
-            )
+            if position_ids is None:
+                position_ids = cache_position.unsqueeze(0).expand(
+                    batch_size, sequence_length
+                )
+            segment_ids = None
+            gpu_doc_mask = None
+        else:
+            if position_ids is None:
+                position_ids = (
+                    torch.arange(
+                        sequence_length,
+                        dtype=torch.long,
+                        device=inputs_embeds.device,
+                    )
+                    .unsqueeze(0)
+                    .expand(batch_size, sequence_length)
+                )
 
-        segment_ids = resolve_packed_doc_ids(self.config, input_ids)
-        gpu_doc_mask = None
-        if attention_mask is None and segment_ids is not None:
-            head_dim = getattr(self.config, "head_dim", None) or (
-                self.config.hidden_size // self.config.num_attention_heads
-            )
-            attn_dropout = float(getattr(self.config, "attention_dropout", 0.0))
-            gpu_doc_mask = build_gpu_doc_mask(
-                segment_ids,
-                head_dim=int(head_dim),
-                dropout_p=attn_dropout if self.training else 0.0,
-            )
+            segment_ids = resolve_packed_doc_ids(self.config, input_ids)
+            gpu_doc_mask = None
+            if attention_mask is None and segment_ids is not None:
+                head_dim = getattr(self.config, "head_dim", None) or (
+                    self.config.hidden_size // self.config.num_attention_heads
+                )
+                attn_dropout = float(getattr(self.config, "attention_dropout", 0.0))
+                gpu_doc_mask = build_gpu_doc_mask(
+                    segment_ids,
+                    head_dim=int(head_dim),
+                    dropout_p=attn_dropout if self.training else 0.0,
+                )
+
         use_v_res = bool(getattr(self.config, "use_value_residual", False))
         v_anchor: torch.Tensor | None = None
 
         hidden_states = inputs_embeds
         all_hidden_states = (hidden_states,) if output_hidden_states else None
+        num_prelude = len(self.prelude_layers)
+        num_core = len(self.core_layers)
 
         # 1. Prelude layers establish initial latent representation.
         for layer_idx, layer in enumerate(self.prelude_layers):
@@ -254,6 +367,10 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
                 v_anchor=v_anchor,
                 return_v_state=capture_v,
                 gpu_doc_mask=gpu_doc_mask,
+                past_key_values=past_key_values if active_use_cache else None,
+                cache_position=cache_position if active_use_cache else None,
+                cache_slot_idx=layer_idx,
+                cache_read_only=False,
             )
             if capture_v:
                 hidden_states, v_anchor = layer_out
@@ -267,7 +384,6 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
         h_0 = hidden_states
 
         # 2. Shared recurrent core with truncated BPTT bound.
-        active_loops = self._resolve_active_loops(num_loops)
         k_bptt = int(self.config.truncated_bptt_steps)
         detach_cutoff = max(0, active_loops - k_bptt)
         use_pallas_rec_norm = bool(
@@ -286,8 +402,15 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
                 eps=float(self.recurrent_norm.eps),
                 use_pallas=use_pallas_rec_norm,
             )
+            is_last_loop_step = step_idx == (active_loops - 1)
             for layer_idx, layer in enumerate(self.core_layers):
                 capture_v = use_v_res and v_anchor is None and step_idx == 0 and layer_idx == 0
+                if resolved_kv_mode == "per_loop":
+                    slot_idx = num_prelude + step_idx * num_core + layer_idx
+                    read_only_slot = False
+                else:
+                    slot_idx = num_prelude + layer_idx
+                    read_only_slot = not is_last_loop_step
                 layer_out = self._run_decoder_layer(
                     layer,
                     hidden_states,
@@ -297,6 +420,10 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
                     v_anchor=v_anchor,
                     return_v_state=capture_v,
                     gpu_doc_mask=gpu_doc_mask,
+                    past_key_values=past_key_values if active_use_cache else None,
+                    cache_position=cache_position if active_use_cache else None,
+                    cache_slot_idx=slot_idx,
+                    cache_read_only=read_only_slot,
                 )
                 if capture_v:
                     hidden_states, v_anchor = layer_out
@@ -307,7 +434,10 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
                 all_hidden_states = (*all_hidden_states, hidden_states)
 
         # 3. Coda layers decode latent trajectory to vocabulary space.
-        for layer in self.coda_layers:
+        core_slot_span = (
+            active_loops * num_core if resolved_kv_mode == "per_loop" else num_core
+        )
+        for layer_idx, layer in enumerate(self.coda_layers):
             hidden_states = self._run_decoder_layer(
                 layer,
                 hidden_states,
@@ -316,6 +446,10 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
                 segment_ids=segment_ids,
                 v_anchor=v_anchor,
                 gpu_doc_mask=gpu_doc_mask,
+                past_key_values=past_key_values if active_use_cache else None,
+                cache_position=cache_position if active_use_cache else None,
+                cache_slot_idx=num_prelude + core_slot_span + layer_idx,
+                cache_read_only=False,
             )
             _assert_finite(hidden_states, "loop.coda")
             if output_hidden_states and all_hidden_states is not None:
@@ -324,20 +458,29 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
         hidden_states = self.norm(hidden_states)
         _assert_finite(hidden_states, "loop.norm")
 
+        if active_use_cache and isinstance(past_key_values, TrainLMStaticKVCache):
+            past_key_values.mark_seen(
+                sequence_length,
+                end_position=end_pos,
+                cache_position=cache_position,
+            )
+
+        out_cache = past_key_values if active_use_cache else None
+
         if not return_dict:
             return tuple(
-                v for v in (hidden_states, None, all_hidden_states, None) if v is not None
+                v for v in (hidden_states, out_cache, all_hidden_states, None) if v is not None
             )
 
         return BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
-            past_key_values=None,
+            past_key_values=out_cache,
             hidden_states=all_hidden_states,
             attentions=None,
         )
 
 
-class LaughLMLoopForCausalLM(TrainLMPreTrainedModel):
+class LaughLMLoopForCausalLM(TrainLMPreTrainedModel, GenerationMixin):
     """Causal LM wrapper around ``LaughLMLoopModel`` compatible with ``TrainLMTrainer``."""
 
     config_class = LaughLMLoopConfig
@@ -385,6 +528,80 @@ class LaughLMLoopForCausalLM(TrainLMPreTrainedModel):
     def set_decoder(self, decoder):
         self.model = decoder
 
+    def allocate_kv_cache(
+        self,
+        batch_size: int,
+        max_cache_len: int | None = None,
+        *,
+        num_loops: int | None = None,
+        kv_cache_mode: str = "per_loop",
+        dtype: torch.dtype | None = None,
+        device: torch.device | str | None = None,
+    ) -> TrainLMStaticKVCache:
+        return self.model.allocate_kv_cache(
+            batch_size,
+            max_cache_len=max_cache_len,
+            num_loops=num_loops,
+            kv_cache_mode=kv_cache_mode,
+            dtype=dtype,
+            device=device,
+        )
+
+    def prepare_inputs_for_generation(
+        self,
+        input_ids: torch.LongTensor,
+        past_key_values=None,
+        attention_mask: Optional[torch.Tensor] = None,
+        inputs_embeds: Optional[torch.FloatTensor] = None,
+        cache_position: Optional[torch.LongTensor] = None,
+        position_ids: Optional[torch.LongTensor] = None,
+        use_cache: Optional[bool] = None,
+        **kwargs,
+    ) -> dict[str, Any]:
+        if past_key_values is not None:
+            if inputs_embeds is not None and cache_position is not None and cache_position[0] == 0:
+                input_ids = None
+            elif cache_position is not None and input_ids.shape[1] != cache_position.shape[0]:
+                input_ids = input_ids[:, cache_position]
+            else:
+                past_length = (
+                    past_key_values.get_seq_length()
+                    if hasattr(past_key_values, "get_seq_length")
+                    else 0
+                )
+                if past_length > 0 and input_ids.shape[1] > past_length:
+                    input_ids = input_ids[:, past_length:]
+
+        if attention_mask is not None and position_ids is None:
+            position_ids = attention_mask.long().cumsum(-1) - 1
+            position_ids.masked_fill_(attention_mask == 0, 1)
+            if past_key_values is not None and input_ids is not None:
+                position_ids = position_ids[:, -input_ids.shape[1] :]
+                if position_ids.shape[1] > 0:
+                    position_ids = position_ids.clone()
+        elif position_ids is None and cache_position is not None and input_ids is not None:
+            position_ids = cache_position.unsqueeze(0).expand(input_ids.shape[0], -1)
+
+        model_inputs: dict[str, Any] = {}
+        if inputs_embeds is not None and (cache_position is None or cache_position[0] == 0):
+            model_inputs["inputs_embeds"] = inputs_embeds
+        else:
+            model_inputs["input_ids"] = input_ids
+
+        model_inputs.update(
+            {
+                "position_ids": position_ids,
+                "past_key_values": past_key_values,
+                "use_cache": use_cache,
+                "attention_mask": attention_mask,
+                "cache_position": cache_position,
+            }
+        )
+        for extra_key in ("num_loops", "kv_cache_mode"):
+            if extra_key in kwargs and kwargs[extra_key] is not None:
+                model_inputs[extra_key] = kwargs[extra_key]
+        return model_inputs
+
     def forward(
         self,
         input_ids: Optional[torch.LongTensor] = None,
@@ -399,6 +616,7 @@ class LaughLMLoopForCausalLM(TrainLMPreTrainedModel):
         return_dict: Optional[bool] = None,
         cache_position=None,
         num_loops: Optional[int] = None,
+        kv_cache_mode: Optional[str] = None,
         **kwargs,
     ):
         return_dict = (
@@ -416,6 +634,7 @@ class LaughLMLoopForCausalLM(TrainLMPreTrainedModel):
             return_dict=True,
             cache_position=cache_position,
             num_loops=num_loops,
+            kv_cache_mode=kv_cache_mode,
             **kwargs,
         )
 
@@ -454,7 +673,9 @@ class LaughLMLoopForCausalLM(TrainLMPreTrainedModel):
 
         if not return_dict:
             output = (logits,) + tuple(
-                v for v in (outputs.hidden_states, outputs.attentions) if v is not None
+                v
+                for v in (outputs.past_key_values, outputs.hidden_states, outputs.attentions)
+                if v is not None
             )
             return (loss,) + output if loss is not None else output
 
