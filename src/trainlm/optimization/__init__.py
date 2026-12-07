@@ -14,9 +14,13 @@ from .plan import (
 )
 from .optimizers import (
     AdamWStateDtype,
+    HybridMuonAdamW,
+    Muon,
     OptimizerFactory,
     OptimizerStatePolicy,
     create_optimizer,
+    newton_schulz_5,
+    partition_muon_adamw_parameters,
 )
 from .inspection import StructuralInspectionEvidence, inspect_dense_causal_lm
 from .adapters import (
@@ -233,8 +237,12 @@ __all__ = [
     "OptimizationExplanation",
     "OperationRequest",
     "OPT_MAPPING",
+    "HybridMuonAdamW",
+    "Muon",
     "OptimizerFactory",
     "OptimizerStatePolicy",
+    "newton_schulz_5",
+    "partition_muon_adamw_parameters",
     "PlanStatus",
     "ProviderDecision",
     "ProviderSpec",

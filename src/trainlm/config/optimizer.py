@@ -34,6 +34,7 @@ class OptimizerConfig:
         "adamw_8bit",
         "paged_adamw_8bit",
         "torchao_adamw_8bit",
+        "muon",
     ] = "adamw"
 
     learning_rate: float = 3e-4
@@ -54,6 +55,26 @@ class OptimizerConfig:
 
     decay_mode: DecayMode = "decoupled"
 
+    muon_momentum: float = 0.95
+
+    muon_nesterov: bool = True
+
+    muon_ns_steps: int = 5
+
+    muon_ns_coefficients: tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
+
+    muon_rms_scale: float = 0.2
+
+    muon_adjust_lr: Literal["match_rms_adamw", "spectral", "none"] = "match_rms_adamw"
+
+    muon_ns_dtype: Literal["bfloat16", "float32"] = "bfloat16"
+
+    muon_adamw_lr: float | None = None
+
+    muon_adamw_weight_decay: float | None = None
+
+    cautious_weight_decay: bool = False
+
     def __post_init__(self) -> None:
         if self.name not in {
             "adamw",
@@ -61,6 +82,7 @@ class OptimizerConfig:
             "adamw_8bit",
             "paged_adamw_8bit",
             "torchao_adamw_8bit",
+            "muon",
         }:
             raise ValueError(f"Unsupported optimizer: {self.name}")
         if not isinstance(self.learning_rate, (int, float)) or self.learning_rate <= 0:
@@ -86,3 +108,50 @@ class OptimizerConfig:
                 raise ValueError(f"Unsupported {name}: {value}")
         if self.decay_mode != "decoupled":
             raise ValueError("Only decoupled AdamW weight decay is supported.")
+        if (
+            isinstance(self.muon_momentum, bool)
+            or not isinstance(self.muon_momentum, (int, float))
+            or not 0 <= self.muon_momentum < 1
+        ):
+            raise ValueError("muon_momentum must be in [0, 1).")
+        if not isinstance(self.muon_nesterov, bool):
+            raise ValueError("muon_nesterov must be boolean.")
+        if (
+            isinstance(self.muon_ns_steps, bool)
+            or not isinstance(self.muon_ns_steps, int)
+            or self.muon_ns_steps < 1
+        ):
+            raise ValueError("muon_ns_steps must be a positive integer.")
+        if (
+            not isinstance(self.muon_ns_coefficients, tuple)
+            or len(self.muon_ns_coefficients) != 3
+            or any(
+                isinstance(coeff, bool) or not isinstance(coeff, (int, float))
+                for coeff in self.muon_ns_coefficients
+            )
+        ):
+            raise ValueError("muon_ns_coefficients must contain three numeric coefficients.")
+        if (
+            isinstance(self.muon_rms_scale, bool)
+            or not isinstance(self.muon_rms_scale, (int, float))
+            or self.muon_rms_scale <= 0
+        ):
+            raise ValueError("muon_rms_scale must be positive.")
+        if self.muon_adjust_lr not in {"match_rms_adamw", "spectral", "none"}:
+            raise ValueError(f"Unsupported muon_adjust_lr: {self.muon_adjust_lr}")
+        if self.muon_ns_dtype not in {"bfloat16", "float32"}:
+            raise ValueError(f"Unsupported muon_ns_dtype: {self.muon_ns_dtype}")
+        if self.muon_adamw_lr is not None and (
+            isinstance(self.muon_adamw_lr, bool)
+            or not isinstance(self.muon_adamw_lr, (int, float))
+            or self.muon_adamw_lr <= 0
+        ):
+            raise ValueError("muon_adamw_lr must be positive when configured.")
+        if self.muon_adamw_weight_decay is not None and (
+            isinstance(self.muon_adamw_weight_decay, bool)
+            or not isinstance(self.muon_adamw_weight_decay, (int, float))
+            or self.muon_adamw_weight_decay < 0
+        ):
+            raise ValueError("muon_adamw_weight_decay must be non-negative when configured.")
+        if not isinstance(self.cautious_weight_decay, bool):
+            raise ValueError("cautious_weight_decay must be boolean.")
