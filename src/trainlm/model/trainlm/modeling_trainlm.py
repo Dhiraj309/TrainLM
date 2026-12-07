@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any, Optional
 
 import torch
@@ -84,6 +85,8 @@ class TrainLMPreTrainedModel(PreTrainedModel):
 
         Follows the standard Transformer initialization scheme.
         """
+        if hasattr(module, "_deep_init_scaled"):
+            module._deep_init_scaled = False
 
         if isinstance(module, nn.Linear):
             module.weight.data.normal_(
@@ -192,6 +195,22 @@ class TrainLMModel(TrainLMPreTrainedModel):
         self.gradient_checkpointing = False
 
         self.post_init()
+
+    def _apply_deep_init_scale(self) -> None:
+        if not bool(getattr(self.config, "deep_init_scale", False)):
+            return
+        scale = 1.0 / math.sqrt(2.0 * max(1, int(self.num_hidden_layers)))
+        with torch.no_grad():
+            for layer in self.layers:
+                if getattr(layer, "_deep_init_scaled", False):
+                    continue
+                layer.self_attn.o_proj.weight.mul_(scale)
+                layer.mlp.down_proj.weight.mul_(scale)
+                layer._deep_init_scaled = True
+
+    def init_weights(self) -> None:
+        super().init_weights()
+        self._apply_deep_init_scale()
 
     #
     # Embedding API
@@ -445,6 +464,10 @@ class TrainLMForCausalLM(TrainLMPreTrainedModel, GenerationMixin):
             self.mtp_norm = None
 
         self.post_init()
+
+    def init_weights(self) -> None:
+        super().init_weights()
+        self.model._apply_deep_init_scale()
 
     #
     # Backbone
