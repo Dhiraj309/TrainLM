@@ -21,6 +21,7 @@ def _chunk_terms(
     *,
     ignore_index: int,
     include_z_loss: bool,
+    logit_soft_cap: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # Keep TPU and CUDA projections in bf16/fp16 when active. Casting the tied
     # vocabulary matrix to fp32 duplicates ~128-544 MiB and leaves Tensor Cores / MXU.
@@ -41,6 +42,9 @@ def _chunk_terms(
         logits = F.linear(
             hidden.float(), weight.float(), None if bias is None else bias.float()
         )
+    if logit_soft_cap is not None:
+        cap = float(logit_soft_cap)
+        logits = cap * torch.tanh(logits / cap)
     loss_sum = F.cross_entropy(
         logits, labels, ignore_index=ignore_index, reduction="sum"
     )
@@ -62,6 +66,8 @@ def chunked_linear_aligned_cross_entropy(
     chunk_size: int = 2048,
     ignore_index: int = -100,
     z_loss: float = 0.0,
+    z_loss_weight: float | None = None,
+    logit_soft_cap: float | None = None,
     rematerialization: RematerializationPolicy = "disabled",
     require_non_empty: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -76,8 +82,26 @@ def chunked_linear_aligned_cross_entropy(
         raise ValueError("bias must have shape [vocabulary].")
     if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
         raise ValueError("chunk_size must be a positive integer.")
-    if not isinstance(z_loss, (int, float)) or not math.isfinite(z_loss) or z_loss < 0:
+    if z_loss_weight is not None:
+        if (
+            isinstance(z_loss_weight, bool)
+            or not isinstance(z_loss_weight, (int, float))
+            or not math.isfinite(z_loss_weight)
+            or z_loss_weight < 0
+        ):
+            raise ValueError("z_loss_weight must be finite and non-negative.")
+        if z_loss != 0.0 and float(z_loss) != float(z_loss_weight):
+            raise ValueError("Specify z_loss or z_loss_weight, not conflicting values.")
+        z_loss = float(z_loss_weight)
+    if isinstance(z_loss, bool) or not isinstance(z_loss, (int, float)) or not math.isfinite(z_loss) or z_loss < 0:
         raise ValueError("z_loss must be finite and non-negative.")
+    if logit_soft_cap is not None and (
+        isinstance(logit_soft_cap, bool)
+        or not isinstance(logit_soft_cap, (int, float))
+        or not math.isfinite(logit_soft_cap)
+        or logit_soft_cap <= 0
+    ):
+        raise ValueError("logit_soft_cap must be finite and positive when configured.")
     if rematerialization not in {"disabled", "per_chunk"}:
         raise ValueError(
             "rematerialization must be 'disabled' or 'per_chunk'."
@@ -95,7 +119,7 @@ def chunked_linear_aligned_cross_entropy(
         if not bool(denominator.item()):
             raise ValueError("Causal loss contains no supervised target tokens.")
 
-    if shifted_hidden.device.type == "tpu":
+    if shifted_hidden.device.type == "tpu" and logit_soft_cap is None:
         pallas_ce_allowed = (not compiling_now) or (
             os.environ.get("TRAINLM_ENABLE_PALLAS_CE", "") == "1"
         )
@@ -152,7 +176,9 @@ def chunked_linear_aligned_cross_entropy(
                 chunk_loss, chunk_z = checkpoint_utils.checkpoint(
                     lambda hidden, weight, targets: _chunk_terms(
                         hidden, weight, targets, None,
-                        ignore_index=ignore_index, include_z_loss=bool(z_loss),
+                        ignore_index=ignore_index,
+                        include_z_loss=bool(z_loss),
+                        logit_soft_cap=logit_soft_cap,
                     ),
                     chunk_hidden, weight_compute, chunk_labels,
                     use_reentrant=False,
@@ -161,7 +187,9 @@ def chunked_linear_aligned_cross_entropy(
                 chunk_loss, chunk_z = checkpoint_utils.checkpoint(
                     lambda hidden, weight, current_bias, targets: _chunk_terms(
                         hidden, weight, targets, current_bias,
-                        ignore_index=ignore_index, include_z_loss=bool(z_loss),
+                        ignore_index=ignore_index,
+                        include_z_loss=bool(z_loss),
+                        logit_soft_cap=logit_soft_cap,
                     ),
                     chunk_hidden, weight_compute, bias_compute, chunk_labels,
                     use_reentrant=False,
@@ -174,6 +202,7 @@ def chunked_linear_aligned_cross_entropy(
                 bias_compute,
                 ignore_index=ignore_index,
                 include_z_loss=bool(z_loss),
+                logit_soft_cap=logit_soft_cap,
             )
         loss_sum = loss_sum + chunk_loss
         z_sum = z_sum + chunk_z
@@ -196,6 +225,8 @@ def chunked_linear_causal_cross_entropy(
     chunk_size: int = 2048,
     ignore_index: int = -100,
     z_loss: float = 0.0,
+    z_loss_weight: float | None = None,
+    logit_soft_cap: float | None = None,
     rematerialization: RematerializationPolicy = "disabled",
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Compute shifted causal CE without materializing full-sequence logits.
@@ -234,6 +265,8 @@ def chunked_linear_causal_cross_entropy(
         chunk_size=chunk_size,
         ignore_index=ignore_index,
         z_loss=z_loss,
+        z_loss_weight=z_loss_weight,
+        logit_soft_cap=logit_soft_cap,
         rematerialization=rematerialization,
         require_non_empty=(loss_mask is not None),
     )

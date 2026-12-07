@@ -49,6 +49,13 @@ class TrainerConfig:
     # across microbatches so DDP ranks stay lockstep with bounded compiled graphs.
     loop_depth_schedule: tuple[int, ...] | None = None
 
+    # Optional Tail Exponential Moving Average (disabled when None).
+    ema_decay: float | None = None
+
+    ema_start_step: int = 0
+
+    ema_update_every_steps: int = 1
+
     def __post_init__(self) -> None:
         if not isinstance(self.stop_at_epoch_end, bool):
             raise ValueError("stop_at_epoch_end must be a boolean.")
@@ -99,3 +106,22 @@ class TrainerConfig:
                 raise ValueError(
                     "loop_depth_schedule supports at most 6 unique depths to bound XLA compilation cache."
                 )
+        if self.ema_decay is not None and (
+            isinstance(self.ema_decay, bool)
+            or not isinstance(self.ema_decay, Real)
+            or not math.isfinite(self.ema_decay)
+            or not 0 < float(self.ema_decay) < 1
+        ):
+            raise ValueError("ema_decay must be finite and in (0, 1) when configured.")
+        if (
+            isinstance(self.ema_start_step, bool)
+            or not isinstance(self.ema_start_step, int)
+            or self.ema_start_step < 0
+        ):
+            raise ValueError("ema_start_step must be non-negative.")
+        if (
+            isinstance(self.ema_update_every_steps, bool)
+            or not isinstance(self.ema_update_every_steps, int)
+            or self.ema_update_every_steps < 1
+        ):
+            raise ValueError("ema_update_every_steps must be positive.")
