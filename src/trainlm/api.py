@@ -65,6 +65,9 @@ from trainlm.runtime.torchtpu_discovery import (
 from trainlm.tasks import CausalLMTask
 from trainlm.training import Trainer as EngineTrainer
 from trainlm.training import (
+    StepWSD,
+    TokenWSD,
+    TokenWSO,
     TrainerCallback,
     TrainerControl,
     TrainerPhase,
@@ -509,7 +512,7 @@ class TrainLMTrainingArguments:
     betas: tuple[float, float] = (0.9, 0.95)
     eps: float = 1e-8
     weight_decay: float = 0.1
-    lr_scheduler_type: Literal["constant", "linear", "cosine", "wsd"] = "cosine"
+    lr_scheduler_type: Literal["constant", "linear", "cosine", "wsd", "wso"] = "cosine"
     warmup_steps: int = 0
     bf16: bool = False
     fp16: bool = False
@@ -529,7 +532,12 @@ class TrainLMTrainingArguments:
         "auto", "causal_lm", "model", "chunked_linear"
     ] = "auto"
     logits_chunk_size: int | None = None
+    z_loss_weight: float = 0.0
+    logit_soft_cap: float | None = None
     wsd_stable_fraction: float | None = None
+    wsd_decay_steps: int | None = None
+    wsd_decay_ratio: float | None = None
+    wsd_decay_style: Literal["linear", "cosine", "1-sqrt"] = "linear"
     min_lr_ratio: float = 0.0
     save_total_limit: int | None = None
     save_strategy: Literal["no", "steps", "epoch"] | None = None
@@ -552,7 +560,18 @@ class TrainLMTrainingArguments:
         "adamw_8bit",
         "paged_adamw_8bit",
         "torchao_adamw_8bit",
+        "muon",
     ] = "adamw"
+    muon_momentum: float = 0.95
+    muon_nesterov: bool = True
+    muon_ns_steps: int = 5
+    muon_rms_scale: float = 0.2
+    muon_adjust_lr: Literal["match_rms_adamw", "spectral", "none"] = "match_rms_adamw"
+    muon_ns_dtype: Literal["bfloat16", "float32"] = "bfloat16"
+    cautious_weight_decay: bool = False
+    ema_decay: float | None = None
+    ema_start_step: int = 0
+    ema_update_every_steps: int = 1
     quantized_training: Literal["none", "fp8", "int8"] = "none"
     use_liger_kernel: bool | Literal["auto"] = "auto"
     use_fused_rms_norm: bool = True
@@ -662,8 +681,49 @@ class TrainLMTrainingArguments:
             "adamw_8bit",
             "paged_adamw_8bit",
             "torchao_adamw_8bit",
+            "muon",
         }:
             raise ValueError(f"Unsupported optimizer: {self.optim}")
+        if (
+            isinstance(self.muon_momentum, bool)
+            or not _is_finite_real(self.muon_momentum)
+            or not 0 <= self.muon_momentum < 1
+        ):
+            raise ValueError("muon_momentum must be finite and in [0, 1).")
+        if not isinstance(self.muon_nesterov, bool):
+            raise ValueError("muon_nesterov must be boolean.")
+        if (
+            isinstance(self.muon_ns_steps, bool)
+            or not isinstance(self.muon_ns_steps, int)
+            or self.muon_ns_steps < 1
+        ):
+            raise ValueError("muon_ns_steps must be a positive integer.")
+        if not _is_finite_real(self.muon_rms_scale) or self.muon_rms_scale <= 0:
+            raise ValueError("muon_rms_scale must be finite and positive.")
+        if self.muon_adjust_lr not in {"match_rms_adamw", "spectral", "none"}:
+            raise ValueError(f"Unsupported muon_adjust_lr: {self.muon_adjust_lr}")
+        if self.muon_ns_dtype not in {"bfloat16", "float32"}:
+            raise ValueError(f"Unsupported muon_ns_dtype: {self.muon_ns_dtype}")
+        if not isinstance(self.cautious_weight_decay, bool):
+            raise ValueError("cautious_weight_decay must be boolean.")
+        if self.ema_decay is not None and (
+            isinstance(self.ema_decay, bool)
+            or not _is_finite_real(self.ema_decay)
+            or not 0 < float(self.ema_decay) < 1
+        ):
+            raise ValueError("ema_decay must be finite and in (0, 1) when configured.")
+        if (
+            isinstance(self.ema_start_step, bool)
+            or not isinstance(self.ema_start_step, int)
+            or self.ema_start_step < 0
+        ):
+            raise ValueError("ema_start_step must be non-negative.")
+        if (
+            isinstance(self.ema_update_every_steps, bool)
+            or not isinstance(self.ema_update_every_steps, int)
+            or self.ema_update_every_steps < 1
+        ):
+            raise ValueError("ema_update_every_steps must be a positive integer.")
         if self.attn_implementation not in {
             "auto",
             "eager",
@@ -832,8 +892,30 @@ class TrainLMTrainingArguments:
                 "torch_compile is currently supported only with "
                 "accelerator='native_tpu', 'cuda', or 'auto'."
             )
-        if self.lr_scheduler_type not in {"constant", "linear", "cosine", "wsd"}:
+        if self.lr_scheduler_type not in {"constant", "linear", "cosine", "wsd", "wso"}:
             raise ValueError(f"Unsupported scheduler: {self.lr_scheduler_type}")
+        if self.wsd_decay_steps is not None and (
+            isinstance(self.wsd_decay_steps, bool)
+            or not isinstance(self.wsd_decay_steps, int)
+            or self.wsd_decay_steps < 1
+        ):
+            raise ValueError("wsd_decay_steps must be positive when configured.")
+        if self.wsd_decay_ratio is not None and (
+            isinstance(self.wsd_decay_ratio, bool)
+            or not _is_finite_real(self.wsd_decay_ratio)
+            or not 0 <= float(self.wsd_decay_ratio) <= 1
+        ):
+            raise ValueError("wsd_decay_ratio must be finite and between 0 and 1.")
+        if self.wsd_decay_steps is not None and self.wsd_decay_ratio is not None:
+            raise ValueError("Set either wsd_decay_steps or wsd_decay_ratio, not both.")
+        if self.wsd_decay_style not in {"linear", "cosine", "1-sqrt"}:
+            raise ValueError(f"Unsupported wsd_decay_style: {self.wsd_decay_style}")
+        if (
+            self.wsd_stable_fraction is not None
+            and self.wsd_decay_ratio is not None
+            and float(self.wsd_stable_fraction) + float(self.wsd_decay_ratio) > 1.0
+        ):
+            raise ValueError("wsd_stable_fraction + wsd_decay_ratio must be <= 1.0.")
         if isinstance(self.warmup_steps, bool) or not isinstance(self.warmup_steps, int) or self.warmup_steps < 0:
             raise ValueError("warmup_steps must be non-negative.")
         if not isinstance(self.learning_rate, (int, float)) or self.learning_rate <= 0:
@@ -884,6 +966,18 @@ class TrainLMTrainingArguments:
             or self.logits_chunk_size < 1
         ):
             raise ValueError("logits_chunk_size must be positive when configured.")
+        if (
+            isinstance(self.z_loss_weight, bool)
+            or not _is_finite_real(self.z_loss_weight)
+            or self.z_loss_weight < 0
+        ):
+            raise ValueError("z_loss_weight must be finite and non-negative.")
+        if self.logit_soft_cap is not None and (
+            isinstance(self.logit_soft_cap, bool)
+            or not _is_finite_real(self.logit_soft_cap)
+            or self.logit_soft_cap <= 0
+        ):
+            raise ValueError("logit_soft_cap must be finite and positive when configured.")
 
     @property
     def resolved_save_strategy(self) -> Literal["no", "steps", "epoch"]:
@@ -1705,6 +1799,12 @@ class TrainLMTrainer:
                 logits_chunk_size=self.args.logits_chunk_size or 2048,
                 rematerialization=resolved_remat,
                 assume_all_supervised=all_dense_packed,
+                z_loss=float(self.args.z_loss_weight),
+                logit_soft_cap=(
+                    float(self.args.logit_soft_cap)
+                    if self.args.logit_soft_cap is not None
+                    else None
+                ),
             ),
             train_dataloader=train_loader,
             eval_dataloader=eval_loader,
@@ -2099,6 +2199,11 @@ class TrainLMTrainer:
             generator=generator,
         )
 
+    @property
+    def ema(self):
+        """Return active Tail EMA tracker if configured."""
+        return getattr(self.engine, "ema", None) if self.engine is not None else None
+
     def _optimizer_config(self) -> OptimizerConfig:
         use_bf16_mu = (
             getattr(self.runtime, "name", None) == "torchtpu"
@@ -2117,24 +2222,39 @@ class TrainLMTrainer:
             mu_dtype="bfloat16" if (use_bf16_mu or use_bf16_nu) else "float32",
             nu_dtype="bfloat16" if use_bf16_nu else "float32",
             fused=use_fused,
+            muon_momentum=float(self.args.muon_momentum),
+            muon_nesterov=bool(self.args.muon_nesterov),
+            muon_ns_steps=int(self.args.muon_ns_steps),
+            muon_rms_scale=float(self.args.muon_rms_scale),
+            muon_adjust_lr=self.args.muon_adjust_lr,
+            muon_ns_dtype=self.args.muon_ns_dtype,
+            cautious_weight_decay=bool(self.args.cautious_weight_decay),
         )
 
     def _make_optimizer(self) -> Optimizer:
         return create_optimizer(
             self.model.parameters(),
             self._optimizer_config(),
+            model=self.model,
         )
 
     def _scheduler_config(self) -> SchedulerConfig:
         horizon_steps = (
             (self._effective_max_steps or 1)
-            if self.args.lr_scheduler_type != "constant"
+            if self.args.lr_scheduler_type not in {"constant", "wso"}
             else None
         )
         horizon_tokens = None
         warmup_fraction = 0.0
         stable_fraction = 1.0
-        if self.args.lr_scheduler_type == "wsd":
+        decay_steps = self.args.wsd_decay_steps
+        decay_ratio = (
+            float(self.args.wsd_decay_ratio)
+            if self.args.wsd_decay_ratio is not None
+            else None
+        )
+        decay_style = self.args.wsd_decay_style
+        if self.args.lr_scheduler_type in {"wsd", "wso"}:
             tokens_per_step = (
                 self.args.per_device_train_batch_size
                 * self.args.gradient_accumulation_steps
@@ -2143,7 +2263,7 @@ class TrainLMTrainer:
             if self.args.max_tokens is not None:
                 horizon_tokens = self.args.max_tokens
             else:
-                steps = horizon_steps or 1
+                steps = self._effective_max_steps or 1
                 horizon_tokens = max(1, steps * tokens_per_step)
             world = max(1, int(getattr(getattr(self, "runtime", None), "world_size", 1) or 1))
             effective_horizon_steps = (
@@ -2151,14 +2271,21 @@ class TrainLMTrainer:
                 if self._effective_max_steps is not None
                 else max(1, math.ceil(horizon_tokens / max(1, tokens_per_step * world)))
             )
+            if self.args.lr_scheduler_type == "wso":
+                horizon_steps = effective_horizon_steps
             if self.args.warmup_steps > 0 and effective_horizon_steps:
                 warmup_fraction = min(1.0, self.args.warmup_steps / effective_horizon_steps)
                 stable_fraction = max(0.0, 1.0 - warmup_fraction)
-            if self.args.wsd_stable_fraction is not None:
-                stable_fraction = min(
-                    float(self.args.wsd_stable_fraction),
-                    max(0.0, 1.0 - warmup_fraction),
-                )
+            if self.args.lr_scheduler_type == "wsd":
+                if decay_ratio is not None:
+                    stable_fraction = max(0.0, 1.0 - warmup_fraction - decay_ratio)
+                elif decay_steps is not None:
+                    horizon_steps = effective_horizon_steps
+                if self.args.wsd_stable_fraction is not None:
+                    max_stable = (
+                        max(0.0, 1.0 - warmup_fraction - (decay_ratio or 0.0))
+                    )
+                    stable_fraction = min(float(self.args.wsd_stable_fraction), max_stable)
         return SchedulerConfig(
             name=self.args.lr_scheduler_type,
             horizon_steps=horizon_steps,
@@ -2167,6 +2294,9 @@ class TrainLMTrainer:
             horizon_tokens=horizon_tokens,
             warmup_fraction=warmup_fraction,
             stable_fraction=stable_fraction,
+            decay_steps=decay_steps,
+            decay_ratio=decay_ratio,
+            decay_style=decay_style,
         )
 
     def _make_scheduler(self) -> LRScheduler:
@@ -2185,7 +2315,15 @@ class TrainLMTrainer:
                 num_workers=self.args.dataloader_num_workers,
                 pin_memory=self.args.dataloader_pin_memory,
             ),
-            loss=LossConfig(implementation="causal_lm"),
+            loss=LossConfig(
+                implementation="causal_lm",
+                z_loss=float(self.args.z_loss_weight),
+                logit_soft_cap=(
+                    float(self.args.logit_soft_cap)
+                    if self.args.logit_soft_cap is not None
+                    else None
+                ),
+            ),
             runtime=RuntimeConfig(
                 device="native_tpu" if runtime_name == "tpu" else runtime_name,
                 precision=precision,
@@ -2212,6 +2350,9 @@ class TrainLMTrainer:
                         None,
                     )
                 ),
+                ema_decay=self.args.ema_decay,
+                ema_start_step=self.args.ema_start_step,
+                ema_update_every_steps=self.args.ema_update_every_steps,
             ),
             checkpoint=CheckpointConfig(
                 output_dir=Path(self.args.output_dir),
@@ -2468,6 +2609,8 @@ class TrainLMTrainer:
             payload["best_model_selection"] = (
                 self._best_model_callback.state_dict()
             )
+        if getattr(engine, "ema", None) is not None:
+            payload["ema"] = engine.ema.state_dict()
         loader = engine.train_dataloader
         dataset = getattr(loader, "dataset", None)
         dataset_state_dict = getattr(dataset, "state_dict", None)
@@ -2621,6 +2764,32 @@ class TrainLMTrainer:
             training_args.pop("max_grad_norm", None)
         if self.args.loop_depth_schedule is None:
             training_args.pop("loop_depth_schedule", None)
+        if self.args.z_loss_weight == 0.0:
+            training_args.pop("z_loss_weight", None)
+        if self.args.logit_soft_cap is None:
+            training_args.pop("logit_soft_cap", None)
+        if self.args.wsd_decay_steps is None:
+            training_args.pop("wsd_decay_steps", None)
+        if self.args.wsd_decay_ratio is None:
+            training_args.pop("wsd_decay_ratio", None)
+        if self.args.wsd_decay_style == "linear":
+            training_args.pop("wsd_decay_style", None)
+        if self.args.optim != "muon":
+            for field_name in (
+                "muon_momentum",
+                "muon_nesterov",
+                "muon_ns_steps",
+                "muon_rms_scale",
+                "muon_adjust_lr",
+                "muon_ns_dtype",
+            ):
+                training_args.pop(field_name, None)
+        if not self.args.cautious_weight_decay:
+            training_args.pop("cautious_weight_decay", None)
+        if self.args.ema_decay is None:
+            training_args.pop("ema_decay", None)
+            training_args.pop("ema_start_step", None)
+            training_args.pop("ema_update_every_steps", None)
         model_config = getattr(self.model, "config", None)
         model_config_dict = (
             model_config.to_dict()
@@ -3193,9 +3362,16 @@ class TrainLMTrainer:
                 # Schema-v1 checkpoints written before class metadata remain valid.
                 continue
             checkpoint_type = payload[name]
+            expected_type = _checkpoint_component_type(component)
+            compatible_transition = (
+                name == "scheduler_type"
+                and checkpoint_type
+                == f"{TokenWSO.__module__}.{TokenWSO.__qualname__}"
+                and isinstance(component, (TokenWSD, StepWSD))
+            )
             if (
                 not isinstance(checkpoint_type, str)
-                or checkpoint_type != _checkpoint_component_type(component)
+                or (checkpoint_type != expected_type and not compatible_transition)
             ):
                 component_name = name.removesuffix("_type")
                 raise ValueError(
@@ -3211,6 +3387,18 @@ class TrainLMTrainer:
         validate_runtime_state = getattr(engine.runtime, "validate_state_dict", None)
         if callable(validate_runtime_state):
             validate_runtime_state(payload["runtime"])
+        active_ema = getattr(engine, "ema", None)
+        if active_ema is not None:
+            if "ema" not in payload:
+                raise ValueError(
+                    "Training checkpoint is missing required EMA state."
+                )
+            active_ema.validate_state_dict(payload["ema"])
+        elif "ema" in payload:
+            raise ValueError(
+                "Training checkpoint contains EMA state, but EMA is disabled on "
+                "the active trainer."
+            )
         trainer_payload = payload["trainer"]
         for key in trainer_payload:
             if (
@@ -3477,8 +3665,39 @@ class TrainLMTrainer:
         optimizer_group_count: int,
     ) -> None:
         """Validate scheduler fields before loading can change trainer state."""
+        if bool(state.get("is_wso", False)) and isinstance(
+            scheduler, (TokenWSD, StepWSD)
+        ):
+            for int_name, min_val in (
+                ("_step_count", 0),
+                ("last_epoch", -1),
+                ("last_tokens", 0),
+            ):
+                if int_name in state:
+                    val = state[int_name]
+                    if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+                        raise ValueError(
+                            f"Training checkpoint WSO scheduler field {int_name!r} is invalid."
+                        )
+            for name in ("base_lrs", "_last_lr"):
+                if name not in state:
+                    continue
+                values = state[name]
+                if not isinstance(values, (list, tuple)) or len(values) != optimizer_group_count:
+                    raise ValueError(
+                        f"Training checkpoint scheduler field {name!r} must contain "
+                        "one value per optimizer group."
+                    )
+                if any(not _is_scheduler_scalar(value) for value in values):
+                    raise ValueError(
+                        f"Training checkpoint scheduler field {name!r} contains "
+                        "an invalid learning rate."
+                    )
+            return
+
         current_state = scheduler.state_dict()
-        missing = set(current_state) - state.keys()
+        optional_keys = {"decay_style"}
+        missing = (set(current_state) - optional_keys) - state.keys()
         if missing:
             missing_names = ", ".join(sorted(str(name) for name in missing))
             raise ValueError(
@@ -3487,6 +3706,8 @@ class TrainLMTrainer:
             )
 
         for name, current_value in current_state.items():
+            if name not in state:
+                continue
             saved_value = state[name]
             if isinstance(current_value, bool):
                 valid = isinstance(saved_value, bool)
@@ -3501,6 +3722,8 @@ class TrainLMTrainer:
                     isinstance(saved_value, torch.Tensor)
                     and saved_value.shape == current_value.shape
                 )
+            elif name == "decay_style":
+                valid = saved_value in {"linear", "cosine", "1-sqrt"}
             else:
                 continue
             if not valid:
@@ -3600,7 +3823,36 @@ class TrainLMTrainer:
         )
         engine.model.load_state_dict(payload["model"])
         engine.optimizer.load_state_dict(payload["optimizer"])
-        engine.scheduler.load_state_dict(payload["scheduler"])
+        scheduler_payload = payload["scheduler"]
+        if (
+            bool(scheduler_payload.get("is_wso", False))
+            and isinstance(engine.scheduler, TokenWSD)
+            and self.args.wsd_decay_steps is not None
+            and self.args.max_tokens is None
+        ):
+            ckpt_step = int(payload["trainer"].get("step", 0) or 0)
+            ckpt_tokens = int(scheduler_payload.get("last_tokens", 0) or 0)
+            if ckpt_step > 0 and ckpt_tokens > 0:
+                tokens_per_step_eff = ckpt_tokens / ckpt_step
+            else:
+                world = max(
+                    1,
+                    int(getattr(getattr(engine, "runtime", None), "world_size", 1) or 1),
+                )
+                tokens_per_step_eff = float(
+                    self.args.per_device_train_batch_size
+                    * self.args.gradient_accumulation_steps
+                    * max(1, self.args.sequence_length)
+                    * world
+                )
+            decay_tokens = max(1, int(round(self.args.wsd_decay_steps * tokens_per_step_eff)))
+            engine.scheduler.load_wso_state_dict(
+                scheduler_payload, decay_tokens=decay_tokens
+            )
+        else:
+            engine.scheduler.load_state_dict(scheduler_payload)
+        if getattr(engine, "ema", None) is not None and "ema" in payload:
+            engine.ema.load_state_dict(payload["ema"])
         for key, value in payload["trainer"].items():
             setattr(engine.state, key, value)
         if (

@@ -128,6 +128,7 @@ class LinearCausalLMTrainingView:
         chunk_size: int = 2048,
         ignore_index: int = -100,
         z_loss: float = 0.0,
+        logit_soft_cap: float | None = None,
         rematerialization: RematerializationPolicy = "disabled",
         hidden_state_fn: HiddenStateProvider | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -142,6 +143,7 @@ class LinearCausalLMTrainingView:
             chunk_size=chunk_size,
             ignore_index=ignore_index,
             z_loss=z_loss,
+            logit_soft_cap=logit_soft_cap,
             rematerialization=rematerialization,
         )
 

@@ -23,6 +23,7 @@ from trainlm.tasks import (
 from .callback import TrainerCallback
 from .callback_handler import CallbackHandler
 from .control import TrainerControl
+from .ema import ExponentialMovingAverage
 from .loss import Loss
 from .state import TrainerPhase, TrainerState
 
@@ -130,6 +131,20 @@ class Trainer:
         self._sigterm_event = threading.Event()
         self._previous_sigterm_handler: Any = None
         self._sigterm_handler_installed: bool = False
+
+        ema_decay = getattr(config.trainer, "ema_decay", None)
+        self.ema: ExponentialMovingAverage | None = (
+            ExponentialMovingAverage(
+                self.model,
+                decay=float(ema_decay),
+                start_step=int(getattr(config.trainer, "ema_start_step", 0)),
+                update_every_steps=int(
+                    getattr(config.trainer, "ema_update_every_steps", 1)
+                ),
+            )
+            if ema_decay is not None
+            else None
+        )
 
         self._train_iterator: Iterator | None = None
         self._active_prefetcher: Any = None
@@ -900,6 +915,7 @@ class Trainer:
                 )
                 self._advance_scheduler(total_tokens=token_count)
                 self.state.learning_rate = self._current_learning_rate()
+                self._update_ema()
                 self.runtime.on_step_end(self.state.step)
                 return
             self._train_iterator = self._prepend_batch(raw_batch)
@@ -1124,8 +1140,14 @@ class Trainer:
         )
         self._advance_scheduler(total_tokens=total_tokens)
         self.state.learning_rate = self._current_learning_rate()
+        self._update_ema()
 
         self.runtime.on_step_end(self.state.step)
+
+    def _update_ema(self) -> None:
+        ema = getattr(self, "ema", None)
+        if ema is not None:
+            ema.update(self.model, step=self.state.step)
 
     @staticmethod
     def _can_prepare_on_host(raw_batch: Any) -> bool:

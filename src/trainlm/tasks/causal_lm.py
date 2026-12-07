@@ -32,6 +32,8 @@ class CausalLMTask:
             "supervised_tokens"
         ),
         z_loss: float = 0.0,
+        z_loss_weight: float | None = None,
+        logit_soft_cap: float | None = None,
         loss_implementation: Literal[
             "auto", "causal_lm", "model", "chunked_linear"
         ] = "auto",
@@ -42,8 +44,26 @@ class CausalLMTask:
     ) -> None:
         if normalization not in {"supervised_tokens", "batch"}:
             raise ValueError(f"Unsupported loss normalization: {normalization}")
-        if z_loss < 0:
+        if z_loss_weight is not None:
+            if (
+                isinstance(z_loss_weight, bool)
+                or not isinstance(z_loss_weight, (int, float))
+                or not math.isfinite(z_loss_weight)
+                or z_loss_weight < 0
+            ):
+                raise ValueError("z_loss_weight must be finite and non-negative.")
+            if z_loss != 0.0 and float(z_loss) != float(z_loss_weight):
+                raise ValueError("Specify z_loss or z_loss_weight, not conflicting values.")
+            z_loss = float(z_loss_weight)
+        if isinstance(z_loss, bool) or not isinstance(z_loss, (int, float)) or not math.isfinite(z_loss) or z_loss < 0:
             raise ValueError("z_loss must be non-negative.")
+        if logit_soft_cap is not None and (
+            isinstance(logit_soft_cap, bool)
+            or not isinstance(logit_soft_cap, (int, float))
+            or not math.isfinite(logit_soft_cap)
+            or logit_soft_cap <= 0
+        ):
+            raise ValueError("logit_soft_cap must be finite and positive when configured.")
         if loss_implementation not in {
             "auto", "causal_lm", "model", "chunked_linear"
         }:
@@ -52,7 +72,8 @@ class CausalLMTask:
             )
         self.ignore_index = ignore_index
         self.normalization = normalization
-        self.z_loss = z_loss
+        self.z_loss = float(z_loss)
+        self.logit_soft_cap = float(logit_soft_cap) if logit_soft_cap is not None else None
         self.loss_implementation = loss_implementation
         if loss_implementation == "chunked_linear" and training_view is None:
             raise ValueError(
@@ -71,7 +92,7 @@ class CausalLMTask:
         if loss_implementation == "model" and not self._model_loss_compatible:
             raise ValueError(
                 "Model loss requires ignore_index=-100, supervised-token "
-                "normalization, and z_loss=0."
+                "normalization, z_loss=0, and logit_soft_cap=None."
             )
         self._dispatcher_model: nn.Module | None = None
         self._dispatcher: ForwardBatchDispatcher | None = None
@@ -80,6 +101,10 @@ class CausalLMTask:
         self._compiled_hidden_fns: dict[tuple[Any, ...], Any] = {}
         self._compiled_loss_key: tuple[Any, ...] | None = None
         self._compiled_loss_fn: Any = None
+
+    @property
+    def z_loss_weight(self) -> float:
+        return self.z_loss
 
     def training_step(
         self,
@@ -268,6 +293,7 @@ class CausalLMTask:
                         chunk_size=self.logits_chunk_size,
                         ignore_index=self.ignore_index,
                         z_loss=self.z_loss,
+                        logit_soft_cap=self.logit_soft_cap,
                         rematerialization=self.rematerialization,
                     )
                 if has_mtp and hidden.shape[-2] > 2:
@@ -291,6 +317,7 @@ class CausalLMTask:
                         chunk_size=self.logits_chunk_size,
                         ignore_index=self.ignore_index,
                         z_loss=0.0,
+                        logit_soft_cap=self.logit_soft_cap,
                         rematerialization=self.rematerialization,
                         require_non_empty=False,
                     )
@@ -413,11 +440,13 @@ class CausalLMTask:
             self.logits_chunk_size,
             self.ignore_index,
             float(self.z_loss),
+            self.logit_soft_cap,
         )
         if self._compiled_loss_key != key:
             chunk_size = self.logits_chunk_size
             ignore_index = self.ignore_index
             z_loss = float(self.z_loss)
+            logit_soft_cap = self.logit_soft_cap
 
             def _loss_step(hidden, weight, labels, bias, mask):
                 return chunked_linear_causal_cross_entropy(
@@ -429,6 +458,7 @@ class CausalLMTask:
                     chunk_size=chunk_size,
                     ignore_index=ignore_index,
                     z_loss=z_loss,
+                    logit_soft_cap=logit_soft_cap,
                     rematerialization="disabled",
                 )
 
@@ -442,6 +472,7 @@ class CausalLMTask:
             self.ignore_index == -100
             and self.normalization == "supervised_tokens"
             and self.z_loss == 0.0
+            and self.logit_soft_cap is None
         )
 
     def _prepare_task_batch(
@@ -560,6 +591,9 @@ class CausalLMTask:
             raise ValueError("Causal LM logits and shifted labels are misaligned.")
 
         shifted_logits = logits[..., :-1, :].float()
+        if self.logit_soft_cap is not None:
+            cap = float(self.logit_soft_cap)
+            shifted_logits = cap * torch.tanh(shifted_logits / cap)
         flat_logits = shifted_logits.reshape(-1, shifted_logits.shape[-1])
         flat_labels = labels.reshape(-1)
         loss_sum = F.cross_entropy(
