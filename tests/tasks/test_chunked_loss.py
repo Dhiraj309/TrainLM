@@ -248,11 +248,15 @@ def test_chunked_logit_soft_cap_matches_full_logits_and_bounds_projection(
                 self.proj.weight.copy_(weight.detach())
                 self.proj.bias.copy_(bias.detach())
 
+        def get_output_embeddings(self):
+            return self.proj
+
         def forward(self, input_ids, **kwargs):
             del kwargs
             return SimpleNamespace(logits=self.proj(hidden.detach()))
 
     model = _DummyModel()
+    from trainlm.optimization import inspect_dense_causal_lm
     from trainlm.runtime import TorchRuntime
 
     rt = TorchRuntime(device="cpu", precision="fp32")
@@ -264,8 +268,9 @@ def test_chunked_logit_soft_cap_matches_full_logits_and_bounds_projection(
     )
     view = LinearCausalLMTrainingView(
         model=model,
+        capabilities=inspect_dense_causal_lm(model),
         hidden_state_provider=lambda _m, _inp: hidden.detach(),
-        output_projection_provider=lambda m: (m.proj.weight, m.proj.bias),
+        provider_id="test_soft_cap",
     )
     task_chunked = CausalLMTask(
         loss_implementation="chunked_linear",

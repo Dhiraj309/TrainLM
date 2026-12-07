@@ -42,7 +42,7 @@ class SchedulerConfig:
 
     warmup_fraction: float = 0.0
 
-    stable_fraction: float = 1.0
+    stable_fraction: float | None = None
 
     decay_steps: int | None = None
 
@@ -70,10 +70,8 @@ class SchedulerConfig:
             or self.horizon_tokens < 1
         ):
             raise ValueError("horizon_tokens must be positive when configured.")
-        for name in ("warmup_fraction", "stable_fraction"):
-            value = getattr(self, name)
-            if not isinstance(value, (int, float)) or not 0 <= value <= 1:
-                raise ValueError(f"{name} must be between 0 and 1.")
+        if not isinstance(self.warmup_fraction, (int, float)) or not 0 <= self.warmup_fraction <= 1:
+            raise ValueError("warmup_fraction must be between 0 and 1.")
         if self.decay_ratio is not None and (
             isinstance(self.decay_ratio, bool)
             or not isinstance(self.decay_ratio, (int, float))
@@ -82,13 +80,23 @@ class SchedulerConfig:
             raise ValueError("decay_ratio must be between 0 and 1.")
         if self.decay_style not in {"linear", "cosine", "1-sqrt"}:
             raise ValueError(f"Unsupported decay_style: {self.decay_style}")
-        if self.warmup_fraction + self.stable_fraction > 1:
-            raise ValueError("warmup_fraction + stable_fraction must be <= 1.")
         if (
             self.decay_ratio is not None
             and self.warmup_fraction + self.decay_ratio > 1
         ):
             raise ValueError("warmup_fraction + decay_ratio must be <= 1.")
+        if self.stable_fraction is None:
+            resolved_stable = max(
+                0.0, 1.0 - float(self.warmup_fraction) - float(self.decay_ratio or 0.0)
+            )
+            object.__setattr__(self, "stable_fraction", resolved_stable)
+        elif (
+            not isinstance(self.stable_fraction, (int, float))
+            or not 0 <= self.stable_fraction <= 1
+        ):
+            raise ValueError("stable_fraction must be between 0 and 1.")
+        if self.warmup_fraction + self.stable_fraction > 1:
+            raise ValueError("warmup_fraction + stable_fraction must be <= 1.")
         if (
             self.name == "wsd"
             and self.horizon_tokens is None

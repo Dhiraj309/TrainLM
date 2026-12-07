@@ -3830,16 +3830,22 @@ class TrainLMTrainer:
             and self.args.wsd_decay_steps is not None
             and self.args.max_tokens is None
         ):
-            tokens_per_step = (
-                self.args.per_device_train_batch_size
-                * self.args.gradient_accumulation_steps
-                * max(1, self.args.sequence_length)
-            )
-            world = max(
-                1,
-                int(getattr(getattr(engine, "runtime", None), "world_size", 1) or 1),
-            )
-            decay_tokens = self.args.wsd_decay_steps * tokens_per_step * world
+            ckpt_step = int(payload["trainer"].get("step", 0) or 0)
+            ckpt_tokens = int(scheduler_payload.get("last_tokens", 0) or 0)
+            if ckpt_step > 0 and ckpt_tokens > 0:
+                tokens_per_step_eff = ckpt_tokens / ckpt_step
+            else:
+                world = max(
+                    1,
+                    int(getattr(getattr(engine, "runtime", None), "world_size", 1) or 1),
+                )
+                tokens_per_step_eff = float(
+                    self.args.per_device_train_batch_size
+                    * self.args.gradient_accumulation_steps
+                    * max(1, self.args.sequence_length)
+                    * world
+                )
+            decay_tokens = max(1, int(round(self.args.wsd_decay_steps * tokens_per_step_eff)))
             engine.scheduler.load_wso_state_dict(
                 scheduler_payload, decay_tokens=decay_tokens
             )
