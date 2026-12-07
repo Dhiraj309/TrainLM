@@ -1,0 +1,26 @@
+# Stage 1: From-scratch English pretraining (~2B-3B tokens target)
+stage: stage1_pretrain
+arch_preset: trainlm_qna_85m
+vocab_size: 16384
+sequence_length: 2048
+pack_doc_boundary_mask: true
+max_tokens: 2500000000
+per_device_train_batch_size: 16
+gradient_accumulation_steps: 2
+optim: muon
+learning_rate: 0.003
+weight_decay: 0.1
+max_grad_norm: 1.0
+lr_scheduler_type: wso
+warmup_steps: 1000
+min_lr_ratio: 0.0
+z_loss_weight: 0.0001
+loss_implementation: chunked_linear
+logits_chunk_size: 2048
+loss_rematerialization: auto
+distributed_strategy: ddp
+bf16: true
+save_strategy: steps
+save_steps: 1000
+logging_steps: 25
+tpu_compile_cache_dir: auto

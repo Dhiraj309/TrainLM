@@ -1,0 +1,145 @@
+"""Prepare Stage 1-3 packed binary shards (with TokenSidecar loss_mask for Stage 3)."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Pack Stage 1 pretraining, Stage 2 mid-training, and Stage 3 sidecar SFT shards."
+    )
+    parser.add_argument("--stage", required=True, choices=("stage1", "stage2", "stage3"))
+    parser.add_argument("--tokenizer-dir", required=True, help="Saved Q&A tokenizer directory.")
+    parser.add_argument("--output-dir", required=True, help="Directory for output packed shards.")
+    parser.add_argument("--seq-len", type=int, default=2048)
+    parser.add_argument("--vocab-size", type=int, default=None)
+    parser.add_argument("--shard-tokens", type=int, default=50_000_000)
+    parser.add_argument("--max-total-tokens", type=int, default=None)
+    parser.add_argument("--max-docs-per-source", type=int, default=100_000)
+    parser.add_argument("--max-conversations", type=int, default=50_000)
+    parser.add_argument(
+        "--include-climb-mix",
+        action="store_true",
+        help="Include nvidia/Nemotron-ClimbMix in Stage 1 (requires --allow-noncommercial).",
+    )
+    parser.add_argument(
+        "--allow-noncommercial",
+        action="store_true",
+        help="Confirm non-commercial dataset license acceptance when including Nemotron-ClimbMix.",
+    )
+    parser.add_argument(
+        "--sft-jsonl",
+        default=None,
+        help="Optional JSONL file of Stage 3 multi-turn trajectories ({'turns': [...]}).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Pack small built-in seed data locally without downloading Hugging Face datasets.",
+    )
+    return parser.parse_args(argv)
+
+
+def _load_tokenizer(tokenizer_dir: str | Path):
+    try:
+        from transformers import AutoTokenizer
+    except ImportError as exc:
+        raise RuntimeError("Loading tokenizer requires 'transformers'.") from exc
+    from trainlm.qna.tokenizer import validate_qna_tokenizer
+
+    tok = AutoTokenizer.from_pretrained(str(tokenizer_dir))
+    validate_qna_tokenizer(tok)
+    return tok
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    from trainlm.qna.data_prep import (
+        build_builtin_stage2_traces,
+        build_builtin_stage3_trajectories,
+        format_stage2_conversation,
+        load_jsonl_trajectories,
+        pack_stage1_texts_to_shards,
+        pack_stage3_sft_trajectories,
+        stream_stage1_corpus,
+        stream_stage2_smoltalk_documents,
+    )
+
+    if args.include_climb_mix and not args.allow_noncommercial:
+        raise ValueError(
+            "nvidia/Nemotron-ClimbMix requires explicit --allow-noncommercial confirmation."
+        )
+
+    tokenizer = _load_tokenizer(args.tokenizer_dir)
+    vocab_size = int(args.vocab_size if args.vocab_size is not None else len(tokenizer))
+
+    if args.stage == "stage1":
+        if args.dry_run:
+            texts = [
+                "Transformers use multi-head self-attention and RMSNorm for sequence modeling.",
+                "Python counts characters reliably inside isolated subprocess sandboxes.",
+                "Packed binary shards preserve EOS document boundaries via uint64 offsets.",
+            ] * 16
+        else:
+            texts = stream_stage1_corpus(
+                max_documents_per_source=args.max_docs_per_source,
+                include_climb_mix=args.include_climb_mix,
+                allow_noncommercial=args.allow_noncommercial,
+            )
+        summary = pack_stage1_texts_to_shards(
+            texts,
+            tokenizer,
+            args.output_dir,
+            vocab_size=vocab_size,
+            shard_tokens=args.shard_tokens,
+            max_total_tokens=args.max_total_tokens,
+        )
+    elif args.stage == "stage2":
+        if args.dry_run:
+            traces = build_builtin_stage2_traces() * 8
+            docs = [format_stage2_conversation(t, include_eos=True) for t in traces]
+        else:
+            docs = stream_stage2_smoltalk_documents(max_conversations=args.max_conversations)
+        summary = pack_stage1_texts_to_shards(
+            docs,
+            tokenizer,
+            args.output_dir,
+            vocab_size=vocab_size,
+            shard_tokens=args.shard_tokens,
+            max_total_tokens=args.max_total_tokens,
+            shard_prefix="stage2",
+            stage="stage2",
+        )
+    else:
+        if args.sft_jsonl is not None:
+            trajectories = load_jsonl_trajectories(args.sft_jsonl)
+        else:
+            seed_items = build_builtin_stage3_trajectories()
+            trajectories = [item["turns"] for item in seed_items] * (8 if args.dry_run else 1)
+        summary = pack_stage3_sft_trajectories(
+            trajectories,
+            tokenizer,
+            args.output_dir,
+            max_length=args.seq_len,
+            vocab_size=vocab_size,
+            shard_tokens=args.shard_tokens,
+        )
+
+    print(
+        f"[qna-data:{summary.stage}] shards={len(summary.manifest_paths)} "
+        f"tokens={summary.total_tokens:,} docs={summary.total_documents:,} "
+        f"sidecars={summary.has_sidecars} -> {summary.output_dir}",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
