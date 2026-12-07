@@ -169,3 +169,113 @@ def test_chunked_loss_keeps_bf16_projection_on_tpu_device_type(monkeypatch):
 
     assert seen_dtypes == [(torch.bfloat16, torch.bfloat16, torch.bfloat16)]
     assert torch.isfinite(loss_sum)
+
+
+@pytest.mark.parametrize("chunk_size", [2, 3, 2048])
+@pytest.mark.parametrize("z_loss_weight", [0.0, 1e-4])
+def test_chunked_logit_soft_cap_matches_full_logits_and_bounds_projection(
+    monkeypatch, chunk_size: int, z_loss_weight: float
+):
+    from types import SimpleNamespace
+    from trainlm.tasks import CausalLMTask, LinearCausalLMTrainingView
+
+    torch.manual_seed(17)
+    hidden = (torch.randn(2, 6, 4) * 3.0).requires_grad_(True)
+    weight = (torch.randn(11, 4) * 2.0).requires_grad_(True)
+    bias = torch.randn(11, requires_grad=True)
+    labels = torch.randint(0, 11, (2, 6))
+    mask = torch.tensor([[1, 1, 1, 0, 1, 1], [1, 1, 0, 1, 1, 1]], dtype=torch.bool)
+    soft_cap = 30.0
+
+    logits_full = F.linear(hidden[..., :-1, :].float(), weight.float(), bias.float())
+    capped = soft_cap * torch.tanh(logits_full / soft_cap)
+    targets = torch.where(mask[..., 1:], labels[..., 1:], -100)
+    denom = targets.ne(-100).sum()
+    ce = F.cross_entropy(
+        capped.reshape(-1, capped.shape[-1]), targets.reshape(-1),
+        ignore_index=-100, reduction="sum",
+    ) / denom
+    if z_loss_weight > 0.0:
+        log_z = torch.logsumexp(capped, dim=-1)
+        expected_z = torch.where(targets.ne(-100), log_z.square(), 0.0).sum() / denom
+        expected_loss = ce + z_loss_weight * expected_z
+    else:
+        expected_z = None
+        expected_loss = ce
+
+    expected_loss.backward()
+    expected_grads = tuple(t.grad.clone() for t in (hidden, weight, bias))
+    for t in (hidden, weight, bias):
+        t.grad = None
+
+    observed_rows: list[int] = []
+    orig_linear = F.linear
+
+    def spy_linear(inp, w, b=None):
+        observed_rows.append(inp.shape[0])
+        return orig_linear(inp, w, b)
+
+    monkeypatch.setattr(F, "linear", spy_linear)
+
+    actual_loss, actual_z = chunked_linear_causal_cross_entropy(
+        hidden,
+        weight,
+        labels,
+        bias=bias,
+        loss_mask=mask,
+        chunk_size=chunk_size,
+        z_loss_weight=z_loss_weight,
+        logit_soft_cap=soft_cap,
+    )
+    actual_loss.backward()
+    monkeypatch.undo()
+
+    assert all(rows <= chunk_size for rows in observed_rows)
+    torch.testing.assert_close(actual_loss, expected_loss, atol=1e-4, rtol=1e-4)
+    if expected_z is not None:
+        torch.testing.assert_close(actual_z, expected_z, atol=1e-4, rtol=1e-4)
+    else:
+        assert actual_z is None
+    for tensor, exp_grad in zip((hidden, weight, bias), expected_grads):
+        torch.testing.assert_close(tensor.grad, exp_grad, atol=1e-4, rtol=1e-4)
+
+    # Verify CausalLMTask full-logits vs chunked_linear parity.
+    class _DummyModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = torch.nn.Linear(4, 11)
+            with torch.no_grad():
+                self.proj.weight.copy_(weight.detach())
+                self.proj.bias.copy_(bias.detach())
+
+        def forward(self, input_ids, **kwargs):
+            del kwargs
+            return SimpleNamespace(logits=self.proj(hidden.detach()))
+
+    model = _DummyModel()
+    from trainlm.runtime import TorchRuntime
+
+    rt = TorchRuntime(device="cpu", precision="fp32")
+    batch = {"input_ids": labels, "labels": labels, "loss_mask": mask}
+    task_full = CausalLMTask(
+        loss_implementation="causal_lm",
+        z_loss_weight=z_loss_weight or 1e-4,
+        logit_soft_cap=soft_cap,
+    )
+    view = LinearCausalLMTrainingView(
+        model=model,
+        hidden_state_provider=lambda _m, _inp: hidden.detach(),
+        output_projection_provider=lambda m: (m.proj.weight, m.proj.bias),
+    )
+    task_chunked = CausalLMTask(
+        loss_implementation="chunked_linear",
+        training_view=view,
+        logits_chunk_size=2,
+        z_loss_weight=z_loss_weight or 1e-4,
+        logit_soft_cap=soft_cap,
+    )
+    res_full = task_full.training_step(model, batch, rt)
+    res_chunked = task_chunked.training_step(model, batch, rt)
+    torch.testing.assert_close(res_chunked.loss, res_full.loss, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(res_chunked.metrics["z_loss"], res_full.metrics["z_loss"], atol=1e-4, rtol=1e-4)
+    assert res_chunked.loss.requires_grad and res_full.loss.requires_grad

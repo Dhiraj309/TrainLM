@@ -1,0 +1,284 @@
+"""Tests for pure-PyTorch Hybrid Muon + AdamW optimizer and Newton-Schulz orthogonalization."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+
+torch = pytest.importorskip("torch")
+import torch.nn as nn
+
+from trainlm.config import OptimizerConfig
+from trainlm.optimization import (
+    HybridMuonAdamW,
+    Muon,
+    create_optimizer,
+    newton_schulz_5,
+    partition_muon_adamw_parameters,
+)
+
+
+class _TinyHybridTestLM(nn.Module):
+    def __init__(self, *, vocab: int = 32, hidden: int = 16, tie_weights: bool = True) -> None:
+        super().__init__()
+        self.embed_tokens = nn.Embedding(vocab, hidden)
+        self.q_proj = nn.Linear(hidden, hidden, bias=False)
+        self.gate_proj = nn.Linear(hidden, hidden * 2, bias=True)
+        self.down_proj = nn.Linear(hidden * 2, hidden, bias=False)
+        self.norm = nn.LayerNorm(hidden)
+        self.recurrent_gate = nn.Parameter(torch.zeros(hidden))
+        self.scalar_gate = nn.Parameter(torch.tensor(0.5))
+        self.lm_head = nn.Linear(hidden, vocab, bias=False)
+        if tie_weights:
+            self.lm_head.weight = self.embed_tokens.weight
+
+    def get_input_embeddings(self) -> nn.Module:
+        return self.embed_tokens
+
+    def get_output_embeddings(self) -> nn.Module:
+        return self.lm_head
+
+    def forward(self, input_ids: torch.Tensor):
+        h = self.embed_tokens(input_ids)
+        h = h + self.down_proj(torch.relu(self.gate_proj(self.q_proj(self.norm(h)))))
+        h = h + self.recurrent_gate * self.scalar_gate
+        return type("Out", (), {"logits": self.lm_head(h)})()
+
+
+@pytest.mark.parametrize("tie_weights", [True, False])
+def test_muon_parameter_routing_handles_tied_embeddings_and_scalars(tie_weights: bool) -> None:
+    model = _TinyHybridTestLM(tie_weights=tie_weights)
+    muon_params, adamw_params = partition_muon_adamw_parameters(model)
+
+    muon_ids = {id(p) for p in muon_params}
+    adamw_ids = {id(p) for p in adamw_params}
+
+    assert muon_ids.isdisjoint(adamw_ids)
+    expected_hidden = {
+        id(model.q_proj.weight),
+        id(model.gate_proj.weight),
+        id(model.down_proj.weight),
+    }
+    assert muon_ids == expected_hidden
+
+    expected_adamw = {
+        id(model.embed_tokens.weight),
+        id(model.lm_head.weight),
+        id(model.gate_proj.bias),
+        id(model.norm.weight),
+        id(model.norm.bias),
+        id(model.recurrent_gate),
+        id(model.scalar_gate),
+    }
+    assert adamw_ids == expected_adamw
+
+    optimizer = create_optimizer(model.parameters(), OptimizerConfig(name="muon"), model=model)
+    assert isinstance(optimizer, HybridMuonAdamW)
+    assert Muon is HybridMuonAdamW
+    all_opt_ids = [id(p) for g in optimizer.param_groups for p in g["params"]]
+    assert len(all_opt_ids) == len(set(all_opt_ids))
+    assert {id(p) for p in optimizer.param_groups[0]["params"]} == expected_hidden
+    assert optimizer.param_groups[0]["use_muon"] is True
+    assert {id(p) for p in optimizer.param_groups[1]["params"]} == expected_adamw
+    assert optimizer.param_groups[1]["use_muon"] is False
+
+
+@pytest.mark.parametrize("shape", [(8, 16), (16, 8), (12, 12)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_newton_schulz_5_orthogonality_and_transpose_symmetry(
+    shape: tuple[int, int], dtype: torch.dtype
+) -> None:
+    torch.manual_seed(13)
+    # Create ill-conditioned matrix (dominant singular value + decaying tail).
+    u, _ = torch.linalg.qr(torch.randn(shape[0], shape[0]))
+    v, _ = torch.linalg.qr(torch.randn(shape[1], shape[1]))
+    k = min(shape)
+    diag = torch.zeros(shape)
+    for i in range(k):
+        diag[i, i] = 10.0 * (0.5 ** i)
+    mat = u @ diag @ v.T
+
+    orth = newton_schulz_5(mat, steps=5, compute_dtype=dtype).float()
+    assert orth.shape == shape
+    assert torch.isfinite(orth).all()
+
+    gram = orth @ orth.T if shape[0] <= shape[1] else orth.T @ orth
+    sv = torch.linalg.svdvals(orth)
+    assert sv.max().item() / sv.min().item() < 2.0
+    off_diag = gram - torch.diag(torch.diag(gram))
+    assert off_diag.norm().item() < 0.25 * torch.diag(gram).norm().item()
+
+    # Transpose symmetry: NS(G^T) == NS(G)^T
+    orth_t = newton_schulz_5(mat.T, steps=5, compute_dtype=dtype).float()
+    torch.testing.assert_close(orth_t, orth.T, atol=1e-4, rtol=1e-4)
+
+    # Zero input stays finite zero.
+    zero_orth = newton_schulz_5(torch.zeros(shape), steps=5, compute_dtype=dtype)
+    assert torch.isfinite(zero_orth).all()
+    assert torch.count_nonzero(zero_orth) == 0
+
+
+def test_muon_match_rms_adamw_and_cautious_weight_decay() -> None:
+    p_small = nn.Parameter(torch.ones(4, 8))
+    p_large = nn.Parameter(torch.ones(4, 32))
+    torch.manual_seed(0)
+    g_small = torch.randn_like(p_small)
+    g_large = torch.randn_like(p_large)
+    p_small.grad = g_small.clone()
+    p_large.grad = g_large.clone()
+
+    opt = HybridMuonAdamW(
+        [("layer1.weight", p_small), ("layer2.weight", p_large)],
+        lr=1e-2,
+        weight_decay=0.0,
+        rms_scale=0.2,
+        adjust_lr="match_rms_adamw",
+        ns_dtype="float32",
+    )
+    opt.step()
+
+    delta_small = (1.0 - p_small.detach()).norm().item() / (4 * 8) ** 0.5
+    delta_large = (1.0 - p_large.detach()).norm().item() / (4 * 32) ** 0.5
+    # With match_rms_adamw, RMS update magnitude scales as 0.2 * sqrt(max(A, B)) / sqrt(max(A, B)) == 0.2 * lr.
+    assert delta_small == pytest.approx(delta_large, rel=0.25)
+
+    # Cautious weight decay only decays weights aligned with update direction.
+    w = nn.Parameter(torch.tensor([[2.0, -2.0], [2.0, -2.0]]))
+    w_std = nn.Parameter(w.detach().clone())
+    grad = torch.tensor([[1.0, 1.0], [-1.0, -1.0]])
+    w.grad = grad.clone()
+    w_std.grad = grad.clone()
+    opt_cwd = HybridMuonAdamW(
+        [("w.weight", w)],
+        lr=0.1,
+        weight_decay=0.5,
+        cautious_weight_decay=True,
+        adjust_lr="none",
+        ns_dtype="float32",
+    )
+    opt_std = HybridMuonAdamW(
+        [("w.weight", w_std)],
+        lr=0.1,
+        weight_decay=0.5,
+        cautious_weight_decay=False,
+        adjust_lr="none",
+        ns_dtype="float32",
+    )
+    opt_cwd.step()
+    opt_std.step()
+    assert not torch.allclose(w.detach(), w_std.detach())
+
+
+def test_hybrid_muon_state_dict_resume_parity_with_grad_clipping() -> None:
+    torch.manual_seed(99)
+    base_model = _TinyHybridTestLM(vocab=24, hidden=8, tie_weights=True)
+    model_full = deepcopy(base_model)
+    model_split = deepcopy(base_model)
+
+    opt_full = create_optimizer(
+        model_full, OptimizerConfig(name="muon", learning_rate=1e-2, muon_ns_dtype="float32")
+    )
+    opt_split = create_optimizer(
+        model_split, OptimizerConfig(name="muon", learning_rate=1e-2, muon_ns_dtype="float32")
+    )
+
+    batches = [torch.randint(0, 24, (2, 6)) for _ in range(6)]
+    for step_idx, x in enumerate(batches):
+        out_f = model_full(x).logits
+        loss_f = out_f.pow(2).mean()
+        opt_full.zero_grad()
+        loss_f.backward()
+        torch.nn.utils.clip_grad_norm_(model_full.parameters(), 1.0)
+        opt_full.step()
+
+        if step_idx < 3:
+            out_s = model_split(x).logits
+            loss_s = out_s.pow(2).mean()
+            opt_split.zero_grad()
+            loss_s.backward()
+            torch.nn.utils.clip_grad_norm_(model_split.parameters(), 1.0)
+            opt_split.step()
+
+    saved_model = deepcopy(model_split.state_dict())
+    saved_opt = deepcopy(opt_split.state_dict())
+
+    model_resumed = deepcopy(base_model)
+    model_resumed.load_state_dict(saved_model)
+    opt_resumed = create_optimizer(
+        model_resumed, OptimizerConfig(name="muon", learning_rate=1e-2, muon_ns_dtype="float32")
+    )
+    opt_resumed.load_state_dict(saved_opt)
+
+    for x in batches[3:]:
+        out_r = model_resumed(x).logits
+        loss_r = out_r.pow(2).mean()
+        opt_resumed.zero_grad()
+        loss_r.backward()
+        torch.nn.utils.clip_grad_norm_(model_resumed.parameters(), 1.0)
+        opt_resumed.step()
+
+    for p_full, p_res in zip(model_full.parameters(), model_resumed.parameters()):
+        torch.testing.assert_close(p_res, p_full, atol=1e-6, rtol=1e-6)
+
+
+def test_trainlm_trainer_muon_convergence_and_async_checkpoint_resume(tmp_path: Path) -> None:
+    from trainlm import TrainLMTrainer, TrainLMTrainingArguments
+
+    torch.manual_seed(7)
+    base_model = _TinyHybridTestLM(vocab=16, hidden=8, tie_weights=True)
+    seq = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=torch.long)
+    dataset = [{"input_ids": seq.squeeze(0).clone(), "labels": seq.squeeze(0).clone()} for _ in range(4)]
+
+    run_dir = tmp_path / "muon_run"
+    trainer1 = TrainLMTrainer(
+        model=deepcopy(base_model),
+        train_dataset=dataset,
+        args=TrainLMTrainingArguments(
+            output_dir=str(run_dir),
+            accelerator="cpu",
+            optim="muon",
+            muon_ns_dtype="float32",
+            learning_rate=5e-3,
+            lr_scheduler_type="wso",
+            warmup_steps=2,
+            per_device_train_batch_size=2,
+            sequence_length=8,
+            max_steps=8,
+            save_strategy="steps",
+            save_steps=4,
+            async_checkpoint=True,
+            logging_steps=1,
+            report_to="jsonl",
+            seed=7,
+        ),
+    )
+    state1 = trainer1.train()
+    assert state1.step == 8
+    assert state1.loss is not None
+    assert state1.loss < 1.5
+
+    # Verify resuming from async checkpoint-4 advances cleanly to step 8.
+    trainer2 = TrainLMTrainer(
+        model=deepcopy(base_model),
+        train_dataset=dataset,
+        args=TrainLMTrainingArguments(
+            output_dir=str(run_dir),
+            accelerator="cpu",
+            optim="muon",
+            muon_ns_dtype="float32",
+            learning_rate=5e-3,
+            lr_scheduler_type="wso",
+            warmup_steps=2,
+            per_device_train_batch_size=2,
+            sequence_length=8,
+            max_steps=8,
+            save_strategy="no",
+            seed=7,
+        ),
+    )
+    state2 = trainer2.train(resume_from_checkpoint=run_dir / "checkpoint-4")
+    assert state2.step == 8
+    for p1, p2 in zip(trainer1.model.parameters(), trainer2.model.parameters()):
+        torch.testing.assert_close(p2, p1, atol=1e-5, rtol=1e-5)

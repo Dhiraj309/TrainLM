@@ -192,3 +192,185 @@ def test_trainlm_trainer_builds_wsd_scheduler_with_derived_horizon_tokens(tmp_pa
     assert isinstance(trainer.scheduler, TokenWSD)
     assert trainer.scheduler.horizon_tokens == 5 * 2 * 8
     assert trainer.scheduler.warmup_tokens == int((5 * 2 * 8) * (1 / 5))
+
+
+def test_wso_warmup_and_indefinite_plateau():
+    from trainlm.training import TokenWSO
+
+    param = torch.nn.Parameter(torch.ones(()))
+    optimizer = SGD([param], lr=0.1)
+    scheduler = SchedulerFactory.create(
+        optimizer,
+        SchedulerConfig(
+            name="wso",
+            warmup_steps=4,
+            horizon_tokens=100,
+            warmup_fraction=0.1,
+        ),
+    )
+    assert isinstance(scheduler, TokenWSO)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(0.0)
+    scheduler.step_tokens(5)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(0.05)
+    scheduler.step_tokens(10)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(0.1)
+    # Plateau remains flat indefinitely past horizon_tokens.
+    scheduler.step_tokens(500)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(0.1)
+
+    # Pure step-based WSO mode without horizon_tokens.
+    param_step = torch.nn.Parameter(torch.ones(()))
+    opt_step = SGD([param_step], lr=0.2)
+    sched_step = SchedulerFactory.create(
+        opt_step,
+        SchedulerConfig(name="wso", warmup_steps=2),
+    )
+    assert opt_step.param_groups[0]["lr"] == pytest.approx(0.0)
+    sched_step.step()
+    assert opt_step.param_groups[0]["lr"] == pytest.approx(0.1)
+    sched_step.step()
+    assert opt_step.param_groups[0]["lr"] == pytest.approx(0.2)
+    for _ in range(10):
+        sched_step.step()
+    assert opt_step.param_groups[0]["lr"] == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize("decay_style", ["linear", "cosine", "1-sqrt"])
+def test_wsd_decay_styles_and_decay_ratio(decay_style: str):
+    import math
+
+    param = torch.nn.Parameter(torch.ones(()))
+    optimizer = SGD([param], lr=0.1)
+    scheduler = SchedulerFactory.create(
+        optimizer,
+        SchedulerConfig(
+            name="wsd",
+            horizon_tokens=100,
+            warmup_fraction=0.1,
+            decay_ratio=0.4,
+            min_lr_ratio=0.2,
+            decay_style=decay_style,
+        ),
+    )
+    assert isinstance(scheduler, TokenWSD)
+    assert scheduler.warmup_tokens == 10
+    assert scheduler.stable_end_tokens == 60
+
+    scheduler.step_tokens(10)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(0.1)
+    scheduler.step_tokens(60)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(0.1)
+
+    # Midpoint of decay (progress = 0.5 at tokens = 80).
+    scheduler.step_tokens(80)
+    if decay_style == "linear":
+        expected_mid = 0.2 + (1.0 - 0.5) * 0.8
+    elif decay_style == "cosine":
+        expected_mid = 0.2 + 0.5 * (1.0 + math.cos(math.pi * 0.5)) * 0.8
+    else:
+        expected_mid = 0.2 + (1.0 - math.sqrt(0.5)) * 0.8
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(0.1 * expected_mid)
+
+    # End of horizon hits exact min_lr_ratio * base_lr.
+    scheduler.step_tokens(100)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(0.02)
+
+
+def test_step_wsd_and_wso_to_wsd_checkpoint_transition(tmp_path):
+    from trainlm import TrainLMTrainer, TrainLMTrainingArguments
+    from trainlm.training import StepWSD, TokenWSO
+
+    # Direct scheduler-level WSO -> WSD transition.
+    p1 = torch.nn.Parameter(torch.ones(()))
+    opt1 = SGD([p1], lr=0.1)
+    wso = TokenWSO(opt1, warmup_tokens=20)
+    wso.step_tokens(50)
+    assert opt1.param_groups[0]["lr"] == pytest.approx(0.1)
+    wso_state = wso.state_dict()
+
+    p2 = torch.nn.Parameter(torch.ones(()))
+    opt2 = SGD([p2], lr=0.1)
+    wsd = TokenWSD(opt2, horizon_tokens=100, min_lr_ratio=0.1, decay_style="cosine")
+    wsd.load_wso_state_dict(wso_state, decay_tokens=50)
+    assert wsd.last_tokens == 50
+    assert wsd.stable_end_tokens == 50
+    assert wsd.horizon_tokens == 100
+    assert opt2.param_groups[0]["lr"] == pytest.approx(0.1)
+    wsd.step_tokens(100)
+    assert opt2.param_groups[0]["lr"] == pytest.approx(0.01)
+
+    # StepWSD sanity.
+    ps = torch.nn.Parameter(torch.ones(()))
+    opts = SGD([ps], lr=0.2)
+    step_wsd = SchedulerFactory.create(
+        opts,
+        SchedulerConfig(
+            name="wsd",
+            horizon_steps=10,
+            warmup_steps=2,
+            decay_steps=4,
+            min_lr_ratio=0.1,
+            decay_style="1-sqrt",
+        ),
+    )
+    assert isinstance(step_wsd, StepWSD)
+    for _ in range(6):
+        step_wsd.step()
+    assert opts.param_groups[0]["lr"] == pytest.approx(0.2)
+    for _ in range(4):
+        step_wsd.step()
+    assert opts.param_groups[0]["lr"] == pytest.approx(0.02)
+
+    # End-to-end TrainLMTrainer checkpoint transition from WSO -> WSD decay.
+    from transformers import GPT2Config, GPT2LMHeadModel
+
+    model = GPT2LMHeadModel(
+        GPT2Config(vocab_size=32, n_positions=16, n_embd=8, n_layer=1, n_head=2)
+    )
+    dataset = [{"input_ids": torch.arange(8, dtype=torch.long)} for _ in range(4)]
+
+    trainer_wso = TrainLMTrainer(
+        model=model,
+        train_dataset=dataset,
+        args=TrainLMTrainingArguments(
+            output_dir=str(tmp_path),
+            accelerator="cpu",
+            per_device_train_batch_size=2,
+            sequence_length=8,
+            max_steps=3,
+            warmup_steps=1,
+            learning_rate=1e-3,
+            lr_scheduler_type="wso",
+            save_strategy="steps",
+            save_steps=3,
+            report_to="none",
+        ),
+    )
+    trainer_wso.train()
+    ckpt_dir = tmp_path / "checkpoint-3"
+    assert (ckpt_dir / "trainer_state.pt").is_file()
+
+    trainer_wsd = TrainLMTrainer(
+        model=GPT2LMHeadModel(
+            GPT2Config(vocab_size=32, n_positions=16, n_embd=8, n_layer=1, n_head=2)
+        ),
+        train_dataset=dataset,
+        args=TrainLMTrainingArguments(
+            output_dir=str(tmp_path),
+            accelerator="cpu",
+            per_device_train_batch_size=2,
+            sequence_length=8,
+            max_steps=6,
+            warmup_steps=1,
+            learning_rate=1e-3,
+            lr_scheduler_type="wsd",
+            wsd_decay_steps=3,
+            wsd_decay_style="cosine",
+            min_lr_ratio=0.1,
+            save_strategy="no",
+            report_to="none",
+        ),
+    )
+    state_wsd = trainer_wsd.train(resume_from_checkpoint=ckpt_dir)
+    assert state_wsd.step == 6
+    assert state_wsd.learning_rate == pytest.approx(1e-4)
