@@ -220,7 +220,7 @@ class TrainLMPretrainingConfig:
     local_files_only: bool = False
     model_config_overrides: Mapping[str, Any] | None = None
     save_total_limit: int | None = None
-    lr_scheduler_type: Literal["constant", "linear", "cosine", "wsd"] = "cosine"
+    lr_scheduler_type: Literal["constant", "linear", "cosine", "wsd", "wso"] = "cosine"
     warmup_steps: int | None = None
     warmup_ratio: float | None = None
     save_steps: int | None = None
@@ -553,10 +553,10 @@ class TrainLMPretrainingConfig:
                 or self.learning_rate <= 0):
             raise ValueError("learning_rate must be finite and positive.")
         if not isinstance(self.lr_scheduler_type, str) or self.lr_scheduler_type not in {
-            "constant", "linear", "cosine", "wsd"
+            "constant", "linear", "cosine", "wsd", "wso"
         }:
             raise ValueError(
-                "lr_scheduler_type must be 'constant', 'linear', 'cosine', or 'wsd'."
+                "lr_scheduler_type must be 'constant', 'linear', 'cosine', 'wsd', or 'wso'."
             )
         if self.warmup_steps is not None and (
             isinstance(self.warmup_steps, bool)

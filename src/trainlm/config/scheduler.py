@@ -29,6 +29,7 @@ class SchedulerConfig:
         "linear",
         "cosine",
         "wsd",
+        "wso",
     ] = "cosine"
 
     warmup_steps: int = 0
@@ -43,10 +44,16 @@ class SchedulerConfig:
 
     stable_fraction: float = 1.0
 
+    decay_steps: int | None = None
+
+    decay_ratio: float | None = None
+
+    decay_style: Literal["linear", "cosine", "1-sqrt"] = "linear"
+
     def __post_init__(self) -> None:
-        if self.name not in {"constant", "linear", "cosine", "wsd"}:
+        if self.name not in {"constant", "linear", "cosine", "wsd", "wso"}:
             raise ValueError(f"Unsupported scheduler: {self.name}")
-        for name in ("warmup_steps", "horizon_steps"):
+        for name in ("warmup_steps", "horizon_steps", "decay_steps"):
             value = getattr(self, name)
             if value is not None and (
                 isinstance(value, bool) or not isinstance(value, int) or value < 0
@@ -67,7 +74,24 @@ class SchedulerConfig:
             value = getattr(self, name)
             if not isinstance(value, (int, float)) or not 0 <= value <= 1:
                 raise ValueError(f"{name} must be between 0 and 1.")
+        if self.decay_ratio is not None and (
+            isinstance(self.decay_ratio, bool)
+            or not isinstance(self.decay_ratio, (int, float))
+            or not 0 <= self.decay_ratio <= 1
+        ):
+            raise ValueError("decay_ratio must be between 0 and 1.")
+        if self.decay_style not in {"linear", "cosine", "1-sqrt"}:
+            raise ValueError(f"Unsupported decay_style: {self.decay_style}")
         if self.warmup_fraction + self.stable_fraction > 1:
             raise ValueError("warmup_fraction + stable_fraction must be <= 1.")
-        if self.name == "wsd" and self.horizon_tokens is None:
-            raise ValueError("WSD requires horizon_tokens.")
+        if (
+            self.decay_ratio is not None
+            and self.warmup_fraction + self.decay_ratio > 1
+        ):
+            raise ValueError("warmup_fraction + decay_ratio must be <= 1.")
+        if (
+            self.name == "wsd"
+            and self.horizon_tokens is None
+            and self.horizon_steps is None
+        ):
+            raise ValueError("WSD requires horizon_tokens or horizon_steps.")
