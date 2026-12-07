@@ -243,10 +243,14 @@ def test_chunked_logit_soft_cap_matches_full_logits_and_bounds_projection(
     class _DummyModel(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
+            self.embedding = torch.nn.Embedding(11, 4)
             self.proj = torch.nn.Linear(4, 11)
             with torch.no_grad():
                 self.proj.weight.copy_(weight.detach())
                 self.proj.bias.copy_(bias.detach())
+
+        def get_input_embeddings(self):
+            return self.embedding
 
         def get_output_embeddings(self):
             return self.proj
