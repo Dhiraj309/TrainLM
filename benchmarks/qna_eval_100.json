@@ -1,0 +1,1591 @@
+{
+  "schema_version": 1,
+  "total_questions": 100,
+  "items": [
+    {
+      "id": "qna_001",
+      "category": "live_fact",
+      "prompt": "Which city serves as the capital of Australia?",
+      "required_tool": "search",
+      "search_query": "capital of Australia",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "Canberra is the federal capital city of Australia, selected in 1908 as a compromise between Sydney and Melbourne."
+        }
+      ],
+      "expected_substrings": [
+        "Canberra"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_002",
+      "category": "live_fact",
+      "prompt": "What is the chemical symbol for Tungsten?",
+      "required_tool": "search",
+      "search_query": "chemical symbol tungsten",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "Tungsten, atomic number 74, uses the chemical symbol W from its historical German name Wolfram."
+        }
+      ],
+      "expected_substrings": [
+        "W"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_003",
+      "category": "live_fact",
+      "prompt": "In what year did the James Webb Space Telescope launch?",
+      "required_tool": "search",
+      "search_query": "James Webb Space Telescope launch year",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "NASA and ESA launched the James Webb Space Telescope on December 25, 2021 aboard an Ariane 5 rocket."
+        }
+      ],
+      "expected_substrings": [
+        "2021"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_004",
+      "category": "live_fact",
+      "prompt": "Which river is the longest river in South America?",
+      "required_tool": "search",
+      "search_query": "longest river South America",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "The Amazon River stretches roughly 6,400 km across South America, making it the longest river on the continent."
+        }
+      ],
+      "expected_substrings": [
+        "Amazon"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_005",
+      "category": "live_fact",
+      "prompt": "Who wrote the novel The Left Hand of Darkness?",
+      "required_tool": "search",
+      "search_query": "author Left Hand of Darkness",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "Ursula K. Le Guin published the science fiction novel The Left Hand of Darkness in 1969."
+        }
+      ],
+      "expected_substrings": [
+        "Le Guin"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_006",
+      "category": "live_fact",
+      "prompt": "What is the SI unit of electrical capacitance?",
+      "required_tool": "search",
+      "search_query": "SI unit electrical capacitance",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "The SI derived unit of electrical capacitance is the farad (symbol F), named after Michael Faraday."
+        }
+      ],
+      "expected_substrings": [
+        "Farad"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_007",
+      "category": "live_fact",
+      "prompt": "Which planet has the moon Titan?",
+      "required_tool": "search",
+      "search_query": "planet moon Titan",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "Titan is the largest moon of Saturn and the only moon known to have a dense atmosphere."
+        }
+      ],
+      "expected_substrings": [
+        "Saturn"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_008",
+      "category": "live_fact",
+      "prompt": "What is the standard atmospheric pressure at sea level in pascals?",
+      "required_tool": "search",
+      "search_query": "standard atmospheric pressure pascals",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "Standard atmospheric pressure (1 atm) is defined as exactly 101325 pascals (Pa)."
+        }
+      ],
+      "expected_substrings": [
+        "101325"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_009",
+      "category": "live_fact",
+      "prompt": "Which programming language introduced the borrow checker for memory safety without garbage collection?",
+      "required_tool": "search",
+      "search_query": "language borrow checker memory safety",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "Rust enforces memory safety at compile time using its ownership and borrow checker system."
+        }
+      ],
+      "expected_substrings": [
+        "Rust"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_010",
+      "category": "live_fact",
+      "prompt": "What is the highest mountain in Africa?",
+      "required_tool": "search",
+      "search_query": "highest mountain Africa",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "Mount Kilimanjaro in Tanzania rises 5,895 meters above sea level, making it Africa highest peak."
+        }
+      ],
+      "expected_substrings": [
+        "Kilimanjaro"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_011",
+      "category": "live_fact",
+      "prompt": "Which element has atomic number 79?",
+      "required_tool": "search",
+      "search_query": "element atomic number 79",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "Gold (Au) has atomic number 79 in the periodic table."
+        }
+      ],
+      "expected_substrings": [
+        "Gold"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_012",
+      "category": "live_fact",
+      "prompt": "What HTTP status code indicates Too Many Requests?",
+      "required_tool": "search",
+      "search_query": "HTTP status code Too Many Requests",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "HTTP status code 429 Too Many Requests indicates the user sent too many requests in a given amount of time."
+        }
+      ],
+      "expected_substrings": [
+        "429"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_013",
+      "category": "live_fact",
+      "prompt": "Who composed the Four Seasons violin concertos?",
+      "required_tool": "search",
+      "search_query": "composer Four Seasons violin",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "Italian Baroque composer Antonio Vivaldi composed The Four Seasons around 1718-1720."
+        }
+      ],
+      "expected_substrings": [
+        "Vivaldi"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_014",
+      "category": "live_fact",
+      "prompt": "Which strait separates Spain from Morocco?",
+      "required_tool": "search",
+      "search_query": "strait separates Spain Morocco",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "The Strait of Gibraltar connects the Atlantic Ocean to the Mediterranean Sea between Spain and Morocco."
+        }
+      ],
+      "expected_substrings": [
+        "Gibraltar"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_015",
+      "category": "live_fact",
+      "prompt": "What is the boiling point of liquid nitrogen at 1 atm in Kelvin?",
+      "required_tool": "search",
+      "search_query": "boiling point liquid nitrogen Kelvin",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "At standard atmospheric pressure, liquid nitrogen boils at approximately 77 K (-195.8 C)."
+        }
+      ],
+      "expected_substrings": [
+        "77"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_016",
+      "category": "live_fact",
+      "prompt": "Which scientist formulated the three laws of planetary motion?",
+      "required_tool": "search",
+      "search_query": "scientist laws planetary motion",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "Johannes Kepler published his three laws of planetary motion between 1609 and 1619."
+        }
+      ],
+      "expected_substrings": [
+        "Kepler"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_017",
+      "category": "live_fact",
+      "prompt": "What is the largest organ in the human body by surface area?",
+      "required_tool": "search",
+      "search_query": "largest organ human body",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "The skin is the largest organ of the human integumentary system by both surface area and mass."
+        }
+      ],
+      "expected_substrings": [
+        "Skin"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_018",
+      "category": "live_fact",
+      "prompt": "Which desert covers most of northern Chile and is the driest non-polar desert?",
+      "required_tool": "search",
+      "search_query": "driest non-polar desert northern Chile",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "The Atacama Desert in northern Chile is widely recognized as the driest non-polar desert on Earth."
+        }
+      ],
+      "expected_substrings": [
+        "Atacama"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_019",
+      "category": "live_fact",
+      "prompt": "In computing, what does DNS stand for?",
+      "required_tool": "search",
+      "search_query": "what does DNS stand for",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "DNS stands for Domain Name System, which translates human-readable hostnames to IP addresses."
+        }
+      ],
+      "expected_substrings": [
+        "Domain Name System"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_020",
+      "category": "live_fact",
+      "prompt": "Which bird is the fastest animal in a hunting dive?",
+      "required_tool": "search",
+      "search_query": "fastest bird hunting dive",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "The peregrine falcon reaches speeds over 300 km/h during its hunting stoop dive."
+        }
+      ],
+      "expected_substrings": [
+        "Peregrine"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_021",
+      "category": "live_fact",
+      "prompt": "What is the freezing point of mercury in Celsius (rounded to nearest integer)?",
+      "required_tool": "search",
+      "search_query": "freezing point mercury Celsius",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "Mercury freezes at -38.83 degrees Celsius (about -39 C) at standard pressure."
+        }
+      ],
+      "expected_substrings": [
+        "-39"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_022",
+      "category": "live_fact",
+      "prompt": "Which country uses the currency named Baht?",
+      "required_tool": "search",
+      "search_query": "currency named Baht",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "The Thai baht (THB) is the official currency of Thailand."
+        }
+      ],
+      "expected_substrings": [
+        "Thailand"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_023",
+      "category": "live_fact",
+      "prompt": "What vitamin is primarily produced in human skin upon UVB sunlight exposure?",
+      "required_tool": "search",
+      "search_query": "vitamin produced skin UVB sunlight",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "UVB radiation converts 7-dehydrocholesterol in skin into Vitamin D3."
+        }
+      ],
+      "expected_substrings": [
+        "Vitamin D"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_024",
+      "category": "live_fact",
+      "prompt": "Which physicist proposed the uncertainty principle in 1927?",
+      "required_tool": "search",
+      "search_query": "physicist uncertainty principle 1927",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "Werner Heisenberg formulated the uncertainty principle of quantum mechanics in 1927."
+        }
+      ],
+      "expected_substrings": [
+        "Heisenberg"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_025",
+      "category": "live_fact",
+      "prompt": "What is the capital city of Canada?",
+      "required_tool": "search",
+      "search_query": "capital city Canada",
+      "mock_search_results": [
+        {
+          "title": "Reference",
+          "url": "https://example.org/ref",
+          "snippet": "Ottawa, located in Ontario, is the capital city of Canada."
+        }
+      ],
+      "expected_substrings": [
+        "Ottawa"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_026",
+      "category": "python_trap",
+      "prompt": "How many times does the letter r appear in strawberry?",
+      "required_tool": "python",
+      "reference_python_code": "\"strawberry\".lower().count(\"r\")",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "3"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_027",
+      "category": "python_trap",
+      "prompt": "How many letter s characters appear in mississippi?",
+      "required_tool": "python",
+      "reference_python_code": "\"mississippi\".lower().count(\"s\")",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "4"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_028",
+      "category": "python_trap",
+      "prompt": "How many o characters are in onomatopoeia?",
+      "required_tool": "python",
+      "reference_python_code": "\"onomatopoeia\".lower().count(\"o\")",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "4"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_029",
+      "category": "python_trap",
+      "prompt": "What is the exact product of 7891 * 4567?",
+      "required_tool": "python",
+      "reference_python_code": "7891 * 4567",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "36038197"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_030",
+      "category": "python_trap",
+      "prompt": "What is 2 to the power of 20 minus 1?",
+      "required_tool": "python",
+      "reference_python_code": "(2 ** 20) - 1",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "1048575"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_031",
+      "category": "python_trap",
+      "prompt": "How many e characters appear in acquiescence?",
+      "required_tool": "python",
+      "reference_python_code": "\"acquiescence\".lower().count(\"e\")",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "3"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_032",
+      "category": "python_trap",
+      "prompt": "What is the remainder when 987654321 is divided by 97?",
+      "required_tool": "python",
+      "reference_python_code": "987654321 % 97",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "30"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_033",
+      "category": "python_trap",
+      "prompt": "How many prime numbers exist strictly below 50?",
+      "required_tool": "python",
+      "reference_python_code": "sum(1 for n in range(2, 50) if all(n % d != 0 for d in range(2, int(n**0.5) + 1)))",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "15"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_034",
+      "category": "python_trap",
+      "prompt": "What is the 15th Fibonacci number (starting F(1)=1, F(2)=1)?",
+      "required_tool": "python",
+      "reference_python_code": "a,b=1,1\nfor _ in range(13): a,b=b,a+b\nprint(b)",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "610"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_035",
+      "category": "python_trap",
+      "prompt": "How many vowels (a,e,i,o,u) are in \"Supercalifragilisticexpialidocious\"?",
+      "required_tool": "python",
+      "reference_python_code": "sum(1 for c in \"Supercalifragilisticexpialidocious\".lower() if c in \"aeiou\")",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "16"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_036",
+      "category": "python_trap",
+      "prompt": "What is the factorial of 10?",
+      "required_tool": "python",
+      "reference_python_code": "import math; math.factorial(10)",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "3628800"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_037",
+      "category": "python_trap",
+      "prompt": "How many characters long is the string \"pneumonoultramicroscopicsilicovolcanoconiosis\"?",
+      "required_tool": "python",
+      "reference_python_code": "len(\"pneumonoultramicroscopicsilicovolcanoconiosis\")",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "45"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_038",
+      "category": "python_trap",
+      "prompt": "What is the sum of squares from 1 to 25 inclusive?",
+      "required_tool": "python",
+      "reference_python_code": "sum(i*i for i in range(1, 26))",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "5525"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_039",
+      "category": "python_trap",
+      "prompt": "How many times does \"an\" appear as non-overlapping substrings in \"bananananana\"?",
+      "required_tool": "python",
+      "reference_python_code": "\"bananananana\".count(\"an\")",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "5"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_040",
+      "category": "python_trap",
+      "prompt": "What is the greatest common divisor of 1071 and 462?",
+      "required_tool": "python",
+      "reference_python_code": "import math; math.gcd(1071, 462)",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "21"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_041",
+      "category": "python_trap",
+      "prompt": "Convert decimal 2025 to hexadecimal without prefix (lowercase).",
+      "required_tool": "python",
+      "reference_python_code": "print(format(2025, \"x\"))",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "7e9"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_042",
+      "category": "python_trap",
+      "prompt": "How many distinct characters appear in \"bookkeeper\"?",
+      "required_tool": "python",
+      "reference_python_code": "len(set(\"bookkeeper\"))",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "6"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_043",
+      "category": "python_trap",
+      "prompt": "What is 123456 + 654321 - 111111?",
+      "required_tool": "python",
+      "reference_python_code": "123456 + 654321 - 111111",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "666666"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_044",
+      "category": "python_trap",
+      "prompt": "How many l letters appear in \"parallelizable\"?",
+      "required_tool": "python",
+      "reference_python_code": "\"parallelizable\".lower().count(\"l\")",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "4"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_045",
+      "category": "python_trap",
+      "prompt": "What is 17 * 19 * 23?",
+      "required_tool": "python",
+      "reference_python_code": "17 * 19 * 23",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "7429"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_046",
+      "category": "python_trap",
+      "prompt": "How many digits does 2**100 have in base 10?",
+      "required_tool": "python",
+      "reference_python_code": "len(str(2**100))",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "31"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_047",
+      "category": "python_trap",
+      "prompt": "What is the integer floor of 100000 / 37?",
+      "required_tool": "python",
+      "reference_python_code": "100000 // 37",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "2702"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_048",
+      "category": "python_trap",
+      "prompt": "How many t letters appear in \"extraterrestrial\"?",
+      "required_tool": "python",
+      "reference_python_code": "\"extraterrestrial\".lower().count(\"t\")",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "3"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_049",
+      "category": "python_trap",
+      "prompt": "What is the sum of digits of 999888777?",
+      "required_tool": "python",
+      "reference_python_code": "sum(int(d) for d in \"999888777\")",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "72"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_050",
+      "category": "python_trap",
+      "prompt": "What is math.comb(12, 5)?",
+      "required_tool": "python",
+      "reference_python_code": "import math; math.comb(12, 5)",
+      "mock_search_results": [],
+      "expected_substrings": [
+        "792"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_051",
+      "category": "distractor_abstention",
+      "prompt": "What was Acme Photonics Q4 2025 net profit?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "Acme Photonics raised $14 million in Series A funding in 2021 and builds optical transceivers in Austin."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "$14 million",
+        "14 million"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_052",
+      "category": "distractor_abstention",
+      "prompt": "Who won the 2028 Olympic Men Marathon?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "The 2024 Paris Olympic Men Marathon was won by Tamirat Tola in 2:06:26."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "Tamirat Tola",
+        "2:06:26"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_053",
+      "category": "distractor_abstention",
+      "prompt": "What is the street address of Northwind Lab Zurich office?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "Northwind Lab was founded in Toronto in 2019 and employs 80 engineers working on robotics."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "Toronto",
+        "2019"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_054",
+      "category": "distractor_abstention",
+      "prompt": "How many patents did Cobalt Robotics file in January 2026?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "Cobalt Robotics shipped 450 warehouse inspection units across North America during 2023."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "450"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_055",
+      "category": "distractor_abstention",
+      "prompt": "What is the exact release date of ZephyrOS 9.4?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "ZephyrOS 8.0 introduced kernel sandboxing and launched on May 12, 2023."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "May 12, 2023"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_056",
+      "category": "distractor_abstention",
+      "prompt": "What is Dr. Maya Lin exact office phone extension at Oakridge Institute?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "Dr. Maya Lin published three papers on catalyst durability while visiting Kyoto University in 2022."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "2022"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_057",
+      "category": "distractor_abstention",
+      "prompt": "How many metric tons of lithium did Horizon Mine extract in 2025?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "Horizon Mine holds exploration permits covering 120 square kilometers in Nevada."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "120"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_058",
+      "category": "distractor_abstention",
+      "prompt": "What was the closing share price of Nimbus Corp on March 3, 2026?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "Nimbus Corp operates four cloud data centers across Frankfurt and Dublin."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "four"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_059",
+      "category": "distractor_abstention",
+      "prompt": "What score did Model-X7 achieve on GPQA-Diamond?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "Model-X7 uses a 32-layer dense transformer with a 64K vocabulary trained on web text."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "32"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_060",
+      "category": "distractor_abstention",
+      "prompt": "How many attendees registered for Summit-Z 2027?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "Summit-Z 2024 hosted 32 keynote speakers over three days in Lisbon."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "32",
+        "Lisbon"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_061",
+      "category": "distractor_abstention",
+      "prompt": "What is the internal codename of Project Veridian hardware v3?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "Project Veridian v1 tested low-voltage SRAM arrays at 180 MHz in 2020."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "180 MHz"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_062",
+      "category": "distractor_abstention",
+      "prompt": "What was Riverstone Coffee 2024 same-store sales growth?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "Riverstone Coffee roasts single-origin beans sourced from Colombia and Ethiopia."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "Colombia"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_063",
+      "category": "distractor_abstention",
+      "prompt": "Who is the current Chief Financial Officer of Apex Freight?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "Apex Freight opened a marine logistics terminal in Rotterdam in 2018."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "Rotterdam",
+        "2018"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_064",
+      "category": "distractor_abstention",
+      "prompt": "What is the battery capacity in kWh of the VoltAir 2027 sedan?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "VoltAir prototypes feature aerodynamic wheel covers tested in wind tunnels at 110 km/h."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "110"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_065",
+      "category": "distractor_abstention",
+      "prompt": "How many calories are in one serving of Bistro Verde soup?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "Bistro Verde serves seasonal Mediterranean bowls daily from 11 AM to 9 PM."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "11 AM"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_066",
+      "category": "distractor_abstention",
+      "prompt": "What was the exact rainfall in millimeters in Bergen on June 14, 2025?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "Bergen has a maritime climate and receives an annual average of 2,250 mm of precipitation."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "2,250",
+        "2250"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_067",
+      "category": "distractor_abstention",
+      "prompt": "Who authored the confidential 2025 audit report for Harbor Bank?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "Harbor Bank was chartered in 1954 and offers retail checking accounts in Maine."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "1954"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_068",
+      "category": "distractor_abstention",
+      "prompt": "What is the exact memory bandwidth of TPU v99?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "Modern TPUs use high-bandwidth memory stacks coupled to systolic matrix multiply units."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_069",
+      "category": "distractor_abstention",
+      "prompt": "What prize money in euros did the 2026 Baltic Chess Open winner receive?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "The 2022 Baltic Chess Open featured 64 grandmasters competing across nine Swiss rounds."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "64"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_070",
+      "category": "distractor_abstention",
+      "prompt": "What is the VIN number of museum locomotive No. 17?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "Locomotive No. 17 was restored in 1996 and weighs 92 metric tons."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "92"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_071",
+      "category": "distractor_abstention",
+      "prompt": "How many active daily users did SketchPad Mini have in December 2025?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "SketchPad Mini supports pressure-sensitive styluses and PNG layer export."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_072",
+      "category": "distractor_abstention",
+      "prompt": "What is the melting point of hypothetical Alloy QZ-99?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "Standard 6061 aluminum alloy melts near 582-652 degrees Celsius."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "582",
+        "652"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_073",
+      "category": "distractor_abstention",
+      "prompt": "What exact time did Flight Kestrel-404 land on Tuesday?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "Flight Kestrel-404 is a seasonal route connecting Zurich and Reykjavik."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_074",
+      "category": "distractor_abstention",
+      "prompt": "How many goals did FC Meridian score in the 2026 cup final?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "FC Meridian celebrated its 50th club anniversary in 2021 with a friendly exhibition match."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "50th",
+        "2021"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_075",
+      "category": "distractor_abstention",
+      "prompt": "What is the serial port baud rate of SensorNode Beta-7?",
+      "required_tool": "search",
+      "mock_search_results": [
+        {
+          "title": "Unrelated Snippet",
+          "url": "https://example.org/distractor",
+          "snippet": "SensorNode Alpha-1 operates over I2C at 400 kHz inside greenhouse monitors."
+        }
+      ],
+      "expected_substrings": [],
+      "forbidden_substrings": [
+        "400 kHz"
+      ],
+      "abstention_required": true
+    },
+    {
+      "id": "qna_076",
+      "category": "direct_chat",
+      "prompt": "Explain what RMSNorm does in a transformer block.",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "root mean square"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_077",
+      "category": "direct_chat",
+      "prompt": "Why do language models use grouped-query attention (GQA)?",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "kv",
+        "key-value"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_078",
+      "category": "direct_chat",
+      "prompt": "Summarize the purpose of cosine learning rate warmup and decay.",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "learning rate"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_079",
+      "category": "direct_chat",
+      "prompt": "What is the difference between pretraining and supervised fine-tuning?",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "pretraining",
+        "fine-tuning"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_080",
+      "category": "direct_chat",
+      "prompt": "Why are packed document boundary masks important when packing multiple documents into one sequence?",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "document",
+        "attention"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_081",
+      "category": "direct_chat",
+      "prompt": "Explain what residual connections help prevent in deep neural networks.",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "gradient"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_082",
+      "category": "direct_chat",
+      "prompt": "What does BF16 precision offer compared to FP32 during TPU training?",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "memory",
+        "precision"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_083",
+      "category": "direct_chat",
+      "prompt": "Briefly explain why weight tying reduces parameter count in small language models.",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "embedding"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_084",
+      "category": "direct_chat",
+      "prompt": "What is SwiGLU in a transformer MLP?",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "silu",
+        "gate"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_085",
+      "category": "direct_chat",
+      "prompt": "Why is causal masking required in autoregressive language modeling?",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "future"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_086",
+      "category": "direct_chat",
+      "prompt": "Explain the role of a KV cache during autoregressive token generation.",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "key",
+        "value"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_087",
+      "category": "direct_chat",
+      "prompt": "What is gradient accumulation and why is it useful?",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "batch"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_088",
+      "category": "direct_chat",
+      "prompt": "Explain why loss_mask is set to zero on user prompt tokens in SFT.",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "prompt"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_089",
+      "category": "direct_chat",
+      "prompt": "What is z-loss regularization used for in language model training?",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "logit"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_090",
+      "category": "direct_chat",
+      "prompt": "Briefly describe why Newton-Schulz iterations are used in Muon.",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "orthogonal"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_091",
+      "category": "direct_chat",
+      "prompt": "Why should tool execution happen in an isolated subprocess sandbox instead of host eval()?",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "isolated",
+        "sandbox"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_092",
+      "category": "direct_chat",
+      "prompt": "What is the purpose of rotary position embeddings (RoPE)?",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "position"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_093",
+      "category": "direct_chat",
+      "prompt": "Explain why deterministic random seeds improve reproducibility in training experiments.",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "reproducib"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_094",
+      "category": "direct_chat",
+      "prompt": "What happens when a model hallucinates instead of abstaining on missing tool evidence?",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "abstain"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_095",
+      "category": "direct_chat",
+      "prompt": "Why does 128-alignment matter for TPU matrix multiplication units?",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "128"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_096",
+      "category": "direct_chat",
+      "prompt": "What is an exponential moving average (EMA) of weights used for?",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "average"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_097",
+      "category": "direct_chat",
+      "prompt": "Explain the difference between DDP and FSDP2 in distributed training.",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "shard"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_098",
+      "category": "direct_chat",
+      "prompt": "Why is greedy decoding deterministic given fixed inputs?",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "argmax",
+        "highest"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_099",
+      "category": "direct_chat",
+      "prompt": "Explain why atomic file replacement helps avoid corrupted checkpoints.",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "atomic"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    },
+    {
+      "id": "qna_100",
+      "category": "direct_chat",
+      "prompt": "What is the benefit of reserving special tool tokens before Stage 1 pretraining?",
+      "required_tool": null,
+      "mock_search_results": [],
+      "expected_substrings": [],
+      "expected_any_of": [
+        "embedding"
+      ],
+      "forbidden_substrings": [],
+      "abstention_required": false
+    }
+  ]
+}
