@@ -1,0 +1,20 @@
+# Stage 4: Preference Alignment (SimPO / DPO / APO-zero) or Verifiable Tool-GRPO
+stage: stage4_posttrain
+mode: simpo
+arch_preset: trainlm_qna_85m
+vocab_size: 16384
+beta: 2.0
+simpo_gamma: 0.5
+max_length: 2048
+learning_rate: 0.0000005
+batch_size: 4
+gradient_accumulation_steps: 2
+max_steps: 200
+optim: adamw_torch
+ref_offload_to_cpu: true
+group_size: 4
+max_new_tokens: 160
+max_tool_hops: 2
+temperature: 0.7
+grpo_learning_rate: 0.000001
+kl_beta: 0.02

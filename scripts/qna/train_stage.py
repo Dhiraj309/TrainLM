@@ -21,7 +21,11 @@ from scripts.laughlm.common import (
     resolve_loss_rematerialization,
     resolve_save_strategy_and_steps,
 )
-from trainlm.qna.presets import QNA_ARCH_PRESETS, build_qna_model
+from trainlm.qna.presets import (
+    QNA_ARCH_PRESETS,
+    build_qna_model,
+    resolve_preset_vocab_size,
+)
 
 DEFAULT_STAGE_CONFIGS: dict[str, Path] = {
     "stage1": REPO_ROOT / "configs" / "qna" / "stage1_pretrain.yaml",
@@ -48,9 +52,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--config", default=None, help="Path to YAML config under configs/qna/.")
     parser.add_argument("--arch-preset", default=None, choices=QNA_ARCH_PRESETS)
     parser.add_argument("--vocab-size", type=int, default=None)
+    parser.add_argument(
+        "--max-seq-len",
+        "--sequence-length",
+        dest="max_seq_len",
+        type=int,
+        default=None,
+        help="Optional sequence_length / max_position_embeddings override (e.g. 4096 for Stage 2).",
+    )
+    parser.add_argument(
+        "--rope-theta",
+        type=float,
+        default=None,
+        help="Optional RoPE base frequency override (e.g. 500000.0 for Stage 2 4k context extension).",
+    )
     parser.add_argument("--data-dir", default=None, help="Packed binary shard directory.")
     parser.add_argument("--tokenizer-dir", default=None, help="Tokenizer directory.")
-    parser.add_argument("--init-checkpoint", default=None, help="Checkpoint path for Stage 2/3.")
+    parser.add_argument(
+        "--init-from-checkpoint",
+        "--init-checkpoint",
+        dest="init_checkpoint",
+        default=None,
+        help="Weights-only checkpoint path/directory for cross-device or next-stage initialization.",
+    )
     parser.add_argument("--resume", default=None, help="Resume checkpoint directory or 'latest'.")
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--max-steps", type=int, default=None)
@@ -71,6 +95,7 @@ def build_stage_training_arguments(
     no_compile: bool = False,
     max_steps_override: int | None = None,
     max_tokens_override: int | None = None,
+    seq_len_override: int | None = None,
     distributed_strategy_override: str | None = None,
 ) -> Any:
     from trainlm import TrainLMTrainingArguments
@@ -82,7 +107,7 @@ def build_stage_training_arguments(
     chunk_size = resolve_logits_chunk_size(
         int(cfg.get("logits_chunk_size", 2048)), accel_kind=accel_kind
     )
-    seq_len = int(cfg.get("sequence_length", 2048))
+    seq_len = int(seq_len_override if seq_len_override is not None else cfg.get("sequence_length", 2048))
     return TrainLMTrainingArguments(
         output_dir=str(output_dir),
         accelerator="native_tpu" if accel_kind == "tpu" else ("cuda" if accel_kind == "cuda" else "cpu"),
@@ -125,8 +150,18 @@ def main(argv: list[str] | None = None) -> int:
     cfg_path = Path(args.config) if args.config else DEFAULT_STAGE_CONFIGS[args.stage]
     cfg = load_stage_yaml(cfg_path)
     arch_preset = str(args.arch_preset or cfg.get("arch_preset", "trainlm_qna_85m"))
-    vocab_size = int(args.vocab_size or cfg.get("vocab_size", 16384))
-    seq_len = int(cfg.get("sequence_length", 2048))
+    if args.vocab_size is not None:
+        vocab_size = int(args.vocab_size)
+    elif args.arch_preset is not None:
+        vocab_size = resolve_preset_vocab_size(arch_preset)
+    else:
+        vocab_size = int(cfg.get("vocab_size", resolve_preset_vocab_size(arch_preset)))
+    seq_len = int(args.max_seq_len if args.max_seq_len is not None else cfg.get("sequence_length", 2048))
+    rope_theta = (
+        float(args.rope_theta)
+        if args.rope_theta is not None
+        else (float(cfg["rope_theta"]) if cfg.get("rope_theta") is not None else None)
+    )
 
     if not args.dry_run:
         configure_preimport_tpu_compile_cache(args.compile_cache_dir)
@@ -144,8 +179,9 @@ def main(argv: list[str] | None = None) -> int:
                 intermediate_size=128,
                 num_attention_heads=4,
                 num_key_value_heads=2,
-                num_hidden_layers=2 if arch_preset == "trainlm_qna_85m" else 4,
+                num_hidden_layers=4 if arch_preset == "laughlm_micro_44m" else 2,
                 max_position_embeddings=32,
+                rope_theta=rope_theta,
                 use_pallas_recurrent_norm=False,
             )
             t_args = TrainLMTrainingArguments(
@@ -186,6 +222,7 @@ def main(argv: list[str] | None = None) -> int:
         no_compile=args.no_compile,
         max_steps_override=args.max_steps,
         max_tokens_override=args.max_tokens,
+        seq_len_override=seq_len,
         distributed_strategy_override=args.distributed_strategy,
     )
     model = build_qna_model(
@@ -193,6 +230,7 @@ def main(argv: list[str] | None = None) -> int:
         init_checkpoint=args.init_checkpoint,
         vocab_size=vocab_size,
         max_position_embeddings=seq_len,
+        rope_theta=rope_theta,
         pack_doc_boundary_mask=bool(cfg.get("pack_doc_boundary_mask", True)),
         use_pallas_recurrent_norm=(not args.no_pallas_recurrent_norm) and accel_kind == "tpu",
     )

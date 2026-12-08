@@ -252,6 +252,23 @@ class TrainLMConfig(PretrainedConfig):
                 raise ValueError("'doc_boundary_eos_token_id' must be a non-negative integer or None.")
 
     @classmethod
+    def _build_dense_preset(cls, defaults: dict, **overrides) -> "TrainLMConfig":
+        if "qk_norm" in overrides:
+            qk_norm_val = overrides.pop("qk_norm")
+            overrides.setdefault("use_qk_norm", qk_norm_val)
+        head_dim = overrides.pop("head_dim", None)
+        merged = dict(defaults)
+        merged.update(overrides)
+        if head_dim is not None and "num_attention_heads" not in overrides:
+            hd = int(head_dim)
+            if hd <= 0 or merged["hidden_size"] % hd != 0:
+                raise ValueError(
+                    f"'hidden_size' ({merged['hidden_size']}) must be divisible by head_dim ({hd})."
+                )
+            merged["num_attention_heads"] = merged["hidden_size"] // hd
+        return cls(**merged)
+
+    @classmethod
     def trainlm_qna_85m(cls, **overrides) -> "TrainLMConfig":
         """~88.1M TPU v5e-aligned dense TrainLM baseline for tool-using Q&A.
 
@@ -259,10 +276,6 @@ class TrainLMConfig(PretrainedConfig):
         ``num_hidden_layers=12``, ``num_attention_heads=6``, ``num_key_value_heads=2``,
         ``head_dim=128``, ``intermediate_size=2048``, ``vocab_size=16384`` default).
         """
-        if "qk_norm" in overrides:
-            qk_norm_val = overrides.pop("qk_norm")
-            overrides.setdefault("use_qk_norm", qk_norm_val)
-        head_dim = overrides.pop("head_dim", None)
         defaults = {
             "vocab_size": 16384,
             "pad_token_id": 0,
@@ -282,15 +295,79 @@ class TrainLMConfig(PretrainedConfig):
             "max_position_embeddings": 2048,
             "use_cache": False,
         }
-        defaults.update(overrides)
-        if head_dim is not None and "num_attention_heads" not in overrides:
-            hd = int(head_dim)
-            if hd <= 0 or defaults["hidden_size"] % hd != 0:
-                raise ValueError(
-                    f"'hidden_size' ({defaults['hidden_size']}) must be divisible by head_dim ({hd})."
-                )
-            defaults["num_attention_heads"] = defaults["hidden_size"] // hd
-        return cls(**defaults)
+        return cls._build_dense_preset(defaults, **overrides)
+
+    @classmethod
+    def trainlm_small_165m(cls, **overrides) -> "TrainLMConfig":
+        """~164M 128-aligned dense TrainLM preset (``vocab_size=32768`` default)."""
+        defaults = {
+            "vocab_size": 32768,
+            "pad_token_id": 0,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+            "tie_word_embeddings": True,
+            "hidden_size": 768,
+            "num_hidden_layers": 22,
+            "num_attention_heads": 6,
+            "num_key_value_heads": 2,
+            "intermediate_size": 2048,
+            "use_qk_norm": True,
+            "use_value_residual": True,
+            "deep_init_scale": True,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 100000.0,
+            "max_position_embeddings": 2048,
+            "use_cache": False,
+        }
+        return cls._build_dense_preset(defaults, **overrides)
+
+    @classmethod
+    def trainlm_medium_385m(cls, **overrides) -> "TrainLMConfig":
+        """~386M 128-aligned dense TrainLM preset (``vocab_size=32768`` default)."""
+        defaults = {
+            "vocab_size": 32768,
+            "pad_token_id": 0,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+            "tie_word_embeddings": True,
+            "hidden_size": 1024,
+            "num_hidden_layers": 28,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 4,
+            "intermediate_size": 3072,
+            "use_qk_norm": True,
+            "use_value_residual": True,
+            "deep_init_scale": True,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 100000.0,
+            "max_position_embeddings": 2048,
+            "use_cache": False,
+        }
+        return cls._build_dense_preset(defaults, **overrides)
+
+    @classmethod
+    def trainlm_big_1b(cls, **overrides) -> "TrainLMConfig":
+        """~1.01B 128-aligned dense TrainLM preset (``vocab_size=32768`` default)."""
+        defaults = {
+            "vocab_size": 32768,
+            "pad_token_id": 0,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+            "tie_word_embeddings": True,
+            "hidden_size": 1536,
+            "num_hidden_layers": 35,
+            "num_attention_heads": 12,
+            "num_key_value_heads": 4,
+            "intermediate_size": 4608,
+            "use_qk_norm": True,
+            "use_value_residual": True,
+            "deep_init_scale": True,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 100000.0,
+            "max_position_embeddings": 2048,
+            "use_cache": False,
+        }
+        return cls._build_dense_preset(defaults, **overrides)
 
 
 class LaughLMLoopConfig(TrainLMConfig):
@@ -472,6 +549,21 @@ class LaughLMLoopConfig(TrainLMConfig):
 def trainlm_qna_85m(**overrides) -> TrainLMConfig:
     """Return the TPU-aligned ~88M dense TrainLM configuration for tool-using Q&A."""
     return TrainLMConfig.trainlm_qna_85m(**overrides)
+
+
+def trainlm_small_165m(**overrides) -> TrainLMConfig:
+    """Return the ~164M 128-aligned dense TrainLM configuration (32k default vocab)."""
+    return TrainLMConfig.trainlm_small_165m(**overrides)
+
+
+def trainlm_medium_385m(**overrides) -> TrainLMConfig:
+    """Return the ~386M 128-aligned dense TrainLM configuration (32k default vocab)."""
+    return TrainLMConfig.trainlm_medium_385m(**overrides)
+
+
+def trainlm_big_1b(**overrides) -> TrainLMConfig:
+    """Return the ~1.01B 128-aligned dense TrainLM configuration (32k default vocab)."""
+    return TrainLMConfig.trainlm_big_1b(**overrides)
 
 
 def _register_trainlm_configs() -> None:

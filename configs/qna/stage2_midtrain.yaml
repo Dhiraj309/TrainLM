@@ -1,12 +1,13 @@
-# Stage 2: Mid-training on smoltalk + tool-delimiter traces (~200M-400M tokens target)
+# Stage 2: 4K Context-Extension Mid-Training (smoltalk2 Mid + tool traces under WSD decay)
 stage: stage2_midtrain
 arch_preset: trainlm_qna_85m
 vocab_size: 16384
-sequence_length: 2048
+sequence_length: 4096
+rope_theta: 500000.0
 pack_doc_boundary_mask: true
 max_tokens: 300000000
-per_device_train_batch_size: 16
-gradient_accumulation_steps: 2
+per_device_train_batch_size: 8
+gradient_accumulation_steps: 4
 optim: muon
 learning_rate: 0.0015
 weight_decay: 0.1

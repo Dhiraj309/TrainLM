@@ -56,6 +56,7 @@ def test_qna_scripts_parse_and_do_not_expose_tpu_internals() -> None:
         "build_tokenizer.py",
         "prepare_data.py",
         "train_stage.py",
+        "posttrain_stage.py",
         "run_tool_loop.py",
         "eval_qna.py",
     }
@@ -64,11 +65,22 @@ def test_qna_scripts_parse_and_do_not_expose_tpu_internals() -> None:
     for py_file in sorted(scripts_dir.glob("*.py")):
         ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
 
+    presets_text = (REPO_ROOT / "src" / "trainlm" / "qna" / "presets.py").read_text(encoding="utf-8")
+    for preset in (
+        "trainlm_qna_85m",
+        "laughlm_micro_44m",
+        "trainlm_small_165m",
+        "trainlm_medium_385m",
+        "trainlm_big_1b",
+    ):
+        assert preset in presets_text
+
 
 def test_qna_stage_yaml_configs_preserve_engine_defaults() -> None:
     s1 = _parse_yaml_or_flat(REPO_ROOT / "configs" / "qna" / "stage1_pretrain.yaml")
     s2 = _parse_yaml_or_flat(REPO_ROOT / "configs" / "qna" / "stage2_midtrain.yaml")
     s3 = _parse_yaml_or_flat(REPO_ROOT / "configs" / "qna" / "stage3_sft.yaml")
+    s4 = _parse_yaml_or_flat(REPO_ROOT / "configs" / "qna" / "stage4_posttrain.yaml")
 
     assert s1["arch_preset"] == "trainlm_qna_85m"
     assert s1["optim"] == "muon"
@@ -78,11 +90,16 @@ def test_qna_stage_yaml_configs_preserve_engine_defaults() -> None:
     assert s1["pack_doc_boundary_mask"] is True
 
     assert s2["lr_scheduler_type"] == "wsd"
+    assert s2["sequence_length"] == 4096
+    assert s2["rope_theta"] == 500000.0
     assert s2["distributed_strategy"] == "ddp"
 
     assert s3["loss_implementation"] == "chunked_linear"
     assert s3["distributed_strategy"] == "ddp"
     assert s3["ema_decay"] == 0.999
+
+    assert s4["mode"] == "simpo"
+    assert s4["ref_offload_to_cpu"] is True
 
 
 def test_qna_eval_100_json_structure_and_python_traps() -> None:
