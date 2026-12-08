@@ -87,8 +87,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Weights-only checkpoint path/directory for cross-device or next-stage initialization.",
     )
-    parser.add_argument("--resume", default=None, help="Resume checkpoint directory or 'latest'.")
+    parser.add_argument(
+        "--resume-from-checkpoint",
+        "--resume",
+        dest="resume_from_checkpoint",
+        default=None,
+        help="Full-state resume checkpoint directory or 'latest' (restores model, optimizer, scheduler).",
+    )
     parser.add_argument("--output-dir", default=None)
+    parser.add_argument(
+        "--hf-checkpoint-repo",
+        default=None,
+        help="Optional HF model repo ID to sync saved checkpoints and final_model on rank 0.",
+    )
+    parser.add_argument("--hf-checkpoint-prefix", default=None)
+    parser.add_argument("--hf-private", action="store_true")
+    parser.add_argument("--hf-token", default=None)
+    parser.add_argument(
+        "--abort-on-nan-steps",
+        type=int,
+        default=3,
+        help="Cleanly abort training after N consecutive materialized non-finite loss steps (0 disables).",
+    )
+    parser.add_argument(
+        "--notify-url",
+        default=None,
+        help="Optional webhook URL (e.g. https://ntfy.sh/<topic>) for best-effort finish/abort/failure POST.",
+    )
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--max-tokens", type=int, default=None)
     parser.add_argument(
@@ -283,10 +308,24 @@ def main(argv: list[str] | None = None) -> int:
         else cfg.get("pack_doc_boundary_mask", True)
     )
 
+    if args.init_checkpoint is not None and args.resume_from_checkpoint is not None:
+        raise ValueError(
+            "Pass either --init-from-checkpoint (weights-only next stage) "
+            "or --resume-from-checkpoint (full-state resume), not both."
+        )
+
     if not args.dry_run:
         configure_preimport_tpu_compile_cache(args.compile_cache_dir)
 
     from trainlm import PackedBinDataset, TrainLMTrainer, TrainLMTrainingArguments
+    from trainlm.qna.guards import (
+        HFCheckpointSyncCallback,
+        NanAbortCallback,
+        is_rank_zero_runtime,
+        pull_latest_hf_checkpoint,
+        send_notify_webhook,
+        upload_checkpoint_directory,
+    )
 
     if args.dry_run:
         dry_vocab = 256
@@ -323,7 +362,15 @@ def main(argv: list[str] | None = None) -> int:
                 z_loss_weight=float(cfg.get("z_loss_weight", 1e-4)),
                 report_to="none",
             )
-            trainer = TrainLMTrainer(model=model, args=t_args, train_dataset=ds)
+            callbacks = []
+            if args.abort_on_nan_steps is not None and int(args.abort_on_nan_steps) > 0:
+                callbacks.append(NanAbortCallback(int(args.abort_on_nan_steps)))
+            trainer = TrainLMTrainer(
+                model=model,
+                args=t_args,
+                train_dataset=ds,
+                callbacks=callbacks,
+            )
             state = trainer.train()
             print(
                 f"[qna-train:{args.stage}:dry-run] arch={arch_preset} step={state.step} loss={state.loss}",
@@ -336,6 +383,24 @@ def main(argv: list[str] | None = None) -> int:
 
     accel_kind = detect_accelerator_kind()
     output_dir = args.output_dir or f"runs/qna_{args.stage}_{arch_preset}"
+    out_root = Path(output_dir)
+
+    if (
+        args.resume_from_checkpoint == "latest"
+        and args.hf_checkpoint_repo is not None
+        and not any(
+            (p / "trainer_state.pt").is_file() or (p / "manifest.json").is_file()
+            for p in out_root.glob("checkpoint-*")
+            if p.is_dir() and not p.is_symlink()
+        )
+    ):
+        pull_latest_hf_checkpoint(
+            args.hf_checkpoint_repo,
+            out_root,
+            hf_prefix=args.hf_checkpoint_prefix,
+            hf_token=args.hf_token,
+        )
+
     t_args = build_stage_training_arguments(
         cfg,
         output_dir=output_dir,
@@ -377,16 +442,89 @@ def main(argv: list[str] | None = None) -> int:
         args.data_dir,
         sequence_length=seq_len,
     )
+
+    trainer_holder: dict[str, Any] = {}
+    callbacks = []
+    nan_callback: NanAbortCallback | None = None
+    if args.abort_on_nan_steps is not None and int(args.abort_on_nan_steps) > 0:
+        nan_callback = NanAbortCallback(int(args.abort_on_nan_steps))
+        callbacks.append(nan_callback)
+    if args.hf_checkpoint_repo is not None:
+        callbacks.append(
+            HFCheckpointSyncCallback(
+                output_dir=out_root,
+                hf_repo=args.hf_checkpoint_repo,
+                hf_prefix=args.hf_checkpoint_prefix,
+                private=args.hf_private,
+                hf_token=args.hf_token,
+                flush_fn=lambda: (
+                    trainer_holder["trainer"].engine.flush_checkpoints()
+                    if trainer_holder.get("trainer") is not None
+                    and getattr(trainer_holder["trainer"], "engine", None) is not None
+                    else None
+                ),
+                is_rank_zero_fn=lambda: is_rank_zero_runtime(
+                    getattr(trainer_holder.get("trainer"), "runtime", None)
+                ),
+            )
+        )
+
     trainer = TrainLMTrainer(
         model=model,
         args=t_args,
         train_dataset=train_dataset,
         processing_class=tokenizer,
+        callbacks=callbacks,
     )
-    state = trainer.train(resume_from_checkpoint=args.resume)
+    trainer_holder["trainer"] = trainer
+    rank_zero = is_rank_zero_runtime(getattr(trainer, "runtime", None))
+
+    try:
+        state = trainer.train(resume_from_checkpoint=args.resume_from_checkpoint)
+    except BaseException as exc:
+        if rank_zero:
+            send_notify_webhook(
+                args.notify_url,
+                title=f"TrainLM {args.stage} FAILED ({arch_preset})",
+                message=f"{type(exc).__name__}: {str(exc)[:300]}",
+                tags="x",
+                priority="high",
+            )
+        raise
+
+    if nan_callback is not None and nan_callback.aborted:
+        reason = nan_callback.abort_reason or "Aborted due to consecutive non-finite losses."
+        print(f"[qna-train:{args.stage}:aborted] {reason}", file=sys.stderr, flush=True)
+        if rank_zero:
+            send_notify_webhook(
+                args.notify_url,
+                title=f"TrainLM {args.stage} ABORTED ({arch_preset})",
+                message=reason,
+                tags="warning",
+                priority="high",
+            )
+        return 1
+
     final_dir = atomic_save_model_snapshot(
-        trainer.model, tokenizer, Path(output_dir) / "final_model"
+        trainer.model, tokenizer, out_root / "final_model"
     )
+    if args.hf_checkpoint_repo is not None and rank_zero:
+        prefix = args.hf_checkpoint_prefix.strip("/") if args.hf_checkpoint_prefix else ""
+        upload_checkpoint_directory(
+            final_dir,
+            hf_repo=args.hf_checkpoint_repo,
+            path_in_repo=f"{prefix}/final_model" if prefix else "final_model",
+            private=args.hf_private,
+            hf_token=args.hf_token,
+            commit_message=f"Upload final_model at step {state.step}",
+        )
+    if rank_zero:
+        send_notify_webhook(
+            args.notify_url,
+            title=f"TrainLM {args.stage} COMPLETED ({arch_preset})",
+            message=f"step={state.step} loss={state.loss} -> {final_dir}",
+            tags="white_check_mark",
+        )
     print(
         f"[qna-train:{args.stage}] arch={arch_preset} step={state.step} loss={state.loss} -> {final_dir}",
         flush=True,
