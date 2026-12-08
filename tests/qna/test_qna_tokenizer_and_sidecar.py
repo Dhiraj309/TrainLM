@@ -348,7 +348,9 @@ def test_stage1_stage2_mix_weights_quality_scrubbers_decontam_and_chunked_resume
     dirty_doc = (
         "Accept all cookies\n"
         "Please enable JavaScript\n"
-        + ("Valid analytical sentence explaining distributed systems and careful reasoning across many tokens. " * 3)
+        "Distributed language model training uses packed uint32 shards for fast sequential throughput. "
+        "Grouped-query attention lowers decoding memory bandwidth across long multi-turn tool sessions. "
+        "Sanitized subprocess sandboxes isolate untrusted user expressions cleanly."
     )
     cleaned = clean_and_filter_document(dirty_doc)
     assert cleaned is not None and "Accept all cookies" not in cleaned
