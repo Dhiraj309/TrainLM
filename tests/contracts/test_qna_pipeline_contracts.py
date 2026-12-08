@@ -192,3 +192,50 @@ def test_qna_credit_burn_guard_cli_contracts() -> None:
     assert callable(gmod.send_notify_webhook)
     assert gmod.send_notify_webhook(None, title="noop", message="noop") is False
 
+
+def test_qna_preflight_audit_pure_python_contracts() -> None:
+    import importlib.util
+
+    s2_yaml = (REPO_ROOT / "configs" / "qna" / "stage2_midtrain.yaml").read_text(encoding="utf-8")
+    s3_yaml = (REPO_ROOT / "configs" / "qna" / "stage3_sft.yaml").read_text(encoding="utf-8")
+    s4_yaml = (REPO_ROOT / "configs" / "qna" / "stage4_posttrain.yaml").read_text(encoding="utf-8")
+    assert "max_tokens: 4000000000" in s2_yaml
+    assert "warmup_steps: 100" in s2_yaml
+    assert "sequence_length: 4096" in s3_yaml
+    assert "max_length: 4096" in s4_yaml
+
+    posttrain_path = REPO_ROOT / "scripts" / "qna" / "posttrain_stage.py"
+    posttrain_src = posttrain_path.read_text(encoding="utf-8")
+    assert '"--grpo-prompts-jsonl"' in posttrain_src
+    assert "--allow-eval-as-grpo" in posttrain_src
+    assert 'default=str(REPO_ROOT / "benchmarks" / "qna_eval_100.json")' in posttrain_src
+    # Only --eval-benchmark should default to qna_eval_100.json, never --grpo-dataset
+    for line in posttrain_src.splitlines():
+        if "grpo_dataset" in line or "--grpo-dataset" in line or "--grpo-prompts-jsonl" in line:
+            assert "qna_eval_100.json" not in line
+
+    prepare_src = (REPO_ROOT / "scripts" / "qna" / "prepare_data.py").read_text(encoding="utf-8")
+    for flag in ('"stage4"', '"grpo"', "--tool-mix-ratio", "raw_documents_consumed"):
+        assert flag in prepare_src
+
+    train_stage_src = (REPO_ROOT / "scripts" / "qna" / "train_stage.py").read_text(encoding="utf-8")
+    assert "resolve_stage_preset_learning_rate" in train_stage_src
+    assert "async_upload=True" in train_stage_src
+
+    guards_src = (REPO_ROOT / "src" / "trainlm" / "qna" / "guards.py").read_text(encoding="utf-8")
+    data_prep_src = (REPO_ROOT / "src" / "trainlm" / "qna" / "data_prep.py").read_text(encoding="utf-8")
+    assert "HF_XET_HIGH_PERFORMANCE" in guards_src
+    assert "HF_XET_HIGH_PERFORMANCE" in data_prep_src
+    assert "HF_HUB_ENABLE_HF_TRANSFER" not in guards_src
+    assert "HF_HUB_ENABLE_HF_TRANSFER" not in data_prep_src
+
+    # Verify _enable_hf_xet_if_installed and async HFCheckpointSyncCallback in guards module
+    guards_path = REPO_ROOT / "src" / "trainlm" / "qna" / "guards.py"
+    gspec = importlib.util.spec_from_file_location("trainlm_qna_guards_preflight", guards_path)
+    assert gspec is not None and gspec.loader is not None
+    gmod = importlib.util.module_from_spec(gspec)
+    gspec.loader.exec_module(gmod)
+    assert callable(gmod._enable_hf_xet_if_installed)
+    cb = gmod.HFCheckpointSyncCallback(output_dir=REPO_ROOT, hf_repo="org/test", async_upload=True)
+    assert cb.async_upload is True
+
