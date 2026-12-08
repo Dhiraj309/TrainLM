@@ -108,7 +108,12 @@ def _maybe_compile_decode_model(model: Any) -> Any:
     if not callable(compile_fn):
         return model
     try:
-        return compile_fn(model, mode="reduce-overhead")
+        dev_type = "cpu"
+        for p in model.parameters():
+            dev_type = getattr(p.device, "type", "cpu")
+            break
+        mode = "reduce-overhead" if dev_type == "cuda" else "default"
+        return compile_fn(model, mode=mode)
     except Exception:
         return model
 
@@ -230,13 +235,30 @@ class ToolLoopRunner:
             cache_pos = torch.arange(
                 cur_pos, cur_pos + len(token_ids), device=device, dtype=torch.long
             )
-            active_model = self._decode_model if len(token_ids) == 1 else self.model
-            out = active_model(
-                input_ids=inp,
-                past_key_values=cache,
-                use_cache=True,
-                cache_position=cache_pos,
-            )
+            use_compiled = len(token_ids) == 1 and self._decode_model is not self.model
+            if use_compiled:
+                try:
+                    out = self._decode_model(
+                        input_ids=inp,
+                        past_key_values=cache,
+                        use_cache=True,
+                        cache_position=cache_pos,
+                    )
+                except Exception:
+                    self._decode_model = self.model
+                    out = self.model(
+                        input_ids=inp,
+                        past_key_values=cache,
+                        use_cache=True,
+                        cache_position=cache_pos,
+                    )
+            else:
+                out = self.model(
+                    input_ids=inp,
+                    past_key_values=cache,
+                    use_cache=True,
+                    cache_position=cache_pos,
+                )
             if hasattr(out, "past_key_values") and out.past_key_values is not None:
                 cache = out.past_key_values
             cur_pos += len(token_ids)
