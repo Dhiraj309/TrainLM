@@ -268,7 +268,13 @@ def build_stage_training_arguments(
         packing=packing,
         gradient_checkpointing=grad_ckpt,
         distributed_strategy=str(
-            distributed_strategy_override or cfg.get("distributed_strategy", "ddp")
+            distributed_strategy_override
+            if distributed_strategy_override is not None
+            else (
+                "auto"
+                if accel_kind != "tpu" and cfg.get("distributed_strategy", "ddp") == "ddp"
+                else cfg.get("distributed_strategy", "ddp")
+            )
         ),
         bf16=use_bf16,
         torch_compile=(not no_compile) and accel_kind in {"tpu", "cuda"},
