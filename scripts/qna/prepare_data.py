@@ -15,8 +15,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Pack Stage 1 pretraining, Stage 2 mid-training, and Stage 3 sidecar SFT shards."
     )
-    parser.add_argument("--stage", required=True, choices=("stage1", "stage2", "stage3"))
-    parser.add_argument("--tokenizer-dir", required=True, help="Saved Q&A tokenizer directory.")
+    parser.add_argument("--stage", default=None, choices=("stage1", "stage2", "stage3"))
+    parser.add_argument("--tokenizer-dir", default=None, help="Saved Q&A tokenizer directory.")
     parser.add_argument("--output-dir", required=True, help="Directory for output packed shards.")
     parser.add_argument("--seq-len", type=int, default=2048)
     parser.add_argument("--vocab-size", type=int, default=None)
@@ -94,8 +94,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--start-shard-idx", type=int, default=0)
     parser.add_argument("--hf-upload-repo", default=None)
     parser.add_argument("--hf-path-prefix", default=None)
+    parser.add_argument(
+        "--compress",
+        default="none",
+        choices=("none", "zstd"),
+        help="Optional shard binary compression before uploading to --hf-upload-repo.",
+    )
     parser.add_argument("--cursor-file", default=None)
     parser.add_argument("--no-prune-local", action="store_true")
+    parser.add_argument(
+        "--pull-shards-repo",
+        default=None,
+        help="Download shards from an HF dataset repo into --output-dir and decompress any .zst files.",
+    )
+    parser.add_argument("--pull-path-prefix", default=None)
+    parser.add_argument("--keep-compressed", action="store_true")
     parser.add_argument(
         "--include-python-edu-s3",
         action="store_true",
@@ -147,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
         load_pack_cursor,
         pack_stage1_texts_to_shards,
         pack_stage3_sft_trajectories,
+        pull_and_decompress_shards,
         stream_smoltalk2_documents,
         stream_smoltalk2_sft_trajectories,
         stream_stage1_25b_corpus,
@@ -155,6 +169,27 @@ def main(argv: list[str] | None = None) -> int:
         stream_stage2_smoltalk_documents,
         upload_and_prune_shard_batch,
     )
+
+    if args.pull_shards_repo is not None:
+        pulled = pull_and_decompress_shards(
+            args.pull_shards_repo,
+            args.output_dir,
+            path_prefix=args.pull_path_prefix,
+            hf_token=args.hf_token,
+            remove_compressed=not args.keep_compressed,
+        )
+        print(
+            f"[qna-data:pull] repo={args.pull_shards_repo} files={pulled['downloaded_files']} "
+            f"decompressed={len(pulled['decompressed_files'])} manifests={pulled['manifest_count']} "
+            f"-> {pulled['output_dir']}",
+            flush=True,
+        )
+        return 0
+
+    if not args.stage:
+        raise ValueError("--stage is required unless --pull-shards-repo is specified.")
+    if not args.tokenizer_dir:
+        raise ValueError("--tokenizer-dir is required unless --pull-shards-repo is specified.")
 
     if args.include_climb_mix and not args.allow_noncommercial:
         raise ValueError(
@@ -199,6 +234,7 @@ def main(argv: list[str] | None = None) -> int:
             hf_path_prefix=args.hf_path_prefix,
             hf_token=args.hf_token,
             prune_local=(args.hf_upload_repo is not None and not args.no_prune_local),
+            compress=args.compress,
             cursor_path=cursor_path,
             next_shard_index=next_idx,
             total_tokens=prev_tokens + batch_tokens,
@@ -317,6 +353,18 @@ def main(argv: list[str] | None = None) -> int:
             vocab_size=vocab_size,
             shard_tokens=args.shard_tokens,
         )
+        if args.hf_upload_repo and summary.manifest_paths:
+            upload_and_prune_shard_batch(
+                summary.manifest_paths,
+                hf_upload_repo=args.hf_upload_repo,
+                hf_path_prefix=args.hf_path_prefix,
+                hf_token=args.hf_token,
+                prune_local=(not args.no_prune_local),
+                compress=args.compress,
+                next_shard_index=summary.next_shard_index,
+                total_tokens=summary.total_tokens,
+                total_documents=summary.total_documents,
+            )
 
     print(
         f"[qna-data:{summary.stage}] shards={len(summary.manifest_paths)} "

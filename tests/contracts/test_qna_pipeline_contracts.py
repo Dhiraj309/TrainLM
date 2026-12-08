@@ -132,3 +132,63 @@ def test_qna_eval_100_json_structure_and_python_traps() -> None:
     res = tools.execute_python_sandbox('"strawberry".lower().count("r")')
     assert res.ok is True
     assert res.output == "3"
+
+
+def test_qna_credit_burn_guard_cli_contracts() -> None:
+    prep_path = REPO_ROOT / "scripts" / "qna" / "prepare_data.py"
+    spec = importlib.util.spec_from_file_location("trainlm_qna_prepare_contract", prep_path)
+    assert spec is not None and spec.loader is not None
+    prep_mod = importlib.util.module_from_spec(spec)
+    sys.modules["trainlm_qna_prepare_contract"] = prep_mod
+    spec.loader.exec_module(prep_mod)
+
+    pull_args = prep_mod.parse_args(
+        [
+            "--pull-shards-repo",
+            "user/qna-shards",
+            "--pull-path-prefix",
+            "shards/stage1_25b",
+            "--output-dir",
+            "/tmp/shards",
+        ]
+    )
+    assert pull_args.pull_shards_repo == "user/qna-shards"
+    assert pull_args.pull_path_prefix == "shards/stage1_25b"
+    assert pull_args.compress == "none"
+
+    zstd_args = prep_mod.parse_args(
+        [
+            "--stage",
+            "stage1",
+            "--tokenizer-dir",
+            "/tmp/tok",
+            "--output-dir",
+            "/tmp/out",
+            "--compress",
+            "zstd",
+        ]
+    )
+    assert zstd_args.compress == "zstd"
+
+    train_stage_text = (REPO_ROOT / "scripts" / "qna" / "train_stage.py").read_text(encoding="utf-8")
+    for flag in (
+        "--hf-checkpoint-repo",
+        "--hf-checkpoint-prefix",
+        "--hf-private",
+        "--resume-from-checkpoint",
+        "--abort-on-nan-steps",
+        "--notify-url",
+    ):
+        assert flag in train_stage_text
+
+    guards_path = REPO_ROOT / "src" / "trainlm" / "qna" / "guards.py"
+    gspec = importlib.util.spec_from_file_location("trainlm_qna_guards_contract", guards_path)
+    assert gspec is not None and gspec.loader is not None
+    gmod = importlib.util.module_from_spec(gspec)
+    sys.modules["trainlm_qna_guards_contract"] = gmod
+    gspec.loader.exec_module(gmod)
+
+    assert callable(gmod.NanAbortCallback)
+    assert callable(gmod.send_notify_webhook)
+    assert gmod.send_notify_webhook(None, title="noop", message="noop") is False
+

@@ -302,3 +302,102 @@ def test_trainlm_trainer_muon_convergence_and_async_checkpoint_resume(tmp_path: 
     assert state2.step == 24
     for p1, p2 in zip(trainer1.model.parameters(), trainer2.model.parameters()):
         torch.testing.assert_close(p2, p1, atol=1e-5, rtol=1e-5)
+
+
+def test_hybrid_muon_adamw_foreach_group_parity() -> None:
+    def _reference_adamw_step(
+        param: torch.Tensor,
+        grad: torch.Tensor,
+        state: dict[str, torch.Tensor],
+        *,
+        lr: float | torch.Tensor,
+        betas: tuple[float, float],
+        eps: float,
+        weight_decay: float,
+        cautious: bool,
+    ) -> None:
+        if not state:
+            state["step"] = torch.zeros((), dtype=torch.float32, device=param.device)
+            state["exp_avg"] = torch.zeros_like(param, dtype=torch.float32)
+            state["exp_avg_sq"] = torch.zeros_like(param, dtype=torch.float32)
+        state["step"].add_(1.0)
+        beta1, beta2 = betas
+        exp_avg, exp_avg_sq = state["exp_avg"], state["exp_avg_sq"]
+        g_f = grad.float()
+        exp_avg.lerp_(g_f, 1.0 - beta1)
+        exp_avg_sq.mul_(beta2).addcmul_(g_f, g_f, value=1.0 - beta2)
+        bc1 = 1.0 - (beta1 ** state["step"])
+        bc2_sqrt = torch.sqrt(1.0 - (beta2 ** state["step"]))
+        denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(eps)
+        adam_dir = (exp_avg / denom) / bc1
+        with torch.no_grad():
+            if weight_decay != 0.0:
+                if cautious:
+                    aligned = (adam_dir.to(dtype=param.dtype) * param) >= 0
+                    if isinstance(lr, torch.Tensor):
+                        param.add_(torch.where(aligned, param * (-weight_decay * lr.to(dtype=param.dtype)), 0.0))
+                    else:
+                        param.add_(torch.where(aligned, param, 0.0), alpha=-float(lr) * weight_decay)
+                else:
+                    if isinstance(lr, torch.Tensor):
+                        param.mul_(1.0 - weight_decay * lr.to(dtype=param.dtype))
+                    else:
+                        param.mul_(1.0 - float(lr) * weight_decay)
+            if isinstance(lr, torch.Tensor):
+                param.add_((-lr.float() * adam_dir).to(dtype=param.dtype))
+            else:
+                param.add_(adam_dir.to(dtype=param.dtype), alpha=-float(lr))
+
+    for cautious in (False, True):
+        for lr in (0.01, torch.tensor(0.01)):
+            torch.manual_seed(17)
+            p_emb_vec = nn.Parameter(torch.randn(16, 8, dtype=torch.bfloat16))
+            p_norm_vec = nn.Parameter(torch.randn(8, dtype=torch.float32))
+            p_scalar_vec = nn.Parameter(torch.tensor(0.25, dtype=torch.float32))
+
+            p_emb_ref = nn.Parameter(p_emb_vec.detach().clone())
+            p_norm_ref = nn.Parameter(p_norm_vec.detach().clone())
+            p_scalar_ref = nn.Parameter(p_scalar_vec.detach().clone())
+
+            opt = HybridMuonAdamW(
+                [
+                    ("embed_tokens.weight", p_emb_vec),
+                    ("norm.weight", p_norm_vec),
+                    ("scalar_gate", p_scalar_vec),
+                ],
+                lr=0.01,
+                betas=(0.9, 0.95),
+                eps=1e-8,
+                weight_decay=0.1,
+                cautious_weight_decay=cautious,
+            )
+            if isinstance(lr, torch.Tensor):
+                for group in opt.param_groups:
+                    group["lr"] = lr
+
+            ref_states: list[dict[str, torch.Tensor]] = [{}, {}, {}]
+            for _ in range(4):
+                grads = [
+                    torch.randn_like(p_emb_vec),
+                    torch.randn_like(p_norm_vec),
+                    torch.randn_like(p_scalar_vec),
+                ]
+                for p, g in zip((p_emb_vec, p_norm_vec, p_scalar_vec), grads):
+                    p.grad = g.clone()
+                for p, g, st in zip((p_emb_ref, p_norm_ref, p_scalar_ref), grads, ref_states):
+                    p.grad = g.clone()
+                    _reference_adamw_step(
+                        p,
+                        p.grad,
+                        st,
+                        lr=lr,
+                        betas=(0.9, 0.95),
+                        eps=1e-8,
+                        weight_decay=0.1,
+                        cautious=cautious,
+                    )
+                opt.step()
+
+            for p_vec, p_ref in zip((p_emb_vec, p_norm_vec, p_scalar_vec), (p_emb_ref, p_norm_ref, p_scalar_ref)):
+                torch.testing.assert_close(p_vec.float(), p_ref.float(), atol=1e-5, rtol=1e-5)
+
