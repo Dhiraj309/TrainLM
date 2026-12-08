@@ -405,7 +405,7 @@ def test_train_stage_resume_vs_init_and_nan_abort_end_to_end(tmp_path: Path, mon
     assert init_payload["trainer"]["step"] == 2
 
     # Non-finite loss early abort + webhook check.
-    import trainlm.tasks.causal_lm as causal_lm_mod
+    import trainlm.tasks.chunked_loss as chunked_loss_mod
     from trainlm.qna import guards as guards_mod
 
     webhooks: list[tuple[str, str]] = []
@@ -417,9 +417,11 @@ def test_train_stage_resume_vs_init_and_nan_abort_end_to_end(tmp_path: Path, mon
 
     def _nan_chunked_loss(hidden, weight, *args, **kwargs):
         del args, kwargs
-        return hidden.sum() * 0.0 + weight.sum() * 0.0 + float("nan")
+        return (hidden.sum() * 0.0 + weight.sum() * 0.0) + float("nan"), None
 
-    monkeypatch.setattr(causal_lm_mod, "chunked_linear_causal_cross_entropy", _nan_chunked_loss)
+    monkeypatch.setattr(
+        chunked_loss_mod, "chunked_linear_causal_cross_entropy", _nan_chunked_loss
+    )
     run_nan = tmp_path / "run_nan"
     rc_nan = train_stage.main(
         [
