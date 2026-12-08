@@ -145,6 +145,7 @@ def test_multi_size_32k_presets_alignment_and_param_counts(
     assert cfg.tie_word_embeddings is True
     assert cfg.use_qk_norm is True
     assert cfg.use_value_residual is True
+    assert cfg.use_attn_output_gate is True
     assert cfg.deep_init_scale is True
     for dim in (cfg.vocab_size, cfg.hidden_size, cfg.head_dim, cfg.intermediate_size):
         assert dim % 128 == 0
@@ -210,4 +211,85 @@ def test_weights_only_cross_device_resume_and_rope_context_extension(tmp_path) -
     assert ext_from_pt.config.max_position_embeddings == 128
     assert ext_from_pt.config.rope_theta == pytest.approx(500000.0)
     assert torch.equal(model.model.layers[0].self_attn.q_proj.weight, ext_from_pt.model.layers[0].self_attn.q_proj.weight)
+
+
+def test_output_gate_kv_cache_parity_and_compile_safe_cu_seqlens(monkeypatch, tmp_path) -> None:
+    import trainlm.model.trainlm.attention as attn_mod
+    from scripts.qna import train_stage
+
+    torch.manual_seed(29)
+    model = build_qna_model(
+        "trainlm_small_165m",
+        vocab_size=256,
+        hidden_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        intermediate_size=512,
+        max_position_embeddings=64,
+    )
+    model.eval()
+    assert model.config.use_attn_output_gate is True
+    for layer in model.model.layers:
+        assert layer.self_attn.o_gate_proj is not None
+        assert torch.isfinite(layer.self_attn.o_gate_proj.weight).all()
+
+    input_ids = torch.randint(0, 256, (1, 10), dtype=torch.long)
+    with torch.no_grad():
+        full_logits = model(input_ids=input_ids, use_cache=False).logits
+    cache = model.allocate_kv_cache(batch_size=1, max_cache_len=16)
+    with torch.no_grad():
+        prefill = model(
+            input_ids=input_ids[:, :5],
+            past_key_values=cache,
+            use_cache=True,
+            cache_position=torch.arange(5, dtype=torch.long),
+        )
+        torch.testing.assert_close(prefill.logits, full_logits[:, :5, :], atol=1e-4, rtol=1e-4)
+        for pos in range(5, 10):
+            step = model(
+                input_ids=input_ids[:, pos : pos + 1],
+                past_key_values=cache,
+                use_cache=True,
+                cache_position=torch.tensor([pos], dtype=torch.long),
+            )
+            torch.testing.assert_close(step.logits[:, 0, :], full_logits[:, pos, :], atol=1e-4, rtol=1e-4)
+
+    # When torch.compiler.is_compiling() is active, compute_segment_cu_seqlens must avoid .item().
+    monkeypatch.setattr(attn_mod, "_is_torch_compiling", lambda: True)
+    seg = torch.tensor([[0, 0, 1, 1, 2, 2]], dtype=torch.long)
+    cu, max_len = attn_mod.compute_segment_cu_seqlens(seg)
+    assert cu.tolist() == [0, 2, 4, 6]
+    assert max_len == 6
+
+    # train_stage must clear num_train_epochs when --max-steps or --max-tokens overrides stage3_sft.yaml.
+    s3_cfg = train_stage.load_stage_yaml(train_stage.DEFAULT_STAGE_CONFIGS["stage3"])
+    t_args_steps = train_stage.build_stage_training_arguments(
+        s3_cfg,
+        output_dir=tmp_path / "s3_steps",
+        accel_kind="cpu",
+        max_steps_override=50,
+        batch_size_override=2,
+        grad_accum_override=4,
+        gradient_checkpointing_override=True,
+        save_total_limit_override=2,
+        pack_doc_boundary_override=False,
+    )
+    assert t_args_steps.num_train_epochs is None
+    assert t_args_steps.max_steps == 50
+    assert t_args_steps.per_device_train_batch_size == 2
+    assert t_args_steps.gradient_accumulation_steps == 4
+    assert t_args_steps.gradient_checkpointing is True
+    assert t_args_steps.save_total_limit == 2
+    assert t_args_steps.packing is False
+
+    t_args_toks = train_stage.build_stage_training_arguments(
+        s3_cfg,
+        output_dir=tmp_path / "s3_toks",
+        accel_kind="tpu",
+        max_tokens_override=100_000,
+    )
+    assert t_args_toks.num_train_epochs is None
+    assert t_args_toks.max_tokens == 100_000
+    assert t_args_toks.save_total_limit == 2
 
