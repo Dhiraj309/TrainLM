@@ -470,7 +470,7 @@ def test_hf_xet_async_sync_cache_cleanup_rank0_and_tool_loop_fallback(tmp_path: 
         create_repo=lambda **_k: None,
         upload_folder=lambda **kw: uploaded.append(kw["folder_path"]),
     )
-    ckpt_dir = tmp_path / "ckpt"
+    ckpt_dir = tmp_path / "checkpoint-1"
     ckpt_dir.mkdir()
     (ckpt_dir / "config.json").write_text("{}", encoding="utf-8")
     cb = HFCheckpointSyncCallback(
@@ -479,8 +479,8 @@ def test_hf_xet_async_sync_cache_cleanup_rank0_and_tool_loop_fallback(tmp_path: 
         async_upload=True,
         is_rank_zero_fn=lambda: True,
     )
-    cb.on_save(types.SimpleNamespace(step=1, checkpoint_dir=str(ckpt_dir)))
-    cb.on_train_end(types.SimpleNamespace(step=1))
+    cb.on_save_checkpoint(types.SimpleNamespace(step=1), None)
+    cb.on_train_end(types.SimpleNamespace(step=1), None)
     assert uploaded == [str(ckpt_dir)]
 
     # 4) rank != 0 does not write final_model in train_stage
