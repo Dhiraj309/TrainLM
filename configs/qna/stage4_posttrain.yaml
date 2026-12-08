@@ -18,3 +18,8 @@ max_tool_hops: 2
 temperature: 0.7
 grpo_learning_rate: 0.000001
 kl_beta: 0.02
+clip_low: 0.20
+clip_high: 0.28
+dynamic_sampling: true
+max_candidate_multiplier: 2
+overlong_penalty: 0.25
