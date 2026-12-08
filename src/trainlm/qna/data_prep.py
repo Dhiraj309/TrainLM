@@ -850,6 +850,9 @@ def has_ngram_overlap(
         norm = " ".join(toks)
         if norm in exact_prompts:
             return True
+        padded_norm = f" {norm} "
+        if any(f" {ep} " in padded_norm for ep in exact_prompts):
+            return True
     if ngram_index and len(toks) >= ngram_size:
         for i in range(len(toks) - ngram_size + 1):
             if tuple(toks[i : i + ngram_size]) in ngram_index:
@@ -1429,8 +1432,10 @@ def upload_and_prune_shard_batch(
     """Upload a flushed batch of shards to HF Hub (optionally zstd-compressed) and prune locally."""
     if compress not in {"none", "zstd"}:
         raise ValueError(f"Unsupported shard compression {compress!r}; expected 'none' or 'zstd'.")
-    if hf_upload_repo and importlib.util.find_spec("hf_xet") is not None:
-        os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+    if hf_upload_repo:
+        from .guards import _enable_hf_xet_if_installed  # enables HF_XET_HIGH_PERFORMANCE
+
+        _enable_hf_xet_if_installed()
 
     files = _collect_shard_files(manifest_paths)
     upload_files: list[Path] = []
@@ -1527,8 +1532,9 @@ def pull_and_decompress_shards(
     out_root = Path(output_dir).expanduser().resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     token = _resolve_hf_token(hf_token)
-    if importlib.util.find_spec("hf_xet") is not None:
-        os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+    from .guards import _enable_hf_xet_if_installed
+
+    _enable_hf_xet_if_installed()
 
     prefix = path_prefix.strip("/") if path_prefix else ""
     allow_patterns = [f"{prefix}/*"] if prefix else None
@@ -1982,7 +1988,7 @@ def build_disjoint_grpo_prompts(
         ("What is the melting point of gallium in Celsius?", "melting point gallium", "Gallium melts at 29.76 degrees Celsius at standard pressure.", ["29.76"]),
         ("Which city hosted the 1998 Winter Olympics?", "1998 Winter Olympics host", "Nagano, Japan hosted the 1998 Winter Olympics.", ["Nagano"]),
         ("What is the orbital period of Mars in Earth days?", "Mars orbital period days", "Mars completes one Sun orbit in 687 Earth days.", ["687"]),
-        ("Who composed The Four Seasons violin concertos?", "Four Seasons composer", "Antonio Vivaldi composed The Four Seasons.", ["Vivaldi"]),
+        ("Who discovered polonium in 1898?", "discovered polonium 1898", "Marie Curie discovered polonium in 1898.", ["Curie"]),
         ("What is the atomic number of titanium?", "atomic number titanium", "Titanium has atomic number 22 on the periodic table.", ["22"]),
         ("Which river flows through Vienna?", "river Vienna", "The Danube River flows through Vienna, Austria.", ["Danube"]),
         ("What is the boiling point of acetone at standard pressure?", "acetone boiling point", "Acetone boils at 56.05 degrees Celsius at 1 atm.", ["56.05"]),

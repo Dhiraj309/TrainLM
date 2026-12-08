@@ -104,6 +104,11 @@ def test_stage2_checkpoint_preserves_4k_rope_theta_through_stage3_stage4_and_eva
         "trainlm_qna_85m",
         init_checkpoint=step_ckpt,
         vocab_size=len(tok),
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_hidden_layers=2,
         use_pallas_recurrent_norm=False,
     )
     assert reloaded.config.max_position_embeddings == 4096
@@ -244,25 +249,27 @@ def test_preset_lr_scaling_and_token_wsd_warmup(tmp_path: Path) -> None:
     )
     assert override_args.learning_rate == pytest.approx(0.00075)
 
-    # TokenWSD with warmup_steps=100 warms up linearly before linear 4B decay
+    # TokenWSD with 100 warmup steps over 4B tokens ramps linearly before decay
+    tokens_per_step = 131_072
+    warmup_fraction = (100 * tokens_per_step) / 4_000_000_000
     param = torch.nn.Parameter(torch.ones(4))
     opt = torch.optim.SGD([param], lr=0.0012)
     sched = TokenWSD(
         opt,
-        total_tokens=4_000_000_000,
-        warmup_steps=100,
+        horizon_tokens=4_000_000_000,
+        warmup_fraction=warmup_fraction,
         stable_fraction=0.0,
         decay_style="linear",
         min_lr_ratio=0.0,
     )
     assert opt.param_groups[0]["lr"] == pytest.approx(0.0)
-    sched.step(tokens_delta=131_072)  # step 1 of 100 warmup steps
-    assert opt.param_groups[0]["lr"] == pytest.approx(0.0012 * 0.01)
+    sched.step(tokens_delta=tokens_per_step)
+    assert opt.param_groups[0]["lr"] == pytest.approx(0.0012 * (tokens_per_step / sched.warmup_tokens), rel=1e-4)
 
 
 def test_cursor_resumption_exact_continuity_across_flushes(tmp_path: Path, monkeypatch) -> None:
     from scripts.qna import prepare_data
-    from trainlm.data.dataset import PackedBinDataset
+    from trainlm import PackedBinDataset
     from trainlm.qna.data_prep import load_pack_cursor, stream_weighted_corpus
     from trainlm.qna.tokenizer import save_qna_tokenizer
 
@@ -419,6 +426,7 @@ def test_cursor_resumption_exact_continuity_across_flushes(tmp_path: Path, monke
 
 
 def test_hf_xet_async_sync_cache_cleanup_rank0_and_tool_loop_fallback(tmp_path: Path, monkeypatch) -> None:
+    import importlib.machinery
     from scripts.qna import train_stage
     from trainlm.qna.data_prep import pull_and_decompress_shards
     from trainlm.qna.guards import HFCheckpointSyncCallback, _enable_hf_xet_if_installed
@@ -427,7 +435,9 @@ def test_hf_xet_async_sync_cache_cleanup_rank0_and_tool_loop_fallback(tmp_path: 
     # 1) hf_xet activates HF_XET_HIGH_PERFORMANCE instead of HF_HUB_ENABLE_HF_TRANSFER
     monkeypatch.delenv("HF_XET_HIGH_PERFORMANCE", raising=False)
     monkeypatch.delenv("HF_HUB_ENABLE_HF_TRANSFER", raising=False)
-    monkeypatch.setitem(sys.modules, "hf_xet", types.ModuleType("hf_xet"))
+    fake_xet = types.ModuleType("hf_xet")
+    fake_xet.__spec__ = importlib.machinery.ModuleSpec("hf_xet", None)
+    monkeypatch.setitem(sys.modules, "hf_xet", fake_xet)
     assert _enable_hf_xet_if_installed() is True
     assert os.environ.get("HF_XET_HIGH_PERFORMANCE") == "1"
     assert "HF_HUB_ENABLE_HF_TRANSFER" not in os.environ

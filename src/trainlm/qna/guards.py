@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 from typing import Any
 import urllib.request
 
@@ -23,9 +24,17 @@ except ImportError:  # pragma: no cover - pure-Python fallback when torch is abs
 _LOGGER = logging.getLogger(__name__)
 
 
-def _enable_hf_xet_if_installed() -> None:
-    if importlib.util.find_spec("hf_xet") is not None:
+def _enable_hf_xet_if_installed() -> bool:
+    present = sys.modules.get("hf_xet") is not None
+    if not present:
+        try:
+            present = importlib.util.find_spec("hf_xet") is not None
+        except ValueError:
+            present = "hf_xet" in sys.modules
+    if present:
         os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+        return True
+    return False
 
 
 def _resolve_hf_token(hf_token: str | None = None) -> str | None:

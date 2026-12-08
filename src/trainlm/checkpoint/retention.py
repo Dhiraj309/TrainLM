@@ -13,6 +13,7 @@ import warnings
 _CHECKPOINT_NAME = re.compile(r"checkpoint-(0|[1-9][0-9]*)\Z")
 _MARKER = ".trainlm-checkpoint.json"
 _STATE = "trainer_state.pt"
+_CONFIG = "config.json"
 
 
 def _marker(step: int) -> dict[str, object]:
@@ -30,7 +31,7 @@ def _has_only_checkpoint_files(path: Path) -> bool:
     """Keep incomplete saves, exports, user files, and symlinks out of cleanup."""
     entries = tuple(path.iterdir())
     return (
-        {entry.name for entry in entries} <= {_STATE, _MARKER}
+        {entry.name for entry in entries} <= {_STATE, _CONFIG, _MARKER}
         and all(entry.is_file() and not entry.is_symlink() for entry in entries)
         and (path / _STATE).is_file()
         and (path / _STATE).stat().st_size > 0
