@@ -45,6 +45,7 @@ def build_qna_model_config(
     max_position_embeddings: int = 2048,
     rope_theta: float | None = None,
     pack_doc_boundary_mask: bool = False,
+    use_attn_output_gate: bool | None = None,
     use_pallas_recurrent_norm: bool = True,
     **overrides: Any,
 ) -> TrainLMConfig:
@@ -57,6 +58,8 @@ def build_qna_model_config(
     }
     if rope_theta is not None:
         common_kwargs["rope_theta"] = float(rope_theta)
+    if use_attn_output_gate is not None:
+        common_kwargs["use_attn_output_gate"] = bool(use_attn_output_gate)
     common_kwargs.update(overrides)
 
     if arch_preset == "trainlm_qna_85m":
@@ -134,7 +137,8 @@ def load_weights_only_checkpoint(
     vocab_size: int | None = None,
     max_position_embeddings: int | None = None,
     rope_theta: float | None = None,
-    pack_doc_boundary_mask: bool = False,
+    pack_doc_boundary_mask: bool | None = None,
+    use_attn_output_gate: bool | None = None,
     use_pallas_recurrent_norm: bool = True,
     **overrides: Any,
 ) -> Any:
@@ -145,13 +149,15 @@ def load_weights_only_checkpoint(
     if not ckpt_path.exists():
         raise FileNotFoundError(f"Checkpoint path does not exist: {ckpt_path}")
 
+    resolved_pack_doc = bool(pack_doc_boundary_mask) if pack_doc_boundary_mask is not None else False
     if ckpt_path.is_file():
         cfg = build_qna_model_config(
             arch_preset,
             vocab_size=vocab_size,
             max_position_embeddings=max_position_embeddings or 2048,
             rope_theta=rope_theta,
-            pack_doc_boundary_mask=pack_doc_boundary_mask,
+            pack_doc_boundary_mask=resolved_pack_doc,
+            use_attn_output_gate=use_attn_output_gate,
             use_pallas_recurrent_norm=use_pallas_recurrent_norm,
             **overrides,
         )
@@ -194,7 +200,8 @@ def load_weights_only_checkpoint(
                 vocab_size=vocab_size,
                 max_position_embeddings=max_position_embeddings or 2048,
                 rope_theta=rope_theta,
-                pack_doc_boundary_mask=pack_doc_boundary_mask,
+                pack_doc_boundary_mask=resolved_pack_doc,
+                use_attn_output_gate=use_attn_output_gate,
                 use_pallas_recurrent_norm=use_pallas_recurrent_norm,
                 **overrides,
             )
@@ -213,8 +220,8 @@ def load_weights_only_checkpoint(
 
             model = AutoModelForCausalLM.from_pretrained(str(model_dir))
 
-    if pack_doc_boundary_mask:
-        model.config.pack_doc_boundary_mask = True
+    if pack_doc_boundary_mask is not None:
+        model.config.pack_doc_boundary_mask = bool(pack_doc_boundary_mask)
     if isinstance(model.config, LaughLMLoopConfig):
         model.config.use_pallas_recurrent_norm = bool(use_pallas_recurrent_norm)
     apply_context_extension_overrides(
@@ -233,7 +240,8 @@ def build_qna_model(
     vocab_size: int | None = None,
     max_position_embeddings: int = 2048,
     rope_theta: float | None = None,
-    pack_doc_boundary_mask: bool = False,
+    pack_doc_boundary_mask: bool | None = None,
+    use_attn_output_gate: bool | None = None,
     use_pallas_recurrent_norm: bool = True,
     **overrides: Any,
 ) -> Any:
@@ -248,6 +256,7 @@ def build_qna_model(
             max_position_embeddings=max_position_embeddings,
             rope_theta=rope_theta,
             pack_doc_boundary_mask=pack_doc_boundary_mask,
+            use_attn_output_gate=use_attn_output_gate,
             use_pallas_recurrent_norm=use_pallas_recurrent_norm,
             **overrides,
         )
@@ -257,7 +266,8 @@ def build_qna_model(
         vocab_size=vocab_size,
         max_position_embeddings=max_position_embeddings,
         rope_theta=rope_theta,
-        pack_doc_boundary_mask=pack_doc_boundary_mask,
+        pack_doc_boundary_mask=bool(pack_doc_boundary_mask) if pack_doc_boundary_mask is not None else False,
+        use_attn_output_gate=use_attn_output_gate,
         use_pallas_recurrent_norm=use_pallas_recurrent_norm,
         **overrides,
     )
@@ -280,6 +290,81 @@ def count_unique_parameters(model: Any) -> int:
     return total
 
 
+def resolve_qna_device_and_dtype(
+    device: str = "auto",
+    dtype: str = "auto",
+) -> tuple[Any, Any]:
+    """Resolve target torch.device ('cuda'/'tpu'/'cpu') and dtype without private TPU APIs."""
+    import torch
+
+    req_dev = str(device).strip().lower()
+    if req_dev == "auto":
+        if torch.cuda.is_available():
+            resolved_device = torch.device("cuda")
+        else:
+            tpu_device = None
+            try:
+                import torch_tpu  # noqa: F401
+            except ModuleNotFoundError:
+                torch_tpu = None
+            if torch_tpu is not None:
+                accel = getattr(torch, "accelerator", None)
+                is_avail = getattr(accel, "is_available", None)
+                cur_dev = getattr(accel, "current_accelerator", None)
+                if callable(is_avail) and is_avail() and callable(cur_dev):
+                    tpu_device = cur_dev()
+            resolved_device = tpu_device if tpu_device is not None else torch.device("cpu")
+    elif req_dev == "tpu":
+        accel = getattr(torch, "accelerator", None)
+        cur_dev = getattr(accel, "current_accelerator", None)
+        if callable(cur_dev):
+            resolved_device = cur_dev()
+        else:
+            import torch_tpu  # noqa: F401
+
+            resolved_device = torch.device("tpu")
+    else:
+        resolved_device = torch.device(req_dev)
+
+    req_dtype = str(dtype).strip().lower()
+    if req_dtype == "auto":
+        dev_type = getattr(resolved_device, "type", "cpu")
+        if dev_type in {"cuda", "tpu", "xla"}:
+            resolved_dtype = torch.bfloat16
+        else:
+            resolved_dtype = torch.float32
+    elif req_dtype in {"bf16", "bfloat16"}:
+        resolved_dtype = torch.bfloat16
+    elif req_dtype in {"fp16", "float16"}:
+        resolved_dtype = torch.float16
+    elif req_dtype in {"fp32", "float32"}:
+        resolved_dtype = torch.float32
+    else:
+        raise ValueError(f"Unsupported dtype {dtype!r}; expected 'auto', 'bf16', 'fp16', or 'fp32'.")
+    return resolved_device, resolved_dtype
+
+
+def prepare_qna_model_for_device(
+    model: Any,
+    *,
+    device: str = "auto",
+    dtype: str = "auto",
+    gradient_checkpointing: bool = False,
+) -> tuple[Any, Any, Any]:
+    """Move a Q&A model onto CUDA/TPU/CPU in the requested dtype and optionally enable grad ckpt."""
+    import torch
+
+    target_device, target_dtype = resolve_qna_device_and_dtype(device=device, dtype=dtype)
+    if isinstance(model, torch.nn.Module):
+        model = model.to(device=target_device, dtype=target_dtype)
+        cfg = getattr(model, "config", None)
+        if getattr(cfg, "tie_word_embeddings", False) and hasattr(model, "tie_weights"):
+            model.tie_weights()
+        if gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable()
+    return model, target_device, target_dtype
+
+
 __all__ = [
     "DEFAULT_PRESET_VOCAB_SIZES",
     "QNA_ARCH_PRESETS",
@@ -288,5 +373,7 @@ __all__ = [
     "build_qna_model_config",
     "count_unique_parameters",
     "load_weights_only_checkpoint",
+    "prepare_qna_model_for_device",
     "resolve_preset_vocab_size",
+    "resolve_qna_device_and_dtype",
 ]

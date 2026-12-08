@@ -22,5 +22,6 @@ distributed_strategy: ddp
 bf16: true
 save_strategy: steps
 save_steps: 1000
+save_total_limit: 2
 logging_steps: 25
 tpu_compile_cache_dir: auto

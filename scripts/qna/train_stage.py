@@ -66,6 +66,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional RoPE base frequency override (e.g. 500000.0 for Stage 2 4k context extension).",
     )
+    parser.add_argument(
+        "--use-attn-output-gate",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable SDPA elementwise attention output gating (default: preset).",
+    )
+    parser.add_argument(
+        "--pack-doc-boundary-mask",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable EOS doc-boundary masking on packed sequences.",
+    )
     parser.add_argument("--data-dir", default=None, help="Packed binary shard directory.")
     parser.add_argument("--tokenizer-dir", default=None, help="Tokenizer directory.")
     parser.add_argument(
@@ -79,6 +91,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--max-tokens", type=int, default=None)
+    parser.add_argument(
+        "--per-device-train-batch-size",
+        "--batch-size",
+        dest="per_device_train_batch_size",
+        type=int,
+        default=None,
+    )
+    parser.add_argument(
+        "--gradient-accumulation-steps",
+        "--grad-accum",
+        dest="gradient_accumulation_steps",
+        type=int,
+        default=None,
+    )
+    parser.add_argument(
+        "--gradient-checkpointing",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
+    parser.add_argument("--learning-rate", type=float, default=None)
+    parser.add_argument("--warmup-steps", type=int, default=None)
+    parser.add_argument("--optim", default=None)
+    parser.add_argument("--save-steps", type=int, default=None)
+    parser.add_argument("--save-total-limit", type=int, default=None)
+    parser.add_argument("--logging-steps", type=int, default=None)
+    parser.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--distributed-strategy", default=None, choices=("auto", "ddp", "fsdp2", "none"))
     parser.add_argument("--compile-cache-dir", default=None)
     parser.add_argument("--no-compile", action="store_true")
@@ -97,10 +135,32 @@ def build_stage_training_arguments(
     max_tokens_override: int | None = None,
     seq_len_override: int | None = None,
     distributed_strategy_override: str | None = None,
+    batch_size_override: int | None = None,
+    grad_accum_override: int | None = None,
+    gradient_checkpointing_override: bool | None = None,
+    learning_rate_override: float | None = None,
+    warmup_steps_override: int | None = None,
+    optim_override: str | None = None,
+    save_steps_override: int | None = None,
+    save_total_limit_override: int | None = None,
+    logging_steps_override: int | None = None,
+    pack_doc_boundary_override: bool | None = None,
+    bf16_override: bool | None = None,
 ) -> Any:
     from trainlm import TrainLMTrainingArguments
 
-    save_strategy, save_steps = resolve_save_strategy_and_steps(cfg.get("save_steps"))
+    raw_save_steps = save_steps_override if save_steps_override is not None else cfg.get("save_steps")
+    save_strategy, save_steps = resolve_save_strategy_and_steps(raw_save_steps)
+    raw_save_total_limit = (
+        save_total_limit_override
+        if save_total_limit_override is not None
+        else cfg.get("save_total_limit")
+    )
+    save_total_limit = (
+        int(raw_save_total_limit)
+        if raw_save_total_limit is not None and save_strategy == "steps"
+        else None
+    )
     remat = resolve_loss_rematerialization(
         str(cfg.get("loss_rematerialization", "auto")), accel_kind=accel_kind
     )
@@ -108,39 +168,94 @@ def build_stage_training_arguments(
         int(cfg.get("logits_chunk_size", 2048)), accel_kind=accel_kind
     )
     seq_len = int(seq_len_override if seq_len_override is not None else cfg.get("sequence_length", 2048))
+
+    # Resolve mutually exclusive training budgets cleanly: explicit CLI overrides
+    # (--max-steps / --max-tokens) clear num_train_epochs so distributed TPU v5e-8
+    # DDP runs never hit TrainLMTrainingArguments epoch restrictions.
+    if max_steps_override is not None:
+        resolved_max_steps: int | None = int(max_steps_override)
+        resolved_max_tokens: int | None = int(max_tokens_override) if max_tokens_override is not None else None
+        resolved_epochs: float | None = None
+    elif max_tokens_override is not None:
+        resolved_max_steps = None
+        resolved_max_tokens = int(max_tokens_override)
+        resolved_epochs = None
+    else:
+        resolved_max_steps = cfg.get("max_steps")
+        resolved_max_tokens = cfg.get("max_tokens")
+        resolved_epochs = cfg.get("num_train_epochs")
+
+    packing = bool(
+        pack_doc_boundary_override
+        if pack_doc_boundary_override is not None
+        else cfg.get("pack_doc_boundary_mask", True)
+    )
+    grad_ckpt = bool(
+        gradient_checkpointing_override
+        if gradient_checkpointing_override is not None
+        else cfg.get("gradient_checkpointing", False)
+    )
+    use_bf16 = (
+        bool(bf16_override)
+        if bf16_override is not None
+        else (bool(cfg.get("bf16", True)) and accel_kind in {"tpu", "cuda"})
+    )
+
     return TrainLMTrainingArguments(
         output_dir=str(output_dir),
         accelerator="native_tpu" if accel_kind == "tpu" else ("cuda" if accel_kind == "cuda" else "cpu"),
-        per_device_train_batch_size=int(cfg.get("per_device_train_batch_size", 8)),
-        gradient_accumulation_steps=int(cfg.get("gradient_accumulation_steps", 1)),
+        per_device_train_batch_size=int(
+            batch_size_override
+            if batch_size_override is not None
+            else cfg.get("per_device_train_batch_size", 8)
+        ),
+        gradient_accumulation_steps=int(
+            grad_accum_override
+            if grad_accum_override is not None
+            else cfg.get("gradient_accumulation_steps", 1)
+        ),
         sequence_length=seq_len,
-        max_steps=max_steps_override if max_steps_override is not None else cfg.get("max_steps"),
-        max_tokens=max_tokens_override if max_tokens_override is not None else cfg.get("max_tokens"),
-        num_train_epochs=cfg.get("num_train_epochs"),
-        optim=str(cfg.get("optim", "muon")),
-        learning_rate=float(cfg.get("learning_rate", 3e-4)),
+        max_steps=resolved_max_steps,
+        max_tokens=resolved_max_tokens,
+        num_train_epochs=resolved_epochs,
+        optim=str(optim_override or cfg.get("optim", "muon")),
+        learning_rate=float(
+            learning_rate_override
+            if learning_rate_override is not None
+            else cfg.get("learning_rate", 3e-4)
+        ),
         weight_decay=float(cfg.get("weight_decay", 0.1)),
         max_grad_norm=float(cfg.get("max_grad_norm", 1.0)),
         lr_scheduler_type=str(cfg.get("lr_scheduler_type", "wso")),
         wsd_stable_fraction=cfg.get("wsd_stable_fraction"),
         wsd_decay_style=str(cfg.get("wsd_decay_style", "linear")),
-        warmup_steps=int(cfg.get("warmup_steps", 0)),
+        warmup_steps=int(
+            warmup_steps_override
+            if warmup_steps_override is not None
+            else cfg.get("warmup_steps", 0)
+        ),
         min_lr_ratio=float(cfg.get("min_lr_ratio", 0.0)),
         z_loss_weight=float(cfg.get("z_loss_weight", 1e-4)),
         ema_decay=cfg.get("ema_decay"),
         loss_implementation=str(cfg.get("loss_implementation", "chunked_linear")),
         logits_chunk_size=chunk_size,
         loss_rematerialization=remat,
-        packing=bool(cfg.get("pack_doc_boundary_mask", True)),
+        packing=packing,
+        gradient_checkpointing=grad_ckpt,
         distributed_strategy=str(
             distributed_strategy_override or cfg.get("distributed_strategy", "ddp")
         ),
-        bf16=bool(cfg.get("bf16", True)) and accel_kind in {"tpu", "cuda"},
+        bf16=use_bf16,
         torch_compile=(not no_compile) and accel_kind in {"tpu", "cuda"},
         tpu_compile_cache_dir=str(cfg.get("tpu_compile_cache_dir", "auto")),
         save_strategy=save_strategy,
         save_steps=save_steps,
-        logging_steps=int(cfg.get("logging_steps", 10)),
+        save_total_limit=save_total_limit,
+        logging_steps=int(
+            logging_steps_override
+            if logging_steps_override is not None
+            else cfg.get("logging_steps", 10)
+        ),
         report_to="none",
     )
 
@@ -162,6 +277,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.rope_theta is not None
         else (float(cfg["rope_theta"]) if cfg.get("rope_theta") is not None else None)
     )
+    pack_doc_boundary = bool(
+        args.pack_doc_boundary_mask
+        if args.pack_doc_boundary_mask is not None
+        else cfg.get("pack_doc_boundary_mask", True)
+    )
 
     if not args.dry_run:
         configure_preimport_tpu_compile_cache(args.compile_cache_dir)
@@ -182,6 +302,7 @@ def main(argv: list[str] | None = None) -> int:
                 num_hidden_layers=4 if arch_preset == "laughlm_micro_44m" else 2,
                 max_position_embeddings=32,
                 rope_theta=rope_theta,
+                use_attn_output_gate=args.use_attn_output_gate,
                 use_pallas_recurrent_norm=False,
             )
             t_args = TrainLMTrainingArguments(
@@ -197,7 +318,7 @@ def main(argv: list[str] | None = None) -> int:
                 torch_compile=False,
                 loss_implementation="chunked_linear",
                 logits_chunk_size=32,
-                optim=str(cfg.get("optim", "muon")),
+                optim=str(args.optim or cfg.get("optim", "muon")),
                 lr_scheduler_type=str(cfg.get("lr_scheduler_type", "wso")),
                 z_loss_weight=float(cfg.get("z_loss_weight", 1e-4)),
                 report_to="none",
@@ -224,6 +345,17 @@ def main(argv: list[str] | None = None) -> int:
         max_tokens_override=args.max_tokens,
         seq_len_override=seq_len,
         distributed_strategy_override=args.distributed_strategy,
+        batch_size_override=args.per_device_train_batch_size,
+        grad_accum_override=args.gradient_accumulation_steps,
+        gradient_checkpointing_override=args.gradient_checkpointing,
+        learning_rate_override=args.learning_rate,
+        warmup_steps_override=args.warmup_steps,
+        optim_override=args.optim,
+        save_steps_override=args.save_steps,
+        save_total_limit_override=args.save_total_limit,
+        logging_steps_override=args.logging_steps,
+        pack_doc_boundary_override=args.pack_doc_boundary_mask,
+        bf16_override=args.bf16,
     )
     model = build_qna_model(
         arch_preset,
@@ -231,7 +363,8 @@ def main(argv: list[str] | None = None) -> int:
         vocab_size=vocab_size,
         max_position_embeddings=seq_len,
         rope_theta=rope_theta,
-        pack_doc_boundary_mask=bool(cfg.get("pack_doc_boundary_mask", True)),
+        pack_doc_boundary_mask=pack_doc_boundary,
+        use_attn_output_gate=args.use_attn_output_gate,
         use_pallas_recurrent_norm=(not args.no_pallas_recurrent_norm) and accel_kind == "tpu",
     )
     tokenizer = None

@@ -77,6 +77,11 @@ def _resolve_flex_attention() -> tuple[Any | None, Any | None]:
     return _FLEX_ATTENTION_FN, _FLEX_CREATE_BLOCK_MASK
 
 
+def _is_torch_compiling() -> bool:
+    is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+    return bool(callable(is_compiling) and is_compiling())
+
+
 def compute_segment_cu_seqlens(segment_ids: torch.Tensor) -> tuple[torch.Tensor, int]:
     """Convert packed 2D ``segment_ids`` ``[B, S]`` into FlashAttention varlen ``(cu_seqlens, max_seqlen)``."""
     if segment_ids.ndim != 2:
@@ -91,7 +96,10 @@ def compute_segment_cu_seqlens(segment_ids: torch.Tensor) -> tuple[torch.Tensor,
     starts = torch.nonzero(is_start.reshape(-1), as_tuple=False).reshape(-1).to(torch.int32)
     total_tokens = segment_ids.new_tensor([batch_size * seq_len], dtype=torch.int32)
     cu_seqlens = torch.cat([starts, total_tokens], dim=0)
-    max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
+    if _is_torch_compiling():
+        max_seqlen = int(seq_len)
+    else:
+        max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
     return cu_seqlens, max_seqlen
 
 
@@ -112,19 +120,19 @@ def build_gpu_doc_mask(
     if seq_len <= 0:
         return None
 
-    varlen_fn = _resolve_flash_attn_varlen_func()
-    if callable(varlen_fn) and head_dim <= 256:
-        cu_seqlens, max_seqlen = compute_segment_cu_seqlens(segment_ids)
-        return ("flash_varlen", (cu_seqlens, max_seqlen))
-
+    compiling = _is_torch_compiling()
     flex_fn, create_mask_fn = _resolve_flex_attention()
-    if (
-        callable(flex_fn)
-        and callable(create_mask_fn)
-        and dropout_p == 0.0
-        and seq_len % 128 == 0
-        and head_dim in {64, 128, 256}
-    ):
+
+    def _try_flex_block_mask() -> tuple[str, Any] | None:
+        if not (
+            callable(flex_fn)
+            and callable(create_mask_fn)
+            and dropout_p == 0.0
+            and seq_len % 128 == 0
+            and head_dim in {64, 128, 256}
+        ):
+            return None
+
         def _doc_causal_mask(
             b: torch.Tensor,
             h: torch.Tensor,
@@ -158,7 +166,18 @@ def build_gpu_doc_mask(
             return ("flex_attention", block_mask)
         except (RuntimeError, ValueError, TypeError, NotImplementedError):
             return None
-    return None
+
+    if compiling:
+        flex_result = _try_flex_block_mask()
+        if flex_result is not None:
+            return flex_result
+
+    varlen_fn = _resolve_flash_attn_varlen_func()
+    if callable(varlen_fn) and head_dim <= 256:
+        cu_seqlens, max_seqlen = compute_segment_cu_seqlens(segment_ids)
+        return ("flash_varlen", (cu_seqlens, max_seqlen))
+
+    return _try_flex_block_mask()
 
 
 def _assert_finite(
