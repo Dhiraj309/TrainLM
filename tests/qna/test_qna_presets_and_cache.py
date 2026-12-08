@@ -114,3 +114,100 @@ def test_trainlm_qna_preset_static_kv_cache_prefill_decode_parity() -> None:
                 cache_position=torch.tensor([pos], dtype=torch.long),
             )
             torch.testing.assert_close(step.logits[:, 0, :], full_logits[:, pos, :], atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("preset_name", "expected_min", "expected_max", "hidden", "layers", "heads", "kv_heads", "ff"),
+    [
+        ("trainlm_small_165m", 155_000_000, 175_000_000, 768, 22, 6, 2, 2048),
+        ("trainlm_medium_385m", 375_000_000, 395_000_000, 1024, 28, 8, 4, 3072),
+        ("trainlm_big_1b", 980_000_000, 1_050_000_000, 1536, 35, 12, 4, 4608),
+    ],
+)
+def test_multi_size_32k_presets_alignment_and_param_counts(
+    preset_name: str,
+    expected_min: int,
+    expected_max: int,
+    hidden: int,
+    layers: int,
+    heads: int,
+    kv_heads: int,
+    ff: int,
+) -> None:
+    cfg = build_qna_model_config(preset_name)
+    assert cfg.vocab_size == 32768
+    assert cfg.hidden_size == hidden
+    assert cfg.num_hidden_layers == layers
+    assert cfg.num_attention_heads == heads
+    assert cfg.num_key_value_heads == kv_heads
+    assert cfg.head_dim == 128
+    assert cfg.intermediate_size == ff
+    assert cfg.tie_word_embeddings is True
+    assert cfg.use_qk_norm is True
+    assert cfg.use_value_residual is True
+    assert cfg.deep_init_scale is True
+    for dim in (cfg.vocab_size, cfg.hidden_size, cfg.head_dim, cfg.intermediate_size):
+        assert dim % 128 == 0
+
+    with torch.device("meta"):
+        model = TrainLMForCausalLM(cfg)
+    unique_params = count_unique_parameters(model)
+    assert expected_min <= unique_params <= expected_max
+
+
+def test_weights_only_cross_device_resume_and_rope_context_extension(tmp_path) -> None:
+    from trainlm.qna.presets import load_weights_only_checkpoint
+
+    torch.manual_seed(17)
+    base_cfg = build_qna_model_config(
+        "trainlm_qna_85m",
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=128,
+        max_position_embeddings=64,
+        rope_theta=100000.0,
+    )
+    model = TrainLMForCausalLM(base_cfg)
+
+    # 1. Reload from HF snapshot directory with 2048->4096-style sequence + rope_theta extension.
+    hf_dir = tmp_path / "hf_snap"
+    model.save_pretrained(hf_dir)
+    ext_from_hf = load_weights_only_checkpoint(
+        hf_dir,
+        max_position_embeddings=128,
+        rope_theta=500000.0,
+    )
+    assert ext_from_hf.config.max_position_embeddings == 128
+    assert ext_from_hf.config.rope_theta == pytest.approx(500000.0)
+    for layer in ext_from_hf.model.layers:
+        assert layer.self_attn.rotary_emb.rope_theta == pytest.approx(500000.0)
+    assert torch.equal(model.model.embed_tokens.weight, ext_from_hf.model.embed_tokens.weight)
+
+    long_ids = torch.randint(0, 128, (1, 96), dtype=torch.long)
+    with torch.no_grad():
+        logits = ext_from_hf(input_ids=long_ids).logits
+    assert logits.shape == (1, 96, 128)
+
+    # 2. Reload weights-only from trainer_state.pt (ignoring optimizer state).
+    pt_path = tmp_path / "trainer_state.pt"
+    prefixed_sd = {f"_orig_mod.{k}": v for k, v in model.state_dict().items()}
+    torch.save({"model": prefixed_sd, "optimizer": {"dummy": 1}, "step": 42}, pt_path)
+    ext_from_pt = load_weights_only_checkpoint(
+        pt_path,
+        arch_preset="trainlm_qna_85m",
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=128,
+        max_position_embeddings=128,
+        rope_theta=500000.0,
+    )
+    assert ext_from_pt.config.max_position_embeddings == 128
+    assert ext_from_pt.config.rope_theta == pytest.approx(500000.0)
+    assert torch.equal(model.model.layers[0].self_attn.q_proj.weight, ext_from_pt.model.layers[0].self_attn.q_proj.weight)
+

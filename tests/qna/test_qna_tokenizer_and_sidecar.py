@@ -224,3 +224,86 @@ def test_python_edu_excluded_by_default_and_guarded_when_enabled(monkeypatch: py
     assert "Inline doc from fineweb-edu-dedup" in docs
     assert "Inline doc from cosmopedia-v2" in docs
     assert any("def fetched_abc123" in d for d in docs)
+
+
+def test_25b_direct_text_loader_gated_error_missing_columns_and_smoltalk2(tmp_path: Path) -> None:
+    from trainlm.qna.data_prep import (
+        CorpusSourceSpec,
+        FINEPDFS_DCLM_FINEWEB_REPO,
+        STARCODERDATA_REPO,
+        build_stage1_25b_sources,
+        stream_smoltalk2_documents,
+        stream_smoltalk2_preferences,
+        stream_smoltalk2_sft_trajectories,
+        stream_stage1_25b_corpus,
+        stream_weighted_corpus,
+    )
+
+    sources = build_stage1_25b_sources()
+    repo_ids = {s.repo_id for s in sources}
+    assert FINEPDFS_DCLM_FINEWEB_REPO in repo_ids
+    assert STARCODERDATA_REPO in repo_ids
+
+    def _fake_loader(repo_id: str, config_name: str | None = None, **kwargs):
+        if repo_id == STARCODERDATA_REPO and not kwargs.get("token"):
+            raise RuntimeError("401 Client Error: Gated dataset requires authentication.")
+        if repo_id == FINEPDFS_DCLM_FINEWEB_REPO:
+            return [{"text": "finepdfs sample document"}]
+        if repo_id == "HuggingFaceFW/finephrase":
+            return [{"phrase": "finephrase sample document"}]
+        if repo_id == STARCODERDATA_REPO:
+            return [{"content": f"def star_{kwargs.get('data_dir')}(): pass"}]
+        if repo_id == "HuggingFaceTB/finemath":
+            return [{"text": f"finemath {config_name} problem"}]
+        if repo_id == "HuggingFaceTB/smoltalk2":
+            if config_name == "Mid":
+                return [{"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]}]
+            if config_name == "SFT":
+                return [{"messages": [{"role": "user", "content": "q"}, {"role": "tool", "content": "3"}, {"role": "assistant", "content": "ans"}]}]
+            if config_name == "Preference":
+                return [{"prompt": "p", "chosen": "good", "rejected": "bad"}]
+        raise AssertionError(f"Unexpected dataset call: {repo_id}, {config_name}, {kwargs}")
+
+    with pytest.raises(PermissionError, match="huggingface.co/datasets/bigcode/starcoderdata"):
+        list(stream_stage1_25b_corpus(max_total_documents=5, hf_token=None, loader_fn=_fake_loader))
+
+    mixed = list(
+        stream_stage1_25b_corpus(
+            max_total_documents=10,
+            hf_token="hf_test_token",
+            loader_fn=_fake_loader,
+        )
+    )
+    assert any("finepdfs" in doc for doc in mixed)
+    assert any("finephrase" in doc for doc in mixed)
+    assert any("star_python" in doc for doc in mixed)
+    assert any("finemath" in doc for doc in mixed)
+
+    bad_spec = (CorpusSourceSpec(repo_id="custom/broken", text_columns=("text",)),)
+    with pytest.raises(ValueError, match="observed keys"):
+        list(
+            stream_weighted_corpus(
+                bad_spec,
+                loader_fn=lambda *_a, **_kw: [{"wrong_col": "x"} for _ in range(12)],
+            )
+        )
+
+    mid_docs = list(stream_smoltalk2_documents(include_builtin_traces=False, loader_fn=_fake_loader))
+    assert len(mid_docs) == 1 and USER_TOKEN in mid_docs[0] and ASSISTANT_TOKEN in mid_docs[0]
+
+    sft_turns = list(stream_smoltalk2_sft_trajectories(include_builtin_seed=False, loader_fn=_fake_loader))
+    assert sft_turns[0][1]["role"] == "tool_out"
+
+    prefs = list(stream_smoltalk2_preferences(loader_fn=_fake_loader))
+    assert prefs == [{"prompt": "p", "chosen": "good", "rejected": "bad"}]
+
+    from scripts.qna import build_tokenizer
+
+    tok_32k_dir = tmp_path / "tok_165m"
+    assert (
+        build_tokenizer.main(
+            ["--output-dir", str(tok_32k_dir), "--arch-preset", "trainlm_small_165m", "--vocab-size", "512", "--min-frequency", "1", "--dry-run"]
+        )
+        == 0
+    )
+
