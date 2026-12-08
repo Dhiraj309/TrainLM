@@ -29,10 +29,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--output-dir", required=True, help="Output directory for tokenizer files.")
     parser.add_argument(
+        "--arch-preset",
+        default=None,
+        choices=(
+            "trainlm_qna_85m",
+            "laughlm_micro_44m",
+            "trainlm_small_165m",
+            "trainlm_medium_385m",
+            "trainlm_big_1b",
+        ),
+        help="Optional model preset used to choose default vocab_size (16384 vs 32768).",
+    )
+    parser.add_argument(
         "--vocab-size",
         type=int,
-        default=16384,
-        help="Target BPE vocabulary size (default: 16384; typically 8192-32768).",
+        default=None,
+        help="Target BPE vocabulary size (default: preset-derived 16384 or 32768).",
     )
     parser.add_argument("--min-frequency", type=int, default=2)
     parser.add_argument(
@@ -52,6 +64,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--dataset-config", default="fineweb-edu-dedup")
     parser.add_argument("--max-texts", type=int, default=50_000)
+    parser.add_argument("--hf-token", default=None, help="Optional HF Hub token (or HF_TOKEN env var).")
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -73,7 +86,13 @@ def _iter_corpus_texts(args: argparse.Namespace) -> Any:
             "Streaming tokenizer training texts requires 'datasets'. "
             "Pass --corpus-file or --dry-run, or install `trainlm[pretraining]`."
         ) from exc
-    ds = load_dataset(args.dataset_id, args.dataset_config, split="train", streaming=True)
+    ds_kwargs: dict[str, Any] = {"split": "train", "streaming": True}
+    if args.hf_token is not None:
+        ds_kwargs["token"] = args.hf_token
+    if args.dataset_config and str(args.dataset_config).lower() != "none":
+        ds = load_dataset(args.dataset_id, args.dataset_config, **ds_kwargs)
+    else:
+        ds = load_dataset(args.dataset_id, **ds_kwargs)
     texts: list[str] = []
     for row in ds:
         raw = str(row.get("text") or row.get("content") or "").strip()
@@ -86,10 +105,17 @@ def _iter_corpus_texts(args: argparse.Namespace) -> Any:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    from trainlm.qna.presets import resolve_preset_vocab_size
     from trainlm.qna.tokenizer import (
         build_qna_bpe_tokenizer,
         extend_hf_tokenizer,
         validate_qna_tokenizer,
+    )
+
+    vocab_size = (
+        int(args.vocab_size)
+        if args.vocab_size is not None
+        else resolve_preset_vocab_size(args.arch_preset or "trainlm_qna_85m")
     )
 
     if args.base_tokenizer is not None:
@@ -98,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
         texts = _iter_corpus_texts(args)
         tok = build_qna_bpe_tokenizer(
             texts,
-            vocab_size=args.vocab_size,
+            vocab_size=vocab_size,
             min_frequency=args.min_frequency,
             output_dir=args.output_dir,
         )

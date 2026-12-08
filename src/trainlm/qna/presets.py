@@ -1,4 +1,4 @@
-"""Model presets for TrainLM's from-scratch tool-using Q&A pipeline."""
+"""Model presets, weights-only cross-device loading, and RoPE context extension."""
 
 from __future__ import annotations
 
@@ -7,67 +7,170 @@ from typing import Any
 
 from trainlm.config import LaughLMLoopConfig, TrainLMConfig
 
-QNA_ARCH_PRESETS = ("trainlm_qna_85m", "laughlm_micro_44m")
+QNA_ARCH_PRESETS = (
+    "trainlm_qna_85m",
+    "laughlm_micro_44m",
+    "trainlm_small_165m",
+    "trainlm_medium_385m",
+    "trainlm_big_1b",
+)
+
+DEFAULT_PRESET_VOCAB_SIZES: dict[str, int] = {
+    "trainlm_qna_85m": 16384,
+    "laughlm_micro_44m": 16384,
+    "trainlm_small_165m": 32768,
+    "trainlm_medium_385m": 32768,
+    "trainlm_big_1b": 32768,
+}
+
+
+def resolve_preset_vocab_size(
+    arch_preset: str,
+    vocab_size: int | None = None,
+) -> int:
+    """Return explicit vocab_size or the preset's native vocab size (16k vs 32k)."""
+    if vocab_size is not None:
+        return int(vocab_size)
+    if arch_preset not in DEFAULT_PRESET_VOCAB_SIZES:
+        raise ValueError(
+            f"Unsupported arch_preset {arch_preset!r}; expected one of {QNA_ARCH_PRESETS}."
+        )
+    return int(DEFAULT_PRESET_VOCAB_SIZES[arch_preset])
 
 
 def build_qna_model_config(
     arch_preset: str = "trainlm_qna_85m",
     *,
-    vocab_size: int = 16384,
+    vocab_size: int | None = None,
     max_position_embeddings: int = 2048,
+    rope_theta: float | None = None,
     pack_doc_boundary_mask: bool = False,
     use_pallas_recurrent_norm: bool = True,
     **overrides: Any,
 ) -> TrainLMConfig:
-    """Build a TPU-aligned Q&A model configuration from a named architecture preset."""
+    """Build a 128-aligned dense or looped TrainLM configuration from a preset name."""
+    resolved_vocab = resolve_preset_vocab_size(arch_preset, vocab_size)
+    common_kwargs: dict[str, Any] = {
+        "vocab_size": resolved_vocab,
+        "max_position_embeddings": int(max_position_embeddings),
+        "pack_doc_boundary_mask": bool(pack_doc_boundary_mask),
+    }
+    if rope_theta is not None:
+        common_kwargs["rope_theta"] = float(rope_theta)
+    common_kwargs.update(overrides)
+
     if arch_preset == "trainlm_qna_85m":
-        return TrainLMConfig.trainlm_qna_85m(
-            vocab_size=int(vocab_size),
-            max_position_embeddings=int(max_position_embeddings),
-            pack_doc_boundary_mask=bool(pack_doc_boundary_mask),
-            **overrides,
-        )
+        return TrainLMConfig.trainlm_qna_85m(**common_kwargs)
+    if arch_preset == "trainlm_small_165m":
+        return TrainLMConfig.trainlm_small_165m(**common_kwargs)
+    if arch_preset == "trainlm_medium_385m":
+        return TrainLMConfig.trainlm_medium_385m(**common_kwargs)
+    if arch_preset == "trainlm_big_1b":
+        return TrainLMConfig.trainlm_big_1b(**common_kwargs)
     if arch_preset == "laughlm_micro_44m":
         defaults: dict[str, Any] = {
-            "vocab_size": int(vocab_size),
             "pad_token_id": 0,
             "bos_token_id": 1,
             "eos_token_id": 2,
-            "max_position_embeddings": int(max_position_embeddings),
-            "pack_doc_boundary_mask": bool(pack_doc_boundary_mask),
             "use_qk_norm": True,
             "use_value_residual": True,
             "deep_init_scale": True,
             "use_pallas_recurrent_norm": bool(use_pallas_recurrent_norm),
         }
-        if "qk_norm" in overrides:
-            defaults["use_qk_norm"] = bool(overrides.pop("qk_norm"))
-        defaults.update(overrides)
+        if "qk_norm" in common_kwargs:
+            defaults["use_qk_norm"] = bool(common_kwargs.pop("qk_norm"))
+        defaults.update(common_kwargs)
         return LaughLMLoopConfig.laughlm_micro_44m(**defaults)
     raise ValueError(
         f"Unsupported arch_preset {arch_preset!r}; expected one of {QNA_ARCH_PRESETS}."
     )
 
 
-def build_qna_model(
-    arch_preset: str = "trainlm_qna_85m",
+def apply_context_extension_overrides(
+    model: Any,
     *,
-    init_checkpoint: str | Path | None = None,
-    vocab_size: int = 16384,
-    max_position_embeddings: int = 2048,
+    max_position_embeddings: int | None = None,
+    rope_theta: float | None = None,
+) -> Any:
+    """Update ``max_position_embeddings`` and live RoPE ``rope_theta`` modules cleanly."""
+    if max_position_embeddings is not None:
+        model.config.max_position_embeddings = int(max_position_embeddings)
+    if rope_theta is not None:
+        theta = float(rope_theta)
+        model.config.rope_theta = theta
+        for module in model.modules():
+            if hasattr(module, "rope_theta"):
+                module.rope_theta = theta
+    return model
+
+
+def _load_state_dict_from_file(path: Path) -> dict[str, Any]:
+    import torch
+
+    if path.suffix == ".safetensors":
+        try:
+            from safetensors.torch import load_file
+        except ImportError as exc:
+            raise RuntimeError(
+                "Loading '.safetensors' checkpoints requires the 'safetensors' package."
+            ) from exc
+        raw = load_file(str(path), device="cpu")
+    else:
+        raw = torch.load(path, map_location="cpu", weights_only=False)
+        if isinstance(raw, dict) and isinstance(raw.get("model"), dict):
+            raw = raw["model"]
+    if not isinstance(raw, dict):
+        raise ValueError(f"Unsupported checkpoint state_dict payload in {path}.")
+    return {
+        k.removeprefix("_orig_mod.").removeprefix("module."): v
+        for k, v in raw.items()
+    }
+
+
+def load_weights_only_checkpoint(
+    checkpoint_path: str | Path,
+    *,
+    arch_preset: str = "trainlm_qna_85m",
+    vocab_size: int | None = None,
+    max_position_embeddings: int | None = None,
+    rope_theta: float | None = None,
     pack_doc_boundary_mask: bool = False,
     use_pallas_recurrent_norm: bool = True,
     **overrides: Any,
 ) -> Any:
-    """Initialize a fresh Q&A causal LM or load from an exported snapshot/checkpoint."""
-    import torch
-
+    """Load only model weights (no optimizer/scheduler state) for cross-device resume."""
     from trainlm.model import LaughLMLoopForCausalLM, TrainLMForCausalLM
 
-    if init_checkpoint is not None:
-        ckpt_path = Path(init_checkpoint)
+    ckpt_path = Path(checkpoint_path).expanduser().resolve()
+    if not ckpt_path.exists():
+        raise FileNotFoundError(f"Checkpoint path does not exist: {ckpt_path}")
+
+    if ckpt_path.is_file():
+        cfg = build_qna_model_config(
+            arch_preset,
+            vocab_size=vocab_size,
+            max_position_embeddings=max_position_embeddings or 2048,
+            rope_theta=rope_theta,
+            pack_doc_boundary_mask=pack_doc_boundary_mask,
+            use_pallas_recurrent_norm=use_pallas_recurrent_norm,
+            **overrides,
+        )
+        model_cls = (
+            LaughLMLoopForCausalLM
+            if isinstance(cfg, LaughLMLoopConfig)
+            else TrainLMForCausalLM
+        )
+        model = model_cls(cfg)
+        state_dict = _load_state_dict_from_file(ckpt_path)
+        model.load_state_dict(state_dict, strict=True)
+        if hasattr(model, "tie_weights"):
+            model.tie_weights()
+    else:
         model_dir = ckpt_path / "model" if (ckpt_path / "model").is_dir() else ckpt_path
         trainer_state = ckpt_path / "trainer_state.pt"
+        safetensors_file = model_dir / "model.safetensors"
+        pytorch_bin = model_dir / "pytorch_model.bin"
+
         if (model_dir / "config.json").is_file():
             cfg_cls = (
                 LaughLMLoopForCausalLM
@@ -80,11 +183,17 @@ def build_qna_model(
                 from transformers import AutoModelForCausalLM
 
                 model = AutoModelForCausalLM.from_pretrained(str(model_dir))
-        elif trainer_state.is_file():
+        elif trainer_state.is_file() or safetensors_file.is_file() or pytorch_bin.is_file():
+            weight_file = (
+                trainer_state
+                if trainer_state.is_file()
+                else (safetensors_file if safetensors_file.is_file() else pytorch_bin)
+            )
             cfg = build_qna_model_config(
                 arch_preset,
                 vocab_size=vocab_size,
-                max_position_embeddings=max_position_embeddings,
+                max_position_embeddings=max_position_embeddings or 2048,
+                rope_theta=rope_theta,
                 pack_doc_boundary_mask=pack_doc_boundary_mask,
                 use_pallas_recurrent_norm=use_pallas_recurrent_norm,
                 **overrides,
@@ -95,27 +204,59 @@ def build_qna_model(
                 else TrainLMForCausalLM
             )
             model = model_cls(cfg)
-            payload = torch.load(trainer_state, map_location="cpu", weights_only=False)
-            state_dict = {
-                k.removeprefix("_orig_mod.").removeprefix("module."): v
-                for k, v in payload["model"].items()
-            }
+            state_dict = _load_state_dict_from_file(weight_file)
             model.load_state_dict(state_dict, strict=True)
+            if hasattr(model, "tie_weights"):
+                model.tie_weights()
         else:
             from transformers import AutoModelForCausalLM
 
             model = AutoModelForCausalLM.from_pretrained(str(model_dir))
-        if pack_doc_boundary_mask:
-            model.config.pack_doc_boundary_mask = True
-        if isinstance(model.config, LaughLMLoopConfig):
-            model.config.use_pallas_recurrent_norm = bool(use_pallas_recurrent_norm)
-        model.config.use_cache = False
-        return model
+
+    if pack_doc_boundary_mask:
+        model.config.pack_doc_boundary_mask = True
+    if isinstance(model.config, LaughLMLoopConfig):
+        model.config.use_pallas_recurrent_norm = bool(use_pallas_recurrent_norm)
+    apply_context_extension_overrides(
+        model,
+        max_position_embeddings=max_position_embeddings,
+        rope_theta=rope_theta,
+    )
+    model.config.use_cache = False
+    return model
+
+
+def build_qna_model(
+    arch_preset: str = "trainlm_qna_85m",
+    *,
+    init_checkpoint: str | Path | None = None,
+    vocab_size: int | None = None,
+    max_position_embeddings: int = 2048,
+    rope_theta: float | None = None,
+    pack_doc_boundary_mask: bool = False,
+    use_pallas_recurrent_norm: bool = True,
+    **overrides: Any,
+) -> Any:
+    """Initialize a fresh TrainLM causal LM or load weights from a checkpoint."""
+    from trainlm.model import LaughLMLoopForCausalLM, TrainLMForCausalLM
+
+    if init_checkpoint is not None:
+        return load_weights_only_checkpoint(
+            init_checkpoint,
+            arch_preset=arch_preset,
+            vocab_size=vocab_size,
+            max_position_embeddings=max_position_embeddings,
+            rope_theta=rope_theta,
+            pack_doc_boundary_mask=pack_doc_boundary_mask,
+            use_pallas_recurrent_norm=use_pallas_recurrent_norm,
+            **overrides,
+        )
 
     cfg = build_qna_model_config(
         arch_preset,
         vocab_size=vocab_size,
         max_position_embeddings=max_position_embeddings,
+        rope_theta=rope_theta,
         pack_doc_boundary_mask=pack_doc_boundary_mask,
         use_pallas_recurrent_norm=use_pallas_recurrent_norm,
         **overrides,
@@ -139,8 +280,12 @@ def count_unique_parameters(model: Any) -> int:
 
 
 __all__ = [
+    "DEFAULT_PRESET_VOCAB_SIZES",
     "QNA_ARCH_PRESETS",
+    "apply_context_extension_overrides",
     "build_qna_model",
     "build_qna_model_config",
     "count_unique_parameters",
+    "load_weights_only_checkpoint",
+    "resolve_preset_vocab_size",
 ]

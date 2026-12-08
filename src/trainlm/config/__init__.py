@@ -3,7 +3,14 @@ Configuration package for TrainLM.
 """
 
 from .checkpoint import CheckpointConfig
-from .configuration_trainlm import LaughLMLoopConfig, TrainLMConfig, trainlm_qna_85m
+from .configuration_trainlm import (
+    LaughLMLoopConfig,
+    TrainLMConfig,
+    trainlm_big_1b,
+    trainlm_medium_385m,
+    trainlm_qna_85m,
+    trainlm_small_165m,
+)
 from .dataset import DatasetConfig, DatasetSource
 from .evaluation import EvaluationConfig
 from .loss import LossConfig
@@ -23,6 +30,9 @@ __all__ = [
     "LaughLMLoopConfig",
     "TrainLMConfig",
     "trainlm_qna_85m",
+    "trainlm_small_165m",
+    "trainlm_medium_385m",
+    "trainlm_big_1b",
     "TrainConfig",
     "DatasetSource",
     "DatasetConfig",
