@@ -506,15 +506,71 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                     else:
                         param.add_(orth, alpha=-float(lr) * scale)
             else:
-                beta1, beta2 = group.get("betas", (0.9, 0.95))
-                eps = float(group.get("eps", 1e-8))
-                for param in group["params"]:
-                    grad = param.grad
-                    if grad is None:
-                        continue
-                    if grad.is_sparse:
-                        raise RuntimeError("HybridMuonAdamW does not support sparse gradients.")
+                self._step_adamw_group(
+                    group,
+                    lr=lr,
+                    weight_decay=weight_decay,
+                    cautious_wd=cautious_wd,
+                )
 
+        return loss
+
+    @staticmethod
+    def _foreach_scale_with_scalars(
+        tensors: list[torch.Tensor],
+        scalars: list[torch.Tensor],
+        *,
+        div: bool,
+    ) -> list[torch.Tensor]:
+        op_name = "_foreach_div" if div else "_foreach_mul"
+        fn = getattr(torch, op_name, None)
+        if callable(fn):
+            try:
+                return list(fn(tensors, scalars))
+            except RuntimeError:
+                pass
+        if div:
+            return [t / s for t, s in zip(tensors, scalars)]
+        return [t * s for t, s in zip(tensors, scalars)]
+
+    def _step_adamw_group(
+        self,
+        group: Mapping[str, Any],
+        *,
+        lr: float | torch.Tensor,
+        weight_decay: float,
+        cautious_wd: bool,
+    ) -> None:
+        beta1, beta2 = group.get("betas", (0.9, 0.95))
+        eps = float(group.get("eps", 1e-8))
+
+        buckets: dict[tuple[torch.device, torch.dtype], list[tuple[nn.Parameter, torch.Tensor]]] = {}
+        for param in group["params"]:
+            grad = param.grad
+            if grad is None:
+                continue
+            if grad.is_sparse:
+                raise RuntimeError("HybridMuonAdamW does not support sparse gradients.")
+            key = (param.device, param.dtype)
+            buckets.setdefault(key, []).append((param, grad))
+
+        has_foreach = all(
+            callable(getattr(torch, name, None))
+            for name in (
+                "_foreach_add_",
+                "_foreach_lerp_",
+                "_foreach_mul_",
+                "_foreach_addcmul_",
+                "_foreach_sqrt",
+                "_foreach_div",
+                "_foreach_mul",
+            )
+        )
+
+        for (device, param_dtype), pairs in buckets.items():
+            use_foreach = has_foreach and device.type in {"cuda", "cpu"}
+            if not use_foreach:
+                for param, grad in pairs:
                     state = self.state[param]
                     if not state:
                         state["step"] = torch.zeros(
@@ -550,8 +606,104 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                         param.add_((-lr.float() * adam_dir).to(dtype=param.dtype))
                     else:
                         param.add_(adam_dir.to(dtype=param.dtype), alpha=-float(lr))
+                continue
 
-        return loss
+            params: list[torch.Tensor] = []
+            grads: list[torch.Tensor] = []
+            steps: list[torch.Tensor] = []
+            exp_avgs: list[torch.Tensor] = []
+            exp_avg_sqs: list[torch.Tensor] = []
+
+            for param, grad in pairs:
+                state = self.state[param]
+                if not state:
+                    state["step"] = torch.zeros((), dtype=torch.float32, device=device)
+                    state["exp_avg"] = torch.zeros_like(param, dtype=self.mu_dtype)
+                    state["exp_avg_sq"] = torch.zeros_like(param, dtype=self.nu_dtype)
+                params.append(param)
+                grads.append(grad)
+                steps.append(state["step"])
+                exp_avgs.append(state["exp_avg"])
+                exp_avg_sqs.append(state["exp_avg_sq"])
+
+            torch._foreach_add_(steps, 1.0)
+            grads_mu = [
+                g if g.dtype == self.mu_dtype else g.to(dtype=self.mu_dtype)
+                for g in grads
+            ]
+            grads_nu = [
+                g if g.dtype == self.nu_dtype else g.to(dtype=self.nu_dtype)
+                for g in grads
+            ]
+            torch._foreach_lerp_(exp_avgs, grads_mu, 1.0 - beta1)
+            torch._foreach_mul_(exp_avg_sqs, beta2)
+            torch._foreach_addcmul_(exp_avg_sqs, grads_nu, grads_nu, value=1.0 - beta2)
+
+            steps_stack = torch.stack(steps)
+            bc1_list = list((1.0 - (beta1 ** steps_stack)).unbind(0))
+            bc2_sqrt_list = list(torch.sqrt(1.0 - (beta2 ** steps_stack)).unbind(0))
+
+            exp_avgs_f32 = (
+                exp_avgs
+                if self.mu_dtype == torch.float32
+                else [m.float() for m in exp_avgs]
+            )
+            exp_avg_sqs_f32 = (
+                exp_avg_sqs
+                if self.nu_dtype == torch.float32
+                else [v.float() for v in exp_avg_sqs]
+            )
+            sqrt_v = torch._foreach_sqrt(exp_avg_sqs_f32)
+            denoms = self._foreach_scale_with_scalars(sqrt_v, bc2_sqrt_list, div=True)
+            torch._foreach_add_(denoms, eps)
+            raw_dirs = torch._foreach_div(exp_avgs_f32, denoms)
+            adam_dirs = self._foreach_scale_with_scalars(raw_dirs, bc1_list, div=True)
+
+            dirs_param = (
+                adam_dirs
+                if param_dtype == torch.float32
+                else [d.to(dtype=param_dtype) for d in adam_dirs]
+            )
+
+            if weight_decay != 0.0:
+                if cautious_wd:
+                    prods = torch._foreach_mul(dirs_param, params)
+                    if isinstance(lr, torch.Tensor):
+                        lr_p = lr.to(device=device, dtype=param_dtype)
+                        decay_terms = [
+                            torch.where(m >= 0, p * (-weight_decay * lr_p), 0.0)
+                            for m, p in zip(prods, params)
+                        ]
+                        torch._foreach_add_(params, decay_terms)
+                    else:
+                        masked_params = [
+                            torch.where(m >= 0, p, 0.0)
+                            for m, p in zip(prods, params)
+                        ]
+                        torch._foreach_add_(
+                            params, masked_params, alpha=-float(lr) * weight_decay
+                        )
+                else:
+                    if isinstance(lr, torch.Tensor):
+                        decay_factor = 1.0 - weight_decay * lr.to(
+                            device=device, dtype=param_dtype
+                        )
+                        for p in params:
+                            p.mul_(decay_factor)
+                    else:
+                        torch._foreach_mul_(params, 1.0 - float(lr) * weight_decay)
+
+            if isinstance(lr, torch.Tensor):
+                neg_lr_f32 = -lr.to(device=device, dtype=torch.float32)
+                updates = [
+                    (d * neg_lr_f32)
+                    if param_dtype == torch.float32
+                    else (d * neg_lr_f32).to(dtype=param_dtype)
+                    for d in adam_dirs
+                ]
+                torch._foreach_add_(params, updates)
+            else:
+                torch._foreach_add_(params, dirs_param, alpha=-float(lr))
 
     @staticmethod
     def _apply_decoupled_weight_decay(
