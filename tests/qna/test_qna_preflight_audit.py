@@ -548,5 +548,5 @@ def test_hf_xet_async_sync_cache_cleanup_rank0_and_tool_loop_fallback(tmp_path: 
 
     runner._decode_model = _broken_compiled
     trace = runner.run("Count the letter r in strawberry.")
-    assert len(trace.generated_ids) > 0
+    assert len(trace.generated_tokens) > 0
     assert runner._decode_model is runner.model
