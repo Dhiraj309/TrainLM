@@ -541,13 +541,12 @@ def test_hf_xet_async_sync_cache_cleanup_rank0_and_tool_loop_fallback(tmp_path: 
 
     # 5) ToolLoopRunner falls back permanently to eager self.model if _decode_model errors
     eager_model = _tiny_qna_model(len(tok), max_position_embeddings=128, rope_theta=100000.0)
-    runner = ToolLoopRunner(eager_model, tok, device="cpu", compile_decode=False)
+    runner = ToolLoopRunner(eager_model, tok, max_new_tokens=4, compile_decode=False)
 
-    def _broken_compiled(_ids, past_key_values=None, use_cache=True):
+    def _broken_compiled(*_args, **_kwargs):
         raise RuntimeError("simulated CUDA Graph capture failure")
 
     runner._decode_model = _broken_compiled
-    sample_ids = torch.tensor([[1, 5, 6]], dtype=torch.long)
-    out = runner._forward_tokens(sample_ids, past_key_values=None, use_cache=False)
-    assert hasattr(out, "logits")
+    trace = runner.run("Count the letter r in strawberry.")
+    assert len(trace.generated_ids) > 0
     assert runner._decode_model is runner.model
