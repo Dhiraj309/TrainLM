@@ -540,13 +540,21 @@ def test_hf_xet_async_sync_cache_cleanup_rank0_and_tool_loop_fallback(tmp_path: 
     assert saved_snapshots == []
 
     # 5) ToolLoopRunner falls back permanently to eager self.model if _decode_model errors
+    from trainlm.qna.tools import MockSearchBackend
+
     eager_model = _tiny_qna_model(len(tok), max_position_embeddings=128, rope_theta=100000.0)
-    runner = ToolLoopRunner(eager_model, tok, max_new_tokens=4, compile_decode=False)
+    runner = ToolLoopRunner(
+        eager_model,
+        tok,
+        search_backend=MockSearchBackend({}),
+        max_new_tokens=4,
+        compile_decode=False,
+    )
 
     def _broken_compiled(*_args, **_kwargs):
         raise RuntimeError("simulated CUDA Graph capture failure")
 
     runner._decode_model = _broken_compiled
     trace = runner.run("Count the letter r in strawberry.")
-    assert len(trace.generated_tokens) > 0
+    assert trace.generated_tokens > 0
     assert runner._decode_model is runner.model
