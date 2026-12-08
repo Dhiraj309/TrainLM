@@ -99,6 +99,20 @@ def _select_next_token(logits: Any, *, temperature: float = 0.0) -> int:
     return int(torch.multinomial(probs, num_samples=1).item())
 
 
+def _maybe_compile_decode_model(model: Any) -> Any:
+    import torch
+
+    if not isinstance(model, torch.nn.Module):
+        return model
+    compile_fn = getattr(torch, "compile", None)
+    if not callable(compile_fn):
+        return model
+    try:
+        return compile_fn(model, mode="reduce-overhead")
+    except Exception:
+        return model
+
+
 class ToolLoopRunner:
     """Incremental KV-cached decode loop with stop-token ``<|search|>`` and ``<|python|>`` execution."""
 
@@ -115,6 +129,7 @@ class ToolLoopRunner:
         python_timeout_s: float = 3.0,
         search_timeout_s: float = 5.0,
         search_max_results: int = 3,
+        compile_decode: bool = False,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -126,6 +141,10 @@ class ToolLoopRunner:
         self.python_timeout_s = float(python_timeout_s)
         self.search_timeout_s = float(search_timeout_s)
         self.search_max_results = int(search_max_results)
+        self.compile_decode = bool(compile_decode)
+        self._decode_model = (
+            _maybe_compile_decode_model(model) if self.compile_decode else model
+        )
 
     def _model_device(self) -> Any:
         import torch
@@ -211,7 +230,8 @@ class ToolLoopRunner:
             cache_pos = torch.arange(
                 cur_pos, cur_pos + len(token_ids), device=device, dtype=torch.long
             )
-            out = self.model(
+            active_model = self._decode_model if len(token_ids) == 1 else self.model
+            out = active_model(
                 input_ids=inp,
                 past_key_values=cache,
                 use_cache=True,

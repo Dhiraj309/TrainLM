@@ -75,6 +75,11 @@ def test_qna_scripts_parse_and_do_not_expose_tpu_internals() -> None:
     ):
         assert preset in presets_text
 
+    for cli_name in ("eval_qna.py", "run_tool_loop.py"):
+        cli_text = (scripts_dir / cli_name).read_text(encoding="utf-8")
+        assert "QNA_ARCH_PRESETS" in cli_text
+        assert "--compile-decode" in cli_text
+
 
 def test_qna_stage_yaml_configs_preserve_engine_defaults() -> None:
     s1 = _parse_yaml_or_flat(REPO_ROOT / "configs" / "qna" / "stage1_pretrain.yaml")
@@ -88,18 +93,24 @@ def test_qna_stage_yaml_configs_preserve_engine_defaults() -> None:
     assert s1["z_loss_weight"] == 1e-4
     assert s1["distributed_strategy"] == "ddp"
     assert s1["pack_doc_boundary_mask"] is True
+    assert s1["save_total_limit"] == 2
 
     assert s2["lr_scheduler_type"] == "wsd"
     assert s2["sequence_length"] == 4096
     assert s2["rope_theta"] == 500000.0
     assert s2["distributed_strategy"] == "ddp"
+    assert s2["save_total_limit"] == 2
 
     assert s3["loss_implementation"] == "chunked_linear"
     assert s3["distributed_strategy"] == "ddp"
     assert s3["ema_decay"] == 0.999
+    assert s3["save_total_limit"] == 2
 
     assert s4["mode"] == "simpo"
     assert s4["ref_offload_to_cpu"] is True
+    assert s4["clip_low"] == 0.20
+    assert s4["clip_high"] == 0.28
+    assert s4["dynamic_sampling"] is True
 
 
 def test_qna_eval_100_json_structure_and_python_traps() -> None:

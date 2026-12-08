@@ -10,10 +10,11 @@ from typing import Any, Literal
 
 from .data_prep import encode_sft_trajectory
 from .eval_harness import QnAItemGrade, build_mock_search_backend_for_item, grade_qna_prediction
+from .presets import prepare_qna_model_for_device
 from .tool_loop import ToolLoopRunner, ToolLoopTrace
 
 PreferenceMode = Literal["simpo", "dpo", "apo_zero"]
-PostTrainMode = Literal["simpo", "dpo", "apo_zero", "grpo"]
+PostTrainMode = Literal["simpo", "dpo", "apo_zero", "grpo", "opd"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +32,9 @@ class PreferenceConfig:
     warmup_steps: int = 10
     optim: str = "adamw_torch"
     ref_offload_to_cpu: bool = True
+    device: str = "auto"
+    dtype: str = "auto"
+    gradient_checkpointing: bool = False
 
     def __post_init__(self) -> None:
         if self.mode not in {"simpo", "dpo", "apo_zero"}:
@@ -57,6 +61,15 @@ class GRPOConfig:
     kl_beta: float = 0.02
     optim: str = "adamw_torch"
     max_steps: int = 100
+    device: str = "auto"
+    dtype: str = "auto"
+    gradient_checkpointing: bool = False
+    clip_low: float = 0.20
+    clip_high: float = 0.28
+    dynamic_sampling: bool = True
+    max_candidate_multiplier: int = 2
+    overlong_penalty: float = 0.25
+    compile_decode: bool = False
 
     def __post_init__(self) -> None:
         if self.group_size < 2:
@@ -65,6 +78,33 @@ class GRPOConfig:
             raise ValueError("max_new_tokens must be >= 4.")
         if self.kl_beta < 0.0:
             raise ValueError("kl_beta must be >= 0.")
+        if self.clip_low <= 0.0 or self.clip_high <= 0.0:
+            raise ValueError("clip_low and clip_high must be > 0.")
+        if self.max_candidate_multiplier < 1:
+            raise ValueError("max_candidate_multiplier must be >= 1.")
+
+
+@dataclass(frozen=True, slots=True)
+class OPDConfig:
+    max_new_tokens: int = 160
+    max_tool_hops: int = 2
+    temperature: float = 0.7
+    learning_rate: float = 1e-6
+    weight_decay: float = 0.0
+    max_grad_norm: float = 1.0
+    optim: str = "adamw_torch"
+    max_steps: int = 100
+    device: str = "auto"
+    dtype: str = "auto"
+    gradient_checkpointing: bool = False
+    teacher_offload_to_cpu: bool = False
+    compile_decode: bool = False
+
+    def __post_init__(self) -> None:
+        if self.max_new_tokens < 4:
+            raise ValueError("max_new_tokens must be >= 4.")
+        if self.max_steps < 1:
+            raise ValueError("max_steps must be >= 1.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +113,7 @@ class RolloutScore:
     format_reward: float
     accuracy_reward: float
     grade: QnAItemGrade
+    overlong_penalty: float = 0.0
 
 
 def _coerce_prompt_turns(prompt: Any) -> list[dict[str, str]]:
@@ -177,14 +218,11 @@ def collate_preference_batch(
     }
 
 
-def compute_masked_sequence_logps(
+def _compute_masked_token_logps_and_mask(
     logits: Any,
     labels: Any,
     loss_mask: Any | None = None,
-    *,
-    average: bool = False,
-) -> Any:
-    """Compute summed or token-averaged log-probs strictly over ``loss_mask == 1`` targets."""
+) -> tuple[Any, Any]:
     import torch
     import torch.nn.functional as F
 
@@ -200,7 +238,19 @@ def compute_masked_sequence_logps(
     safe_labels = torch.where(mask, shift_labels, 0)
     log_probs = F.log_softmax(shift_logits, dim=-1)
     token_logps = torch.gather(log_probs, dim=-1, index=safe_labels.unsqueeze(-1)).squeeze(-1)
-    summed = (token_logps * mask).sum(dim=-1)
+    return token_logps * mask, mask
+
+
+def compute_masked_sequence_logps(
+    logits: Any,
+    labels: Any,
+    loss_mask: Any | None = None,
+    *,
+    average: bool = False,
+) -> Any:
+    """Compute summed or token-averaged log-probs strictly over ``loss_mask == 1`` targets."""
+    masked_token_logps, mask = _compute_masked_token_logps_and_mask(logits, labels, loss_mask)
+    summed = masked_token_logps.sum(dim=-1)
     if average:
         denom = mask.sum(dim=-1).clamp(min=1)
         return summed / denom
@@ -277,9 +327,14 @@ class PreferenceStageTrainer:
     ) -> None:
         import torch
 
-        self.model = model
-        self.tokenizer = tokenizer
         self.config = config or PreferenceConfig()
+        self.model, self.device, self.dtype = prepare_qna_model_for_device(
+            model,
+            device=self.config.device,
+            dtype=self.config.dtype,
+            gradient_checkpointing=self.config.gradient_checkpointing,
+        )
+        self.tokenizer = tokenizer
         self.ref_model = ref_model
 
         if self.config.mode in {"dpo", "apo_zero"}:
@@ -289,7 +344,9 @@ class PreferenceStageTrainer:
             for param in self.ref_model.parameters():
                 param.requires_grad_(False)
             if self.config.ref_offload_to_cpu:
-                self.ref_model.to(torch.device("cpu"))
+                self.ref_model = self.ref_model.to(device=torch.device("cpu"), dtype=self.dtype)
+            else:
+                self.ref_model = self.ref_model.to(device=self.device, dtype=self.dtype)
 
     def _model_device(self) -> Any:
         import torch
@@ -297,7 +354,7 @@ class PreferenceStageTrainer:
         try:
             return next(self.model.parameters()).device
         except StopIteration:
-            return torch.device("cpu")
+            return getattr(self, "device", torch.device("cpu"))
 
     def _forward_logps(
         self,
@@ -413,8 +470,13 @@ class PreferenceStageTrainer:
         }
 
 
-def score_tool_rollout(item: Mapping[str, Any], trace: ToolLoopTrace) -> RolloutScore:
-    """Compute verifiable scalar reward over tool format, sandbox output, and grounding."""
+def score_tool_rollout(
+    item: Mapping[str, Any],
+    trace: ToolLoopTrace,
+    *,
+    overlong_penalty: float = 0.0,
+) -> RolloutScore:
+    """Compute verifiable scalar reward over tool format, sandbox output, grounding, and length."""
     grade = grade_qna_prediction(item, trace)
     format_reward = 0.25 if grade.syntax_valid else 0.0
     if grade.passed:
@@ -423,11 +485,21 @@ def score_tool_rollout(item: Mapping[str, Any], trace: ToolLoopTrace) -> Rollout
         accuracy_reward = -0.50
     else:
         accuracy_reward = 0.0
+
+    applied_overlong = 0.0
+    if overlong_penalty > 0.0 and trace.stopped_reason in {
+        "max_new_tokens",
+        "max_cache_len",
+        "max_tool_hops",
+    }:
+        applied_overlong = float(overlong_penalty)
+
     return RolloutScore(
-        reward=format_reward + accuracy_reward,
+        reward=format_reward + accuracy_reward - applied_overlong,
         format_reward=format_reward,
         accuracy_reward=accuracy_reward,
         grade=grade,
+        overlong_penalty=applied_overlong,
     )
 
 
@@ -450,8 +522,25 @@ def compute_grpo_advantages(rewards: Sequence[float], *, group_size: int) -> lis
     return advantages
 
 
+def _encode_trace_tensors(trace: ToolLoopTrace, device: Any) -> tuple[Any, Any, Any] | None:
+    import torch
+
+    if not trace.response_token_ids or sum(trace.response_loss_mask) == 0:
+        return None
+    full_ids = list(trace.prompt_token_ids) + list(trace.response_token_ids)
+    full_labels = [-100] * len(trace.prompt_token_ids) + [
+        tok if m == 1 else -100
+        for tok, m in zip(trace.response_token_ids, trace.response_loss_mask, strict=True)
+    ]
+    full_mask = [0] * len(trace.prompt_token_ids) + list(trace.response_loss_mask)
+    inp = torch.tensor([full_ids], dtype=torch.long, device=device)
+    lbl = torch.tensor([full_labels], dtype=torch.long, device=device)
+    msk = torch.tensor([full_mask], dtype=torch.long, device=device)
+    return inp, lbl, msk
+
+
 class ToolGRPOTrainer:
-    """Lightweight verifiable Tool-GRPO trainer over KV-cached ``ToolLoopRunner`` rollouts."""
+    """Verifiable Tool-GRPO/DAPO trainer over KV-cached ``ToolLoopRunner`` rollouts."""
 
     def __init__(
         self,
@@ -461,12 +550,18 @@ class ToolGRPOTrainer:
         config: GRPOConfig | None = None,
         ref_model: Any | None = None,
     ) -> None:
-        self.model = model
-        self.tokenizer = tokenizer
         self.config = config or GRPOConfig()
+        self.model, self.device, self.dtype = prepare_qna_model_for_device(
+            model,
+            device=self.config.device,
+            dtype=self.config.dtype,
+            gradient_checkpointing=self.config.gradient_checkpointing,
+        )
+        self.tokenizer = tokenizer
         self.ref_model = ref_model
         if self.ref_model is not None:
             self.ref_model.eval()
+            self.ref_model = self.ref_model.to(device=self.device, dtype=self.dtype)
             for p in self.ref_model.parameters():
                 p.requires_grad_(False)
 
@@ -475,6 +570,219 @@ class ToolGRPOTrainer:
 
         try:
             return next(self.model.parameters()).device
+        except StopIteration:
+            return getattr(self, "device", torch.device("cpu"))
+
+    def _sample_group(
+        self,
+        item: Mapping[str, Any],
+        runner: ToolLoopRunner,
+    ) -> tuple[list[ToolLoopTrace], list[RolloutScore], list[float], bool]:
+        backend = build_mock_search_backend_for_item(item)
+        traces: list[ToolLoopTrace] = []
+        scores: list[RolloutScore] = []
+        for _ in range(self.config.group_size):
+            trace = runner.run(str(item["prompt"]), search_backend=backend)
+            traces.append(trace)
+            scores.append(
+                score_tool_rollout(
+                    item, trace, overlong_penalty=self.config.overlong_penalty
+                )
+            )
+        rewards = [s.reward for s in scores]
+        advs = compute_grpo_advantages(rewards, group_size=self.config.group_size)
+        has_variance = (max(rewards) - min(rewards)) >= 1e-8
+        return traces, scores, advs, has_variance
+
+    def step(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        optimizer: Any,
+        *,
+        runner: ToolLoopRunner | None = None,
+    ) -> dict[str, float]:
+        """Sample G rollouts per prompt, apply DAPO Clip-Higher & token norm, and update policy."""
+        import torch
+
+        active_runner = runner or ToolLoopRunner(
+            self.model,
+            self.tokenizer,
+            max_new_tokens=self.config.max_new_tokens,
+            max_tool_hops=self.config.max_tool_hops,
+            temperature=self.config.temperature,
+            compile_decode=self.config.compile_decode,
+        )
+
+        all_traces: list[ToolLoopTrace] = []
+        all_scores: list[RolloutScore] = []
+        kept_pairs: list[tuple[ToolLoopTrace, float]] = []
+        skipped_groups = 0
+
+        for item in items:
+            traces, scores, advs, has_variance = self._sample_group(item, active_runner)
+            all_traces.extend(traces)
+            all_scores.extend(scores)
+            if self.config.dynamic_sampling and not has_variance:
+                skipped_groups += 1
+                continue
+            for tr, adv in zip(traces, advs, strict=True):
+                kept_pairs.append((tr, adv))
+
+        rewards = [s.reward for s in all_scores]
+        device = self._model_device()
+        prepared: list[tuple[Any, Any, Any, Any, float, int]] = []
+        total_supervised_tokens = 0
+        with torch.no_grad():
+            for trace, adv in kept_pairs:
+                tensors = _encode_trace_tensors(trace, device)
+                if tensors is None:
+                    continue
+                inp, lbl, msk = tensors
+                old_out = self.model(input_ids=inp, use_cache=False)
+                old_logits = old_out.logits if hasattr(old_out, "logits") else old_out[0]
+                old_tok_logps, valid_mask = _compute_masked_token_logps_and_mask(
+                    old_logits, lbl, msk
+                )
+                tok_count = int(valid_mask.sum().item())
+                if tok_count == 0:
+                    continue
+                prepared.append((inp, lbl, msk, old_tok_logps.detach(), adv, tok_count))
+                total_supervised_tokens += tok_count
+
+        self.model.train()
+        optimizer.zero_grad(set_to_none=True)
+
+        total_loss_sum = 0.0
+        used_rollouts = 0
+        if total_supervised_tokens > 0:
+            for inp, lbl, msk, old_tok_logps, adv, tok_count in prepared:
+                out = self.model(input_ids=inp, use_cache=False)
+                logits = out.logits if hasattr(out, "logits") else out[0]
+                cur_tok_logps, valid_mask = _compute_masked_token_logps_and_mask(
+                    logits, lbl, msk
+                )
+                log_ratio = (cur_tok_logps - old_tok_logps) * valid_mask
+                ratio = torch.exp(torch.clamp(log_ratio, -20.0, 20.0))
+                clipped = torch.clamp(
+                    ratio,
+                    1.0 - float(self.config.clip_low),
+                    1.0 + float(self.config.clip_high),
+                )
+                surr1 = ratio * float(adv)
+                surr2 = clipped * float(adv)
+                pg_tok_loss = -torch.minimum(surr1, surr2) * valid_mask
+                loss_sum = pg_tok_loss.sum()
+
+                if self.ref_model is not None and self.config.kl_beta > 0.0:
+                    with torch.no_grad():
+                        ref_dev = next(self.ref_model.parameters()).device
+                        ref_out = self.ref_model(input_ids=inp.to(ref_dev), use_cache=False)
+                        ref_logits = ref_out.logits if hasattr(ref_out, "logits") else ref_out[0]
+                        ref_tok_logps, _ = _compute_masked_token_logps_and_mask(
+                            ref_logits, lbl.to(ref_dev), msk.to(ref_dev)
+                        )
+                        ref_tok_logps = ref_tok_logps.to(device)
+                    kl_tok = ((cur_tok_logps - ref_tok_logps).pow(2)) * valid_mask
+                    loss_sum = loss_sum + float(self.config.kl_beta) * kl_tok.sum()
+
+                norm_loss = loss_sum / float(total_supervised_tokens)
+                norm_loss.backward()
+                total_loss_sum += float(norm_loss.detach().item())
+                used_rollouts += 1
+
+            if self.config.max_grad_norm > 0.0:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+            optimizer.step()
+
+        return {
+            "loss": total_loss_sum,
+            "mean_reward": sum(rewards) / max(1, len(rewards)),
+            "format_valid_rate": sum(1 for s in all_scores if s.grade.syntax_valid) / max(1, len(all_scores)),
+            "accuracy": sum(1 for s in all_scores if s.grade.passed) / max(1, len(all_scores)),
+            "rollouts": float(len(all_traces)),
+            "kept_rollouts": float(used_rollouts),
+            "skipped_groups": float(skipped_groups),
+        }
+
+    def train(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        runner: ToolLoopRunner | None = None,
+    ) -> dict[str, Any]:
+        """Run ``config.max_steps`` verifiable DAPO/GRPO updates with dynamic sampling."""
+        if not items:
+            raise ValueError("GRPO requires at least one verifiable prompt item.")
+        optimizer = _build_stage4_optimizer(
+            self.model,
+            optim=self.config.optim,
+            lr=self.config.learning_rate,
+            weight_decay=self.config.weight_decay,
+        )
+        history: list[dict[str, float]] = []
+        cursor = 0
+        max_attempts = max(1, len(items) * self.config.max_candidate_multiplier) if self.config.dynamic_sampling else 1
+        for step_idx in range(1, self.config.max_steps + 1):
+            last_metrics: dict[str, float] | None = None
+            for _attempt in range(min(max_attempts, len(items))):
+                item = items[cursor % len(items)]
+                cursor += 1
+                last_metrics = self.step([item], optimizer, runner=runner)
+                if last_metrics["kept_rollouts"] > 0.0 or not self.config.dynamic_sampling:
+                    break
+            assert last_metrics is not None
+            history.append({"step": float(step_idx), **last_metrics})
+        return {
+            "mode": "grpo",
+            "steps": len(history),
+            "final_loss": history[-1]["loss"],
+            "final_mean_reward": history[-1]["mean_reward"],
+            "history": history,
+        }
+
+
+class OnPolicyDistillationTrainer:
+    """On-policy reverse-KL distillation from a frozen teacher over student ToolLoopRunner rollouts."""
+
+    def __init__(
+        self,
+        student_model: Any,
+        teacher_model: Any,
+        tokenizer: Any,
+        *,
+        config: OPDConfig | None = None,
+    ) -> None:
+        import torch
+
+        self.config = config or OPDConfig()
+        self.model, self.device, self.dtype = prepare_qna_model_for_device(
+            student_model,
+            device=self.config.device,
+            dtype=self.config.dtype,
+            gradient_checkpointing=self.config.gradient_checkpointing,
+        )
+        self.teacher_model = teacher_model
+        self.tokenizer = tokenizer
+        if isinstance(self.teacher_model, torch.nn.Module):
+            self.teacher_model.eval()
+            teacher_dev = torch.device("cpu") if self.config.teacher_offload_to_cpu else self.device
+            self.teacher_model = self.teacher_model.to(device=teacher_dev, dtype=self.dtype)
+            for p in self.teacher_model.parameters():
+                p.requires_grad_(False)
+
+    def _model_device(self) -> Any:
+        import torch
+
+        try:
+            return next(self.model.parameters()).device
+        except StopIteration:
+            return getattr(self, "device", torch.device("cpu"))
+
+    def _teacher_device(self) -> Any:
+        import torch
+
+        try:
+            return next(self.teacher_model.parameters()).device
         except StopIteration:
             return torch.device("cpu")
 
@@ -485,8 +793,9 @@ class ToolGRPOTrainer:
         *,
         runner: ToolLoopRunner | None = None,
     ) -> dict[str, float]:
-        """Sample G rollouts per prompt, verify with sandbox/mock search, and update policy."""
+        """Generate student rollouts and minimize token-level reverse KL against frozen teacher."""
         import torch
+        import torch.nn.functional as F
 
         active_runner = runner or ToolLoopRunner(
             self.model,
@@ -494,71 +803,57 @@ class ToolGRPOTrainer:
             max_new_tokens=self.config.max_new_tokens,
             max_tool_hops=self.config.max_tool_hops,
             temperature=self.config.temperature,
+            compile_decode=self.config.compile_decode,
         )
+        device = self._model_device()
+        teacher_device = self._teacher_device()
 
-        traces: list[ToolLoopTrace] = []
-        scores: list[RolloutScore] = []
+        encoded_rollouts: list[tuple[Any, Any, Any, int]] = []
+        total_supervised_tokens = 0
         for item in items:
             backend = build_mock_search_backend_for_item(item)
-            for _ in range(self.config.group_size):
-                trace = active_runner.run(str(item["prompt"]), search_backend=backend)
-                traces.append(trace)
-                scores.append(score_tool_rollout(item, trace))
-
-        rewards = [s.reward for s in scores]
-        advantages = compute_grpo_advantages(rewards, group_size=self.config.group_size)
-        device = self._model_device()
+            trace = active_runner.run(str(item["prompt"]), search_backend=backend)
+            tensors = _encode_trace_tensors(trace, device)
+            if tensors is None:
+                continue
+            inp, lbl, msk = tensors
+            valid_count = int((msk[:, 1:].bool() & lbl[:, 1:].ne(-100)).sum().item())
+            if valid_count == 0:
+                continue
+            encoded_rollouts.append((inp, lbl, msk, valid_count))
+            total_supervised_tokens += valid_count
 
         self.model.train()
         optimizer.zero_grad(set_to_none=True)
-
-        total_loss_val = 0.0
-        used_rollouts = 0
-        for trace, adv in zip(traces, advantages, strict=True):
-            if not trace.response_token_ids or sum(trace.response_loss_mask) == 0:
-                continue
-            full_ids = list(trace.prompt_token_ids) + list(trace.response_token_ids)
-            full_labels = [-100] * len(trace.prompt_token_ids) + [
-                tok if m == 1 else -100
-                for tok, m in zip(trace.response_token_ids, trace.response_loss_mask, strict=True)
-            ]
-            full_mask = [0] * len(trace.prompt_token_ids) + list(trace.response_loss_mask)
-
-            inp = torch.tensor([full_ids], dtype=torch.long, device=device)
-            lbl = torch.tensor([full_labels], dtype=torch.long, device=device)
-            msk = torch.tensor([full_mask], dtype=torch.long, device=device)
-
-            out = self.model(input_ids=inp, use_cache=False)
-            logits = out.logits if hasattr(out, "logits") else out[0]
-            avg_logp = compute_masked_sequence_logps(logits, lbl, msk, average=True).squeeze(0)
-
-            rollout_loss = -float(adv) * avg_logp
-            if self.ref_model is not None and self.config.kl_beta > 0.0:
+        total_kl = 0.0
+        if total_supervised_tokens > 0:
+            for inp, lbl, msk, _cnt in encoded_rollouts:
+                s_out = self.model(input_ids=inp, use_cache=False)
+                s_logits = s_out.logits if hasattr(s_out, "logits") else s_out[0]
                 with torch.no_grad():
-                    ref_dev = next(self.ref_model.parameters()).device
-                    ref_out = self.ref_model(input_ids=inp.to(ref_dev), use_cache=False)
-                    ref_logits = ref_out.logits if hasattr(ref_out, "logits") else ref_out[0]
-                    ref_logp = compute_masked_sequence_logps(
-                        ref_logits, lbl.to(ref_dev), msk.to(ref_dev), average=True
-                    ).squeeze(0).to(device)
-                rollout_loss = rollout_loss + self.config.kl_beta * (avg_logp - ref_logp).pow(2)
+                    t_out = self.teacher_model(input_ids=inp.to(teacher_device), use_cache=False)
+                    t_logits = (t_out.logits if hasattr(t_out, "logits") else t_out[0]).to(device)
 
-            scaled = rollout_loss / max(1, len(traces))
-            scaled.backward()
-            total_loss_val += float(rollout_loss.detach().item())
-            used_rollouts += 1
+                s_shift = s_logits[:, :-1, :].float()
+                t_shift = t_logits[:, :-1, :].float()
+                valid = (lbl[:, 1:].ne(-100)) & (msk[:, 1:].to(dtype=torch.bool))
+                s_logp = F.log_softmax(s_shift, dim=-1)
+                t_logp = F.log_softmax(t_shift, dim=-1)
+                s_prob = s_logp.exp()
+                tok_rkl = (s_prob * (s_logp - t_logp)).sum(dim=-1) * valid
+                loss = tok_rkl.sum() / float(total_supervised_tokens)
+                loss.backward()
+                total_kl += float(loss.detach().item())
 
-        if used_rollouts > 0:
             if self.config.max_grad_norm > 0.0:
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
             optimizer.step()
 
         return {
-            "loss": total_loss_val / max(1, used_rollouts),
-            "mean_reward": sum(rewards) / max(1, len(rewards)),
-            "format_valid_rate": sum(1 for s in scores if s.grade.syntax_valid) / max(1, len(scores)),
-            "accuracy": sum(1 for s in scores if s.grade.passed) / max(1, len(scores)),
-            "rollouts": float(len(traces)),
+            "loss": total_kl,
+            "reverse_kl": total_kl,
+            "rollouts": float(len(encoded_rollouts)),
+            "supervised_tokens": float(total_supervised_tokens),
         }
 
     def train(
@@ -567,9 +862,9 @@ class ToolGRPOTrainer:
         *,
         runner: ToolLoopRunner | None = None,
     ) -> dict[str, Any]:
-        """Run ``config.max_steps`` verifiable Tool-GRPO updates."""
+        """Run ``config.max_steps`` on-policy distillation updates."""
         if not items:
-            raise ValueError("GRPO requires at least one verifiable prompt item.")
+            raise ValueError("OPD requires at least one prompt item.")
         optimizer = _build_stage4_optimizer(
             self.model,
             optim=self.config.optim,
@@ -584,10 +879,10 @@ class ToolGRPOTrainer:
             metrics = self.step([item], optimizer, runner=runner)
             history.append({"step": float(step_idx), **metrics})
         return {
-            "mode": "grpo",
+            "mode": "opd",
             "steps": len(history),
             "final_loss": history[-1]["loss"],
-            "final_mean_reward": history[-1]["mean_reward"],
+            "final_reverse_kl": history[-1]["reverse_kl"],
             "history": history,
         }
 
@@ -636,6 +931,8 @@ def build_builtin_preference_pairs() -> list[dict[str, Any]]:
 
 __all__ = [
     "GRPOConfig",
+    "OPDConfig",
+    "OnPolicyDistillationTrainer",
     "PostTrainMode",
     "PreferenceConfig",
     "PreferenceMode",

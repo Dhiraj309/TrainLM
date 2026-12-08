@@ -228,5 +228,107 @@ def test_grpo_scoring_advantages_and_mock_rollout_step(posttrain_tokenizer: Any)
 def test_posttrain_stage_cli_dry_run_modes() -> None:
     from scripts.qna import posttrain_stage
 
-    for mode in ("simpo", "dpo", "apo_zero", "grpo"):
+    for mode in ("simpo", "dpo", "apo_zero", "grpo", "opd"):
         assert posttrain_stage.main(["--mode", mode, "--dry-run"]) == 0
+
+
+def test_dapo_overlong_dynamic_sampling_bf16_opd_and_compile_decode(posttrain_tokenizer: Any) -> None:
+    from trainlm.qna.posttrain import (
+        OPDConfig,
+        OnPolicyDistillationTrainer,
+    )
+    from trainlm.qna.tool_loop import ToolLoopTrace
+
+    items = load_qna_eval_suite(Path("benchmarks/qna_eval_100.json"))
+    straw_item = next(
+        it for it in items if it["category"] == "python_trap" and "strawberry" in it["prompt"].lower()
+    )
+    overlong_trace = ToolLoopTrace(
+        prompt=straw_item["prompt"],
+        answer="There are 3 r letters in strawberry.",
+        raw_assistant_text="There are 3 r letters in strawberry.",
+        events=(),
+        tool_hops=0,
+        stopped_reason="max_new_tokens",
+    )
+    penalized = score_tool_rollout(straw_item, overlong_trace, overlong_penalty=0.25)
+    assert penalized.overlong_penalty == pytest.approx(0.25)
+    assert penalized.reward == pytest.approx(0.0)
+
+    # Dynamic sampling skips zero-variance groups cleanly without NaN.
+    policy_z = _tiny_model(len(posttrain_tokenizer), seed=11)
+    runner_always_same = ToolLoopRunner(policy_z, posttrain_tokenizer, max_new_tokens=6, temperature=0.0)
+    grpo_z = ToolGRPOTrainer(
+        policy_z,
+        posttrain_tokenizer,
+        config=GRPOConfig(
+            group_size=2,
+            max_new_tokens=6,
+            max_tool_hops=1,
+            temperature=0.0,
+            dynamic_sampling=True,
+            clip_low=0.20,
+            clip_high=0.28,
+            device="cpu",
+            dtype="fp32",
+        ),
+    )
+    opt_z = torch.optim.AdamW(policy_z.parameters(), lr=1e-4)
+    z_metrics = grpo_z.step([straw_item], opt_z, runner=runner_always_same)
+    assert z_metrics["skipped_groups"] == 1.0
+    assert z_metrics["kept_rollouts"] == 0.0
+
+    # Explicit BF16 preference execution works cleanly on CPU.
+    bf16_policy = _tiny_model(len(posttrain_tokenizer), seed=13)
+    pref_bf16 = PreferenceStageTrainer(
+        bf16_policy,
+        posttrain_tokenizer,
+        config=PreferenceConfig(
+            mode="simpo",
+            max_length=128,
+            batch_size=2,
+            max_steps=1,
+            device="cpu",
+            dtype="bf16",
+        ),
+    )
+    assert next(pref_bf16.model.parameters()).dtype == torch.bfloat16
+    bf16_summary = pref_bf16.train(build_builtin_preference_pairs())
+    assert bf16_summary["steps"] == 1
+
+    # On-Policy Distillation updates student parameters against frozen teacher.
+    student = _tiny_model(len(posttrain_tokenizer), seed=21)
+    teacher = _tiny_model(len(posttrain_tokenizer), seed=22)
+    before_student = student.model.layers[0].self_attn.q_proj.weight.detach().clone()
+    teacher_before = teacher.model.layers[0].self_attn.q_proj.weight.detach().clone()
+    opd = OnPolicyDistillationTrainer(
+        student,
+        teacher,
+        posttrain_tokenizer,
+        config=OPDConfig(
+            max_new_tokens=8,
+            max_tool_hops=1,
+            temperature=0.0,
+            max_steps=1,
+            learning_rate=1e-3,
+            device="cpu",
+            dtype="fp32",
+        ),
+    )
+    opd_summary = opd.train([straw_item])
+    assert opd_summary["mode"] == "opd"
+    assert opd_summary["steps"] == 1
+    assert not torch.equal(before_student, student.model.layers[0].self_attn.q_proj.weight)
+    assert torch.equal(teacher_before, teacher.model.layers[0].self_attn.q_proj.weight)
+
+    # compile_decode=True degrades safely on CPU/mock environments and runs end-to-end.
+    runner_compiled = ToolLoopRunner(
+        student,
+        posttrain_tokenizer,
+        max_new_tokens=6,
+        max_tool_hops=1,
+        temperature=0.0,
+        compile_decode=True,
+    )
+    trace = runner_compiled.run("Count how many r letters are in strawberry.")
+    assert trace.generated_tokens >= 1

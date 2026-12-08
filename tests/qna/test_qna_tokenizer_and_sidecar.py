@@ -269,9 +269,10 @@ def test_25b_direct_text_loader_gated_error_missing_columns_and_smoltalk2(tmp_pa
 
     mixed = list(
         stream_stage1_25b_corpus(
-            max_total_documents=10,
+            max_total_documents=24,
             hf_token="hf_test_token",
             loader_fn=_fake_loader,
+            enable_quality_filters=False,
         )
     )
     assert any("finepdfs" in doc for doc in mixed)
@@ -285,6 +286,7 @@ def test_25b_direct_text_loader_gated_error_missing_columns_and_smoltalk2(tmp_pa
             stream_weighted_corpus(
                 bad_spec,
                 loader_fn=lambda *_a, **_kw: [{"wrong_col": "x"} for _ in range(12)],
+                enable_quality_filters=False,
             )
         )
 
@@ -306,4 +308,135 @@ def test_25b_direct_text_loader_gated_error_missing_columns_and_smoltalk2(tmp_pa
         )
         == 0
     )
+
+
+def test_stage1_stage2_mix_weights_quality_scrubbers_decontam_and_chunked_resume(tmp_path: Path) -> None:
+    from trainlm.qna.data_prep import (
+        FINEPDFS_DCLM_FINEWEB_REPO,
+        FINEPHRASE_REPO,
+        FINEMATH_REPO,
+        SMOLTALK2_REPO,
+        STARCODERDATA_REPO,
+        build_stage1_25b_sources,
+        build_stage2_4b_sources,
+        clean_and_filter_document,
+        deduplicate_and_decontaminate_preferences,
+        deduplicate_and_decontaminate_sft,
+        load_pack_cursor,
+        pack_stage1_texts_to_shards,
+        stream_stage2_4b_corpus,
+        upload_and_prune_shard_batch,
+    )
+
+    s1_sources = build_stage1_25b_sources()
+    assert pytest.approx(sum(s.weight for s in s1_sources)) == 1.0
+    assert pytest.approx(sum(s.weight for s in s1_sources if s.repo_id == FINEPDFS_DCLM_FINEWEB_REPO)) == 0.65
+    assert pytest.approx(sum(s.weight for s in s1_sources if s.repo_id == FINEPHRASE_REPO)) == 0.15
+    assert pytest.approx(sum(s.weight for s in s1_sources if s.repo_id == STARCODERDATA_REPO)) == 0.12
+    assert pytest.approx(sum(s.weight for s in s1_sources if s.repo_id == FINEMATH_REPO)) == 0.08
+    starcoder_w = {s.data_dir: s.weight for s in s1_sources if s.repo_id == STARCODERDATA_REPO}
+    assert starcoder_w == {"python": 0.07, "markdown": 0.03, "sql": 0.01, "javascript": 0.01}
+
+    s2_sources = build_stage2_4b_sources()
+    assert pytest.approx(sum(s.weight for s in s2_sources)) == 1.0
+    assert pytest.approx(sum(s.weight for s in s2_sources if s.repo_id == FINEPHRASE_REPO)) == 0.35
+    assert pytest.approx(sum(s.weight for s in s2_sources if s.repo_id == FINEMATH_REPO)) == 0.25
+    assert pytest.approx(sum(s.weight for s in s2_sources if s.repo_id == SMOLTALK2_REPO)) == 0.20
+    assert pytest.approx(sum(s.weight for s in s2_sources if s.repo_id == STARCODERDATA_REPO)) == 0.20
+
+    # Quality scrubbers: boilerplate removal, duplicate line filter, 5-gram filter, code filter.
+    dirty_doc = (
+        "Accept all cookies\n"
+        "Please enable JavaScript\n"
+        "Distributed language model training uses packed uint32 shards for fast sequential throughput. "
+        "Grouped-query attention lowers decoding memory bandwidth across long multi-turn tool sessions. "
+        "Sanitized subprocess sandboxes isolate untrusted user expressions cleanly."
+    )
+    cleaned = clean_and_filter_document(dirty_doc)
+    assert cleaned is not None and "Accept all cookies" not in cleaned
+    assert clean_and_filter_document("too short") is None
+    assert clean_and_filter_document("\n".join(["Repeated filler line with many words inside."] * 8)) is None
+    assert clean_and_filter_document(("alpha beta gamma delta epsilon " * 10)) is None
+    assert clean_and_filter_document("x = '" + ("a" * 520) + "'", is_code=True) is None
+    assert clean_and_filter_document("!@#$%^&*()_+-=[]{}|;':\",./<>? " * 10, is_code=True) is None
+
+    # 13-gram decontamination & prompt deduplication on Stage 3 & Stage 4.
+    long_eval_like = (
+        "NASA and ESA launched the James Webb Space Telescope on December 25 2021 aboard an Ariane 5 rocket."
+    )
+    sft_items = [
+        [{"role": "user", "content": long_eval_like}, {"role": "assistant", "content": "2021"}],
+        [{"role": "user", "content": "Explain quicksort complexity."}, {"role": "assistant", "content": "O(n log n) average."}],
+        [{"role": "user", "content": "Explain  quicksort complexity!"}, {"role": "assistant", "content": "Duplicate prompt."}],
+    ]
+    kept_sft = list(deduplicate_and_decontaminate_sft(sft_items))
+    assert len(kept_sft) == 1 and "quicksort" in kept_sft[0][0]["content"].lower()
+
+    pref_items = [
+        {"prompt": long_eval_like, "chosen": "a", "rejected": "b"},
+        {"prompt": "Summarize RoPE.", "chosen": "good", "rejected": "bad"},
+        {"prompt": "Summarize RoPE!", "chosen": "dup", "rejected": "bad"},
+    ]
+    kept_pref = deduplicate_and_decontaminate_preferences(pref_items)
+    assert len(kept_pref) == 1 and kept_pref[0]["prompt"] == "Summarize RoPE."
+
+    # Weighted Stage 2 4b corpus streaming check.
+    def _fake_s2_loader(repo_id: str, config_name: str | None = None, **kwargs):
+        if repo_id == SMOLTALK2_REPO:
+            return [{"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}]}]
+        if repo_id == STARCODERDATA_REPO:
+            return [{"content": "def helper(x):\n    return x * 2\n" * 10}]
+        return [{"text": "High quality educational STEM prose sentence explaining calculus and linear algebra clearly. " * 4}]
+
+    s2_docs = list(stream_stage2_4b_corpus(max_total_documents=8, hf_token="tok", loader_fn=_fake_s2_loader))
+    assert len(s2_docs) >= 3
+
+    # Chunked sequential shard packing + cursor + mock HF upload/prune + PackedBinDataset compatibility.
+    tok = build_qna_bpe_tokenizer(_sample_corpus(), vocab_size=512, min_frequency=1)
+    docs = [f"Document number {i}: transformers learn statistical structure across packed shards." for i in range(12)]
+    out_dir = tmp_path / "chunked_shards"
+    cursor_path = out_dir / "pack_cursor.json"
+    uploaded_names: list[str] = []
+
+    class _FakeHF:
+        def upload_file(self, *, path_or_fileobj, path_in_repo, **_kw):
+            uploaded_names.append(f"{path_in_repo}:{Path(path_or_fileobj).name}")
+
+    def _batch_cb(batch_manifests, next_idx, tot_toks, tot_docs):
+        upload_and_prune_shard_batch(
+            batch_manifests,
+            hf_upload_repo="owner/qna-25b",
+            hf_path_prefix="stage1_25b",
+            prune_local=True,
+            cursor_path=cursor_path,
+            next_shard_index=next_idx,
+            total_tokens=tot_toks,
+            total_documents=tot_docs,
+            seen_documents=tot_docs,
+            hf_api=_FakeHF(),
+        )
+
+    summary = pack_stage1_texts_to_shards(
+        docs,
+        tok,
+        out_dir,
+        vocab_size=len(tok),
+        shard_tokens=60,
+        start_shard_index=5,
+        flush_every_shards=2,
+        on_shard_batch=_batch_cb,
+    )
+    assert summary.next_shard_index > 5
+    assert any("stage1_00005.manifest.json" in item for item in uploaded_names)
+    assert any("stage1_00006.manifest.json" in item for item in uploaded_names)
+    cursor_state = load_pack_cursor(cursor_path)
+    assert cursor_state["next_shard_index"] == summary.next_shard_index
+    assert list(out_dir.glob("*.bin")) == []
+
+    # PackedBinDataset.from_directory loads multiple sequential prefixes/indices seamlessly.
+    multi_dir = tmp_path / "multi_shards"
+    pack_stage1_texts_to_shards(docs[:6], tok, multi_dir, vocab_size=len(tok), shard_tokens=80, start_shard_index=0)
+    pack_stage1_texts_to_shards(docs[6:], tok, multi_dir, vocab_size=len(tok), shard_tokens=80, start_shard_index=10)
+    ds_multi = PackedBinDataset.from_directory(multi_dir, sequence_length=16)
+    assert len(list(iter(ds_multi))) >= 1
 

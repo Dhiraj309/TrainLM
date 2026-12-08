@@ -34,10 +34,10 @@ def load_stage4_yaml(path: str | Path) -> dict[str, Any]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run Stage 4 post-training (SimPO, DPO, APO-zero, or verifiable Tool-GRPO)."
+        description="Run Stage 4 post-training (SimPO, DPO, APO-zero, verifiable Tool-GRPO/DAPO, or OPD)."
     )
     parser.add_argument("--config", default=str(DEFAULT_STAGE4_CONFIG))
-    parser.add_argument("--mode", default=None, choices=("simpo", "dpo", "apo_zero", "grpo"))
+    parser.add_argument("--mode", default=None, choices=("simpo", "dpo", "apo_zero", "grpo", "opd"))
     parser.add_argument("--arch-preset", default="trainlm_qna_85m", choices=QNA_ARCH_PRESETS)
     parser.add_argument("--vocab-size", type=int, default=None)
     parser.add_argument(
@@ -47,17 +47,42 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Stage 3 SFT checkpoint (weights-only cross-device load).",
     )
+    parser.add_argument("--teacher-checkpoint", default=None, help="Frozen teacher checkpoint for --mode opd.")
+    parser.add_argument("--teacher-arch-preset", default=None, choices=QNA_ARCH_PRESETS)
+    parser.add_argument("--teacher-offload-cpu", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--tokenizer-dir", default=None)
     parser.add_argument("--preference-jsonl", default=None)
     parser.add_argument("--use-smoltalk2-preference", action="store_true")
+    parser.add_argument("--max-examples", type=int, default=10_000)
     parser.add_argument("--grpo-dataset", default=str(REPO_ROOT / "benchmarks" / "qna_eval_100.json"))
+    parser.add_argument("--eval-benchmark", default=str(REPO_ROOT / "benchmarks" / "qna_eval_100.json"))
+    parser.add_argument("--decontaminate-eval", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--dedup-prompts", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--hf-token", default=None)
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--gradient-accumulation-steps", type=int, default=None)
+    parser.add_argument("--max-length", type=int, default=None)
+    parser.add_argument("--learning-rate", type=float, default=None)
     parser.add_argument("--beta", type=float, default=None)
+    parser.add_argument("--simpo-gamma", type=float, default=None)
     parser.add_argument("--group-size", type=int, default=None)
+    parser.add_argument("--max-new-tokens", type=int, default=None)
+    parser.add_argument("--max-tool-hops", type=int, default=None)
+    parser.add_argument("--temperature", type=float, default=None)
+    parser.add_argument("--kl-beta", type=float, default=None)
+    parser.add_argument("--clip-low", type=float, default=None)
+    parser.add_argument("--clip-high", type=float, default=None)
+    parser.add_argument("--dynamic-sampling", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--max-candidate-multiplier", type=int, default=None)
+    parser.add_argument("--overlong-penalty", type=float, default=None)
     parser.add_argument("--optim", default=None, choices=("adamw_torch", "muon"))
+    parser.add_argument("--device", default="auto", choices=("auto", "cuda", "tpu", "cpu"))
+    parser.add_argument("--dtype", default="auto", choices=("auto", "bf16", "fp16", "fp32"))
+    parser.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--compile-decode", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--no-ref-cpu-offload", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args(argv)
@@ -67,11 +92,22 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     cfg = load_stage4_yaml(args.config)
     mode = str(args.mode or cfg.get("mode", "simpo"))
+    resolved_dtype = "bf16" if args.bf16 is True else ("fp32" if args.bf16 is False else args.dtype)
+    grad_ckpt = bool(
+        args.gradient_checkpointing
+        if args.gradient_checkpointing is not None
+        else cfg.get("gradient_checkpointing", False)
+    )
 
-    from trainlm.qna.data_prep import stream_smoltalk2_preferences
+    from trainlm.qna.data_prep import (
+        deduplicate_and_decontaminate_preferences,
+        stream_smoltalk2_preferences,
+    )
     from trainlm.qna.eval_harness import load_qna_eval_suite
     from trainlm.qna.posttrain import (
         GRPOConfig,
+        OPDConfig,
+        OnPolicyDistillationTrainer,
         PreferenceConfig,
         PreferenceStageTrainer,
         ToolGRPOTrainer,
@@ -98,7 +134,34 @@ def main(argv: list[str] | None = None) -> int:
                 max_position_embeddings=256,
                 use_pallas_recurrent_norm=False,
             )
-            if mode == "grpo":
+            if mode == "opd":
+                teacher = build_qna_model(
+                    args.teacher_arch_preset or args.arch_preset,
+                    vocab_size=len(tok),
+                    hidden_size=64,
+                    intermediate_size=128,
+                    num_attention_heads=4,
+                    num_key_value_heads=2,
+                    num_hidden_layers=2,
+                    max_position_embeddings=256,
+                    use_pallas_recurrent_norm=False,
+                )
+                items = load_qna_eval_suite(args.grpo_dataset)[:2]
+                opd_cfg = OPDConfig(
+                    max_new_tokens=24,
+                    max_tool_hops=1,
+                    temperature=0.0,
+                    max_steps=1,
+                    optim=str(args.optim or "adamw_torch"),
+                    device=args.device,
+                    dtype=resolved_dtype,
+                    gradient_checkpointing=grad_ckpt,
+                    teacher_offload_to_cpu=args.teacher_offload_cpu,
+                    compile_decode=args.compile_decode,
+                )
+                trainer = OnPolicyDistillationTrainer(model, teacher, tok, config=opd_cfg)
+                summary = trainer.train(items)
+            elif mode == "grpo":
                 items = load_qna_eval_suite(args.grpo_dataset)[:2]
                 grpo_cfg = GRPOConfig(
                     group_size=int(args.group_size or 2),
@@ -107,6 +170,23 @@ def main(argv: list[str] | None = None) -> int:
                     temperature=0.0,
                     max_steps=1,
                     optim=str(args.optim or "adamw_torch"),
+                    device=args.device,
+                    dtype=resolved_dtype,
+                    gradient_checkpointing=grad_ckpt,
+                    clip_low=float(args.clip_low if args.clip_low is not None else cfg.get("clip_low", 0.20)),
+                    clip_high=float(args.clip_high if args.clip_high is not None else cfg.get("clip_high", 0.28)),
+                    dynamic_sampling=bool(
+                        args.dynamic_sampling
+                        if args.dynamic_sampling is not None
+                        else cfg.get("dynamic_sampling", True)
+                    ),
+                    max_candidate_multiplier=int(
+                        args.max_candidate_multiplier or cfg.get("max_candidate_multiplier", 2)
+                    ),
+                    overlong_penalty=float(
+                        args.overlong_penalty if args.overlong_penalty is not None else cfg.get("overlong_penalty", 0.25)
+                    ),
+                    compile_decode=args.compile_decode,
                 )
                 trainer = ToolGRPOTrainer(model, tok, config=grpo_cfg)
                 summary = trainer.train(items)
@@ -132,6 +212,9 @@ def main(argv: list[str] | None = None) -> int:
                     max_steps=int(args.max_steps or 2),
                     optim=str(args.optim or "adamw_torch"),
                     ref_offload_to_cpu=not args.no_ref_cpu_offload,
+                    device=args.device,
+                    dtype=resolved_dtype,
+                    gradient_checkpointing=grad_ckpt,
                 )
                 trainer = PreferenceStageTrainer(model, tok, config=pref_cfg, ref_model=ref_model)
                 summary = trainer.train(build_builtin_preference_pairs())
@@ -155,17 +238,60 @@ def main(argv: list[str] | None = None) -> int:
     )
     output_dir = Path(args.output_dir or f"runs/qna_stage4_{mode}_{args.arch_preset}")
 
-    if mode == "grpo":
+    if mode == "opd":
+        if args.teacher_checkpoint is None:
+            raise ValueError("--teacher-checkpoint is required when --mode opd is selected.")
+        teacher_preset = args.teacher_arch_preset or args.arch_preset
+        teacher_model = build_qna_model(
+            teacher_preset,
+            init_checkpoint=args.teacher_checkpoint,
+            vocab_size=resolve_preset_vocab_size(teacher_preset, args.vocab_size),
+            use_pallas_recurrent_norm=False,
+        )
+        items = load_qna_eval_suite(args.grpo_dataset)
+        opd_cfg = OPDConfig(
+            max_new_tokens=int(args.max_new_tokens or cfg.get("max_new_tokens", 160)),
+            max_tool_hops=int(args.max_tool_hops or cfg.get("max_tool_hops", 2)),
+            temperature=float(args.temperature if args.temperature is not None else cfg.get("temperature", 0.7)),
+            learning_rate=float(args.learning_rate or cfg.get("grpo_learning_rate", 1e-6)),
+            optim=str(args.optim or cfg.get("optim", "adamw_torch")),
+            max_steps=int(args.max_steps or cfg.get("max_steps", 100)),
+            device=args.device,
+            dtype=resolved_dtype,
+            gradient_checkpointing=grad_ckpt,
+            teacher_offload_to_cpu=args.teacher_offload_cpu,
+            compile_decode=args.compile_decode,
+        )
+        trainer = OnPolicyDistillationTrainer(model, teacher_model, tokenizer, config=opd_cfg)
+        summary = trainer.train(items)
+    elif mode == "grpo":
         items = load_qna_eval_suite(args.grpo_dataset)
         grpo_cfg = GRPOConfig(
             group_size=int(args.group_size or cfg.get("group_size", 4)),
-            max_new_tokens=int(cfg.get("max_new_tokens", 160)),
-            max_tool_hops=int(cfg.get("max_tool_hops", 2)),
-            temperature=float(cfg.get("temperature", 0.7)),
-            learning_rate=float(cfg.get("grpo_learning_rate", 1e-6)),
-            kl_beta=float(cfg.get("kl_beta", 0.02)),
+            max_new_tokens=int(args.max_new_tokens or cfg.get("max_new_tokens", 160)),
+            max_tool_hops=int(args.max_tool_hops or cfg.get("max_tool_hops", 2)),
+            temperature=float(args.temperature if args.temperature is not None else cfg.get("temperature", 0.7)),
+            learning_rate=float(args.learning_rate or cfg.get("grpo_learning_rate", 1e-6)),
+            kl_beta=float(args.kl_beta if args.kl_beta is not None else cfg.get("kl_beta", 0.02)),
             optim=str(args.optim or cfg.get("optim", "adamw_torch")),
             max_steps=int(args.max_steps or cfg.get("max_steps", 100)),
+            device=args.device,
+            dtype=resolved_dtype,
+            gradient_checkpointing=grad_ckpt,
+            clip_low=float(args.clip_low if args.clip_low is not None else cfg.get("clip_low", 0.20)),
+            clip_high=float(args.clip_high if args.clip_high is not None else cfg.get("clip_high", 0.28)),
+            dynamic_sampling=bool(
+                args.dynamic_sampling
+                if args.dynamic_sampling is not None
+                else cfg.get("dynamic_sampling", True)
+            ),
+            max_candidate_multiplier=int(
+                args.max_candidate_multiplier or cfg.get("max_candidate_multiplier", 2)
+            ),
+            overlong_penalty=float(
+                args.overlong_penalty if args.overlong_penalty is not None else cfg.get("overlong_penalty", 0.25)
+            ),
+            compile_decode=args.compile_decode,
         )
         trainer = ToolGRPOTrainer(model, tokenizer, config=grpo_cfg)
         summary = trainer.train(items)
@@ -181,25 +307,42 @@ def main(argv: list[str] | None = None) -> int:
         if args.preference_jsonl is not None:
             pairs = load_preference_jsonl(args.preference_jsonl)
         elif args.use_smoltalk2_preference:
-            pairs = list(stream_smoltalk2_preferences(hf_token=args.hf_token))
+            pairs = list(
+                stream_smoltalk2_preferences(
+                    max_examples=int(args.max_examples),
+                    hf_token=args.hf_token,
+                )
+            )
         else:
             pairs = build_builtin_preference_pairs()
+        if args.decontaminate_eval or args.dedup_prompts:
+            pairs = deduplicate_and_decontaminate_preferences(
+                pairs,
+                eval_path=args.eval_benchmark,
+                decontaminate=args.decontaminate_eval,
+                deduplicate_prompts=args.dedup_prompts,
+            )
         pref_cfg = PreferenceConfig(
             mode=mode,  # type: ignore[arg-type]
             beta=float(args.beta or cfg.get("beta", 2.0)),
-            simpo_gamma=float(cfg.get("simpo_gamma", 0.5)),
-            max_length=int(cfg.get("max_length", 2048)),
-            learning_rate=float(cfg.get("learning_rate", 5e-7)),
+            simpo_gamma=float(args.simpo_gamma if args.simpo_gamma is not None else cfg.get("simpo_gamma", 0.5)),
+            max_length=int(args.max_length or cfg.get("max_length", 2048)),
+            learning_rate=float(args.learning_rate or cfg.get("learning_rate", 5e-7)),
             batch_size=int(args.batch_size or cfg.get("batch_size", 4)),
-            gradient_accumulation_steps=int(cfg.get("gradient_accumulation_steps", 1)),
+            gradient_accumulation_steps=int(
+                args.gradient_accumulation_steps or cfg.get("gradient_accumulation_steps", 1)
+            ),
             max_steps=int(args.max_steps or cfg.get("max_steps", 200)),
             optim=str(args.optim or cfg.get("optim", "adamw_torch")),
             ref_offload_to_cpu=not args.no_ref_cpu_offload,
+            device=args.device,
+            dtype=resolved_dtype,
+            gradient_checkpointing=grad_ckpt,
         )
         trainer = PreferenceStageTrainer(model, tokenizer, config=pref_cfg, ref_model=ref_model)
         summary = trainer.train(pairs)
 
-    final_dir = atomic_save_model_snapshot(model, tokenizer, output_dir / "final_model")
+    final_dir = atomic_save_model_snapshot(trainer.model, tokenizer, output_dir / "final_model")
     print(f"[qna-posttrain:{mode}] steps={summary['steps']} -> {final_dir}", flush=True)
     return 0
 
