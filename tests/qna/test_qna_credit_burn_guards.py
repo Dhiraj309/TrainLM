@@ -94,9 +94,9 @@ def test_zstd_shard_compress_upload_pull_and_packed_bin_roundtrip(tmp_path: Path
     assert pruned
     assert cursor_file.is_file()
     assert not list(pack_dir.glob("*.zst"))
-    assert "shards/stage1/stage1-00000.manifest.json" in uploaded_repo
-    assert "shards/stage1/stage1-00000.bin.zst" in uploaded_repo
-    assert "shards/stage1/stage1-00000.documents.u64.zst" in uploaded_repo
+    assert "shards/stage1/stage1_00000.manifest.json" in uploaded_repo
+    assert "shards/stage1/stage1_00000.bin.zst" in uploaded_repo
+    assert "shards/stage1/stage1_00000.documents.u64.zst" in uploaded_repo
 
     pull_dir = tmp_path / "pulled"
 
@@ -115,8 +115,8 @@ def test_zstd_shard_compress_upload_pull_and_packed_bin_roundtrip(tmp_path: Path
     )
     assert pull_report["manifest_count"] == 1
     assert not list(pull_dir.glob("*.zst"))
-    assert (pull_dir / "stage1-00000.bin").is_file()
-    assert (pull_dir / "stage1-00000.documents.u64").is_file()
+    assert (pull_dir / "stage1_00000.bin").is_file()
+    assert (pull_dir / "stage1_00000.documents.u64").is_file()
 
     ds = PackedBinDataset.from_directory(pull_dir, sequence_length=8)
     assert len(ds) >= 1
@@ -245,7 +245,7 @@ def test_train_stage_resume_vs_init_and_nan_abort_end_to_end(tmp_path: Path, mon
 
     tok = build_qna_bpe_tokenizer(
         ["Transformers predict tokens cleanly."] * 16,
-        vocab_size=256,
+        vocab_size=512,
         min_frequency=1,
     )
     tok_dir = tmp_path / "tok"
@@ -260,7 +260,7 @@ def test_train_stage_resume_vs_init_and_nan_abort_end_to_end(tmp_path: Path, mon
             "--seq-len",
             "32",
             "--vocab-size",
-            "256",
+            "512",
             "--dry-run",
             "--output-dir",
             str(shard_dir),
@@ -287,8 +287,8 @@ def test_train_stage_resume_vs_init_and_nan_abort_end_to_end(tmp_path: Path, mon
         "\n".join(
             [
                 "stage: stage1_pretrain",
-                "arch_preset: laughlm_micro_44m",
-                "vocab_size: 256",
+                "arch_preset: trainlm_qna_85m",
+                "vocab_size: 512",
                 "sequence_length: 32",
                 "per_device_train_batch_size: 2",
                 "gradient_accumulation_steps: 1",
