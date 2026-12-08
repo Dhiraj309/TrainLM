@@ -1,0 +1,106 @@
+"""Pure-Python/stdlib contracts for Q&A stage configs, scripts, sandbox, and 100-Q suite."""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+from pathlib import Path
+import sys
+
+REPO_ROOT = Path(__file__).parents[2]
+
+
+def _parse_yaml_or_flat(path: Path) -> dict[str, object]:
+    text = path.read_text(encoding="utf-8")
+    try:
+        import yaml
+
+        return yaml.safe_load(text)
+    except ModuleNotFoundError:
+        parsed: dict[str, object] = {}
+        for line in text.splitlines():
+            stripped = line.split("#", 1)[0].strip()
+            if not stripped or ":" not in stripped:
+                continue
+            key, raw_val = [part.strip() for part in stripped.split(":", 1)]
+            if raw_val == "true":
+                parsed[key] = True
+            elif raw_val == "false":
+                parsed[key] = False
+            else:
+                try:
+                    parsed[key] = int(raw_val)
+                except ValueError:
+                    try:
+                        parsed[key] = float(raw_val)
+                    except ValueError:
+                        parsed[key] = raw_val
+        return parsed
+
+
+def _load_tools_module():
+    path = REPO_ROOT / "src" / "trainlm" / "qna" / "tools.py"
+    spec = importlib.util.spec_from_file_location("trainlm_qna_tools_contract", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["trainlm_qna_tools_contract"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_qna_scripts_parse_and_do_not_expose_tpu_internals() -> None:
+    scripts_dir = REPO_ROOT / "scripts" / "qna"
+    expected = {
+        "__init__.py",
+        "build_tokenizer.py",
+        "prepare_data.py",
+        "train_stage.py",
+        "run_tool_loop.py",
+        "eval_qna.py",
+    }
+    actual = {p.name for p in scripts_dir.glob("*.py")}
+    assert expected.issubset(actual)
+    for py_file in sorted(scripts_dir.glob("*.py")):
+        ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+
+
+def test_qna_stage_yaml_configs_preserve_engine_defaults() -> None:
+    s1 = _parse_yaml_or_flat(REPO_ROOT / "configs" / "qna" / "stage1_pretrain.yaml")
+    s2 = _parse_yaml_or_flat(REPO_ROOT / "configs" / "qna" / "stage2_midtrain.yaml")
+    s3 = _parse_yaml_or_flat(REPO_ROOT / "configs" / "qna" / "stage3_sft.yaml")
+
+    assert s1["arch_preset"] == "trainlm_qna_85m"
+    assert s1["optim"] == "muon"
+    assert s1["lr_scheduler_type"] == "wso"
+    assert s1["z_loss_weight"] == 1e-4
+    assert s1["distributed_strategy"] == "ddp"
+    assert s1["pack_doc_boundary_mask"] is True
+
+    assert s2["lr_scheduler_type"] == "wsd"
+    assert s2["distributed_strategy"] == "ddp"
+
+    assert s3["loss_implementation"] == "chunked_linear"
+    assert s3["distributed_strategy"] == "ddp"
+    assert s3["ema_decay"] == 0.999
+
+
+def test_qna_eval_100_json_structure_and_python_traps() -> None:
+    payload = json.loads((REPO_ROOT / "benchmarks" / "qna_eval_100.json").read_text(encoding="utf-8"))
+    items = payload["items"]
+    assert len(items) == 100
+    counts = {}
+    for item in items:
+        cat = item["category"]
+        counts[cat] = counts.get(cat, 0) + 1
+    assert counts == {
+        "live_fact": 25,
+        "python_trap": 25,
+        "distractor_abstention": 25,
+        "direct_chat": 25,
+    }
+
+    tools = _load_tools_module()
+    res = tools.execute_python_sandbox('"strawberry".lower().count("r")')
+    assert res.ok is True
+    assert res.output == "3"

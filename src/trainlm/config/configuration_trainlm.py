@@ -69,6 +69,7 @@ class TrainLMConfig(PretrainedConfig):
         use_qk_norm: bool = False,
         use_attn_output_gate: bool = False,
         use_fused_projections: bool = False,
+        deep_init_scale: bool = False,
         mtp_num_heads: int = 0,
         mtp_loss_weight: float = 0.2,
         **kwargs,
@@ -137,6 +138,7 @@ class TrainLMConfig(PretrainedConfig):
         self.use_qk_norm = use_qk_norm
         self.use_attn_output_gate = use_attn_output_gate
         self.use_fused_projections = use_fused_projections
+        self.deep_init_scale = deep_init_scale
         self.mtp_num_heads = int(mtp_num_heads)
         self.mtp_loss_weight = float(mtp_loss_weight)
 
@@ -233,6 +235,7 @@ class TrainLMConfig(PretrainedConfig):
             "use_qk_norm",
             "use_attn_output_gate",
             "use_fused_projections",
+            "deep_init_scale",
         ):
             if not isinstance(getattr(self, flag_name), bool):
                 raise ValueError(f"'{flag_name}' must be a boolean.")
@@ -247,6 +250,47 @@ class TrainLMConfig(PretrainedConfig):
                 self.doc_boundary_eos_token_id, int
             ) or self.doc_boundary_eos_token_id < 0:
                 raise ValueError("'doc_boundary_eos_token_id' must be a non-negative integer or None.")
+
+    @classmethod
+    def trainlm_qna_85m(cls, **overrides) -> "TrainLMConfig":
+        """~88.1M TPU v5e-aligned dense TrainLM baseline for tool-using Q&A.
+
+        Dimensions align with TPU MXU / Splash Attention tiles (``hidden_size=768``,
+        ``num_hidden_layers=12``, ``num_attention_heads=6``, ``num_key_value_heads=2``,
+        ``head_dim=128``, ``intermediate_size=2048``, ``vocab_size=16384`` default).
+        """
+        if "qk_norm" in overrides:
+            qk_norm_val = overrides.pop("qk_norm")
+            overrides.setdefault("use_qk_norm", qk_norm_val)
+        head_dim = overrides.pop("head_dim", None)
+        defaults = {
+            "vocab_size": 16384,
+            "pad_token_id": 0,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+            "tie_word_embeddings": True,
+            "hidden_size": 768,
+            "num_hidden_layers": 12,
+            "num_attention_heads": 6,
+            "num_key_value_heads": 2,
+            "intermediate_size": 2048,
+            "use_qk_norm": True,
+            "use_value_residual": True,
+            "deep_init_scale": True,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 100000.0,
+            "max_position_embeddings": 2048,
+            "use_cache": False,
+        }
+        defaults.update(overrides)
+        if head_dim is not None and "num_attention_heads" not in overrides:
+            hd = int(head_dim)
+            if hd <= 0 or defaults["hidden_size"] % hd != 0:
+                raise ValueError(
+                    f"'hidden_size' ({defaults['hidden_size']}) must be divisible by head_dim ({hd})."
+                )
+            defaults["num_attention_heads"] = defaults["hidden_size"] // hd
+        return cls(**defaults)
 
 
 class LaughLMLoopConfig(TrainLMConfig):
@@ -279,9 +323,6 @@ class LaughLMLoopConfig(TrainLMConfig):
         if not isinstance(use_pallas_recurrent_norm, bool):
             raise ValueError("'use_pallas_recurrent_norm' must be a boolean.")
         self.use_pallas_recurrent_norm = use_pallas_recurrent_norm
-        if not isinstance(deep_init_scale, bool):
-            raise ValueError("'deep_init_scale' must be a boolean.")
-        self.deep_init_scale = deep_init_scale
         if isinstance(loop_depth_schedule, str):
             parts = [p.strip() for p in loop_depth_schedule.split(",") if p.strip()]
             loop_depth_schedule = tuple(int(p) for p in parts)
@@ -292,7 +333,7 @@ class LaughLMLoopConfig(TrainLMConfig):
             "num_hidden_layers",
             self.num_prelude_layers + self.num_core_layers + self.num_coda_layers,
         )
-        super().__init__(**kwargs)
+        super().__init__(deep_init_scale=deep_init_scale, **kwargs)
 
     def _validate(self) -> None:
         super()._validate()
@@ -428,13 +469,19 @@ class LaughLMLoopConfig(TrainLMConfig):
         return cls._build_v6e_tiny_preset(defaults, **overrides)
 
 
-def _register_laughlm_loop_config() -> None:
+def trainlm_qna_85m(**overrides) -> TrainLMConfig:
+    """Return the TPU-aligned ~88M dense TrainLM configuration for tool-using Q&A."""
+    return TrainLMConfig.trainlm_qna_85m(**overrides)
+
+
+def _register_trainlm_configs() -> None:
     try:
         from transformers import AutoConfig
 
+        AutoConfig.register(TrainLMConfig.model_type, TrainLMConfig, exist_ok=True)
         AutoConfig.register(LaughLMLoopConfig.model_type, LaughLMLoopConfig, exist_ok=True)
     except Exception:
         pass
 
 
-_register_laughlm_loop_config()
+_register_trainlm_configs()
