@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 from typing import Any
 import urllib.request
 import warnings
@@ -57,6 +58,8 @@ class CorpusSourceSpec:
     weight: float = 1.0
     text_columns: tuple[str, ...] = ("text", "content")
     gated: bool = False
+    is_code: bool = False
+    format_messages: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +70,7 @@ class PackedShardSummary:
     total_tokens: int
     total_documents: int
     has_sidecars: bool
+    next_shard_index: int = 0
 
 
 def _encode_text_no_special(tokenizer: Any, text: str) -> list[int]:
@@ -93,12 +97,19 @@ def pack_token_documents_to_shards(
     target_id_documents: Iterable[Sequence[int]] | None = None,
     loss_mask_documents: Iterable[Sequence[int]] | None = None,
     stage: str = "stage1",
+    start_shard_index: int = 0,
+    flush_every_shards: int | None = None,
+    on_shard_batch: Callable[[list[Path], int, int, int], None] | None = None,
 ) -> PackedShardSummary:
     """Pack token (and optional TokenSidecar) documents into checksummed uint32 shards."""
     if shard_tokens < 1:
         raise ValueError("shard_tokens must be >= 1.")
     if max_total_tokens is not None and max_total_tokens < 1:
         raise ValueError("max_total_tokens must be >= 1 when provided.")
+    if start_shard_index < 0:
+        raise ValueError("start_shard_index must be >= 0.")
+    if flush_every_shards is not None and flush_every_shards < 1:
+        raise ValueError("flush_every_shards must be >= 1 when provided.")
 
     root = Path(output_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -110,10 +121,16 @@ def pack_token_documents_to_shards(
     shard_targets: list[list[int]] = []
     shard_masks: list[list[int]] = []
     shard_token_count = 0
-    shard_index = 0
+    shard_index = int(start_shard_index)
     total_tokens = 0
     total_documents = 0
     manifests: list[Path] = []
+    pending_batch: list[Path] = []
+
+    def _emit_batch() -> None:
+        if on_shard_batch is not None and pending_batch:
+            on_shard_batch(list(pending_batch), shard_index, total_tokens, total_documents)
+        pending_batch.clear()
 
     def _flush() -> None:
         nonlocal shard_index, shard_token_count
@@ -128,11 +145,14 @@ def pack_token_documents_to_shards(
             loss_mask_documents=shard_masks if mask_iter is not None else None,
         )
         manifests.append(manifest_path)
+        pending_batch.append(manifest_path)
         shard_docs.clear()
         shard_targets.clear()
         shard_masks.clear()
         shard_token_count = 0
         shard_index += 1
+        if flush_every_shards is not None and len(pending_batch) >= flush_every_shards:
+            _emit_batch()
 
     for doc in token_documents:
         doc_ids = [int(t) for t in doc]
@@ -156,6 +176,7 @@ def pack_token_documents_to_shards(
             break
 
     _flush()
+    _emit_batch()
     if not manifests:
         raise ValueError("No non-empty documents were produced for shard packing.")
 
@@ -166,6 +187,7 @@ def pack_token_documents_to_shards(
         total_tokens=total_tokens,
         total_documents=total_documents,
         has_sidecars=(target_iter is not None or mask_iter is not None),
+        next_shard_index=shard_index,
     )
 
 
@@ -179,6 +201,9 @@ def pack_stage1_texts_to_shards(
     max_total_tokens: int | None = None,
     shard_prefix: str = "stage1",
     stage: str = "stage1",
+    start_shard_index: int = 0,
+    flush_every_shards: int | None = None,
+    on_shard_batch: Callable[[list[Path], int, int, int], None] | None = None,
 ) -> PackedShardSummary:
     """Tokenize and pack plain-text documents with trailing EOS boundaries."""
     eos_id = int(tokenizer.eos_token_id)
@@ -204,6 +229,9 @@ def pack_stage1_texts_to_shards(
         shard_tokens=shard_tokens,
         max_total_tokens=max_total_tokens,
         stage=stage,
+        start_shard_index=start_shard_index,
+        flush_every_shards=flush_every_shards,
+        on_shard_batch=on_shard_batch,
     )
 
 
@@ -665,7 +693,259 @@ def _open_streaming_dataset(
         raise
 
 
+_BOILERPLATE_LINE_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:accept|manage|reject)\s+(?:all\s+)?cookies?|"
+    r"this website uses cookies|"
+    r"we use cookies|"
+    r"(?:please\s+)?enable\s+javascript|"
+    r"javascript\s+is\s+(?:required|disabled)|"
+    r"privacy\s+policy\s*(?:\||$)|"
+    r"terms\s+(?:of\s+(?:use|service)|&\s*conditions)|"
+    r"all\s+rights\s+reserved\.?|"
+    r"subscribe\s+to\s+(?:our\s+)?newsletter|"
+    r"cookie\s+(?:policy|preferences|settings)|"
+    r"skip\s+to\s+(?:main\s+)?content"
+    r").*$",
+    re.IGNORECASE,
+)
+_WORD_TOKEN_RE = re.compile(r"[a-z0-9_]+")
+DEFAULT_EVAL_BENCHMARK_PATH = Path(__file__).resolve().parents[3] / "benchmarks" / "qna_eval_100.json"
+
+
+def strip_web_boilerplate(text: str) -> str:
+    """Remove common cookie, JS-warning, and footer boilerplate lines."""
+    kept_lines: list[str] = []
+    for line in str(text).splitlines():
+        if _BOILERPLATE_LINE_RE.match(line):
+            continue
+        kept_lines.append(line)
+    return "\n".join(kept_lines).strip()
+
+
+def duplicate_line_ratio(text: str) -> float:
+    """Return fraction of repeated non-empty lines in ``text``."""
+    lines = [line.strip() for line in str(text).splitlines() if line.strip()]
+    if len(lines) < 2:
+        return 0.0
+    return 1.0 - (len(set(lines)) / len(lines))
+
+
+def repeated_ngram_ratio(text: str, *, n: int = 5) -> float:
+    """Return fraction of repeated whitespace/word ``n``-grams in ``text``."""
+    if n < 1:
+        raise ValueError("n must be >= 1.")
+    tokens = str(text).lower().split()
+    if len(tokens) < n:
+        return 0.0
+    total = len(tokens) - n + 1
+    grams = {tuple(tokens[i : i + n]) for i in range(total)}
+    return 1.0 - (len(grams) / total)
+
+
+def passes_code_quality_filter(
+    text: str,
+    *,
+    max_line_len: int = 500,
+    min_alnum_ratio: float = 0.20,
+) -> bool:
+    """Reject minified/binary-like code blobs and punctuation-heavy artifacts."""
+    lines = str(text).splitlines()
+    if any(len(line) > max_line_len for line in lines):
+        return False
+    non_ws = "".join(ch for ch in str(text) if not ch.isspace())
+    if not non_ws:
+        return False
+    alnum = sum(1 for ch in non_ws if ch.isalnum())
+    return (alnum / len(non_ws)) >= float(min_alnum_ratio)
+
+
+def clean_and_filter_document(
+    text: str,
+    *,
+    is_code: bool = False,
+    min_chars: int = 150,
+    max_chars: int = 200_000,
+    max_dup_line_ratio: float = 0.5,
+    max_rep_5gram_ratio: float = 0.3,
+    max_code_line_len: int = 500,
+    min_code_alnum_ratio: float = 0.20,
+) -> str | None:
+    """Strip web boilerplate and reject repetitive, truncated, or corrupted documents."""
+    cleaned = strip_web_boilerplate(text) if not is_code else str(text).strip()
+    if len(cleaned) < int(min_chars):
+        return None
+    if max_chars > 0 and len(cleaned) > int(max_chars):
+        cleaned = cleaned[: int(max_chars)].rstrip()
+    if duplicate_line_ratio(cleaned) > float(max_dup_line_ratio):
+        return None
+    if repeated_ngram_ratio(cleaned, n=5) > float(max_rep_5gram_ratio):
+        return None
+    if is_code and not passes_code_quality_filter(
+        cleaned,
+        max_line_len=max_code_line_len,
+        min_alnum_ratio=min_code_alnum_ratio,
+    ):
+        return None
+    return cleaned
+
+
+def normalize_decontam_tokens(text: str) -> list[str]:
+    """Normalize text into lowercase alphanumeric tokens for n-gram decontamination."""
+    return _WORD_TOKEN_RE.findall(str(text).lower())
+
+
+def build_eval_13gram_index(
+    eval_path: str | Path | None = DEFAULT_EVAL_BENCHMARK_PATH,
+    *,
+    extra_texts: Iterable[str] = (),
+    ngram_size: int = 13,
+) -> tuple[set[tuple[str, ...]], set[str]]:
+    """Build (13-gram set, normalized exact-prompt set) from Q&A benchmark items."""
+    texts: list[str] = [str(t) for t in extra_texts if str(t).strip()]
+    exact_prompts: set[str] = set()
+    if eval_path is not None:
+        target = Path(eval_path).expanduser().resolve()
+        if target.is_file():
+            payload = json.loads(target.read_text(encoding="utf-8"))
+            items = payload.get("items") if isinstance(payload, dict) else payload
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, Mapping):
+                        continue
+                    prompt = str(item.get("prompt", "")).strip()
+                    if prompt:
+                        texts.append(prompt)
+                        norm_p = " ".join(normalize_decontam_tokens(prompt))
+                        if len(norm_p.split()) >= 4:
+                            exact_prompts.add(norm_p)
+                    for res in item.get("mock_search_results") or ():
+                        if isinstance(res, Mapping):
+                            snip = str(res.get("snippet", "")).strip()
+                            if snip:
+                                texts.append(snip)
+
+    grams: set[tuple[str, ...]] = set()
+    for txt in texts:
+        toks = normalize_decontam_tokens(txt)
+        if len(toks) >= ngram_size:
+            for i in range(len(toks) - ngram_size + 1):
+                grams.add(tuple(toks[i : i + ngram_size]))
+    return grams, exact_prompts
+
+
+def has_ngram_overlap(
+    text: str,
+    ngram_index: set[tuple[str, ...]],
+    *,
+    exact_prompts: set[str] | None = None,
+    ngram_size: int = 13,
+) -> bool:
+    """Return True if ``text`` matches any benchmark 13-gram or normalized prompt."""
+    toks = normalize_decontam_tokens(text)
+    if exact_prompts:
+        norm = " ".join(toks)
+        if norm in exact_prompts:
+            return True
+    if ngram_index and len(toks) >= ngram_size:
+        for i in range(len(toks) - ngram_size + 1):
+            if tuple(toks[i : i + ngram_size]) in ngram_index:
+                return True
+    return False
+
+
+def normalize_prompt_key(prompt: Any) -> str:
+    """Return a whitespace-collapsed lowercase prompt key for deduplication."""
+    if isinstance(prompt, Sequence) and not isinstance(prompt, (str, bytes)):
+        parts: list[str] = []
+        for turn in prompt:
+            if isinstance(turn, Mapping):
+                role = str(turn.get("role", "")).strip().lower()
+                if role in {"user", "system"}:
+                    parts.append(str(turn.get("content", "")))
+                    break
+        raw = " ".join(parts) if parts else json.dumps(list(prompt), sort_keys=True)
+    else:
+        raw = str(prompt)
+    return " ".join(normalize_decontam_tokens(raw))
+
+
+def deduplicate_and_decontaminate_sft(
+    trajectories: Iterable[Sequence[Mapping[str, Any]]],
+    *,
+    eval_path: str | Path | None = DEFAULT_EVAL_BENCHMARK_PATH,
+    decontaminate: bool = True,
+    deduplicate_prompts: bool = True,
+    ngram_size: int = 13,
+) -> Iterator[list[dict[str, Any]]]:
+    """Filter out benchmark 13-gram overlaps and repeated user prompts in Stage 3 SFT."""
+    ngram_index, exact_prompts = (
+        build_eval_13gram_index(eval_path, ngram_size=ngram_size)
+        if decontaminate
+        else (set(), set())
+    )
+    seen_prompts: set[str] = set()
+    for turns in trajectories:
+        turns_list = [dict(t) for t in turns]
+        if not turns_list:
+            continue
+        full_text = " ".join(str(t.get("content", "")) for t in turns_list)
+        if decontaminate and has_ngram_overlap(
+            full_text, ngram_index, exact_prompts=exact_prompts, ngram_size=ngram_size
+        ):
+            continue
+        if deduplicate_prompts:
+            pkey = normalize_prompt_key(turns_list)
+            if pkey and pkey in seen_prompts:
+                continue
+            if pkey:
+                seen_prompts.add(pkey)
+        yield turns_list
+
+
+def deduplicate_and_decontaminate_preferences(
+    items: Iterable[Mapping[str, Any]],
+    *,
+    eval_path: str | Path | None = DEFAULT_EVAL_BENCHMARK_PATH,
+    decontaminate: bool = True,
+    deduplicate_prompts: bool = True,
+    ngram_size: int = 13,
+) -> list[dict[str, Any]]:
+    """Filter out benchmark 13-gram overlaps and duplicate prompts in Stage 4 preferences."""
+    ngram_index, exact_prompts = (
+        build_eval_13gram_index(eval_path, ngram_size=ngram_size)
+        if decontaminate
+        else (set(), set())
+    )
+    seen_prompts: set[str] = set()
+    kept: list[dict[str, Any]] = []
+    for item in items:
+        prompt_val = item.get("prompt", "")
+        chosen_val = item.get("chosen", "")
+        rejected_val = item.get("rejected", "")
+        combined = f"{prompt_val} {chosen_val} {rejected_val}"
+        if decontaminate and has_ngram_overlap(
+            combined, ngram_index, exact_prompts=exact_prompts, ngram_size=ngram_size
+        ):
+            continue
+        if deduplicate_prompts:
+            pkey = normalize_prompt_key(prompt_val)
+            if pkey and pkey in seen_prompts:
+                continue
+            if pkey:
+                seen_prompts.add(pkey)
+        kept.append(dict(item))
+    return kept
+
+
 def _extract_row_text(row: Mapping[str, Any], spec: CorpusSourceSpec) -> str | None:
+    if spec.format_messages:
+        messages = row.get("messages") or row.get("turns")
+        if isinstance(messages, Sequence) and not isinstance(messages, (str, bytes)):
+            turns = _normalize_smoltalk2_turns(messages)
+            formatted = format_stage2_conversation(turns, include_eos=True)
+            if formatted:
+                return formatted
     for col in spec.text_columns:
         val = row.get(col)
         if val is not None:
@@ -675,15 +955,23 @@ def _extract_row_text(row: Mapping[str, Any], spec: CorpusSourceSpec) -> str | N
     return None
 
 
+STAGE1_STARCODER_DEFAULT_WEIGHTS: tuple[tuple[str, float], ...] = (
+    ("python", 0.07),
+    ("markdown", 0.03),
+    ("sql", 0.01),
+    ("javascript", 0.01),
+)
+
+
 def build_stage1_25b_sources(
     *,
     include_starcoder: bool = True,
-    starcoder_dirs: Sequence[str] = ("python", "markdown"),
-    finemath_subsets: Sequence[str] = ("finemath-3plus", "finemath-4plus"),
+    starcoder_dirs: Sequence[str] = ("python", "markdown", "sql", "javascript"),
+    finemath_subsets: Sequence[str] = ("finemath-3plus",),
     include_climb_mix: bool = False,
     allow_noncommercial: bool = False,
 ) -> tuple[CorpusSourceSpec, ...]:
-    """Build weighted direct-text Hugging Face sources for the 25B Stage 1 mix."""
+    """Build 65/15/12/8 weighted direct-text Hugging Face sources for the 25B Stage 1 mix."""
     if include_climb_mix and not allow_noncommercial:
         raise ValueError(
             f"{NEMOTRON_CLIMBMIX_REPO} requires explicit --allow-noncommercial confirmation."
@@ -691,7 +979,7 @@ def build_stage1_25b_sources(
     sources: list[CorpusSourceSpec] = [
         CorpusSourceSpec(
             repo_id=FINEPDFS_DCLM_FINEWEB_REPO,
-            weight=0.55,
+            weight=0.65,
             text_columns=("text", "content"),
         ),
         CorpusSourceSpec(
@@ -700,9 +988,14 @@ def build_stage1_25b_sources(
             text_columns=("text", "phrase", "content"),
         ),
     ]
-    if include_starcoder:
-        code_weight = 0.20 / max(1, len(starcoder_dirs))
-        for data_dir in starcoder_dirs:
+    if include_starcoder and starcoder_dirs:
+        weight_map = dict(STAGE1_STARCODER_DEFAULT_WEIGHTS)
+        if tuple(starcoder_dirs) == tuple(d for d, _w in STAGE1_STARCODER_DEFAULT_WEIGHTS):
+            dir_weights = [(d, weight_map[d]) for d in starcoder_dirs]
+        else:
+            per_dir = 0.12 / len(starcoder_dirs)
+            dir_weights = [(str(d), per_dir) for d in starcoder_dirs]
+        for data_dir, code_weight in dir_weights:
             sources.append(
                 CorpusSourceSpec(
                     repo_id=STARCODERDATA_REPO,
@@ -710,10 +1003,11 @@ def build_stage1_25b_sources(
                     weight=code_weight,
                     text_columns=("content", "text"),
                     gated=True,
+                    is_code=True,
                 )
             )
     if finemath_subsets:
-        math_weight = 0.10 / max(1, len(finemath_subsets))
+        math_weight = 0.08 / max(1, len(finemath_subsets))
         for subset in finemath_subsets:
             sources.append(
                 CorpusSourceSpec(
@@ -734,27 +1028,94 @@ def build_stage1_25b_sources(
     return tuple(sources)
 
 
+def build_stage2_4b_sources(
+    *,
+    include_starcoder: bool = True,
+    starcoder_dirs: Sequence[str] = ("python", "markdown"),
+    smoltalk2_split: str | None = None,
+) -> tuple[CorpusSourceSpec, ...]:
+    """Build 35/25/20/20 weighted sources for Stage 2 4B-token 4k mid-training."""
+    sources: list[CorpusSourceSpec] = [
+        CorpusSourceSpec(
+            repo_id=FINEPHRASE_REPO,
+            weight=0.35,
+            text_columns=("text", "phrase", "content"),
+        ),
+        CorpusSourceSpec(
+            repo_id=FINEMATH_REPO,
+            config_name="finemath-4plus",
+            weight=0.25,
+            text_columns=("text", "content"),
+        ),
+        CorpusSourceSpec(
+            repo_id=SMOLTALK2_REPO,
+            config_name="Mid",
+            split=smoltalk2_split or "train",
+            weight=0.20,
+            text_columns=("messages", "text"),
+            format_messages=True,
+        ),
+    ]
+    if include_starcoder and starcoder_dirs:
+        code_weight = 0.20 / len(starcoder_dirs)
+        for data_dir in starcoder_dirs:
+            sources.append(
+                CorpusSourceSpec(
+                    repo_id=STARCODERDATA_REPO,
+                    data_dir=str(data_dir),
+                    weight=code_weight,
+                    text_columns=("content", "text"),
+                    gated=True,
+                    is_code=True,
+                )
+            )
+    return tuple(sources)
+
+
 def stream_weighted_corpus(
     sources: Sequence[CorpusSourceSpec],
     *,
     max_total_documents: int | None = None,
+    skip_documents: int = 0,
     seed: int = 42,
     hf_token: str | None = None,
     loader_fn: Callable[..., Any] | None = None,
+    enable_quality_filters: bool = True,
+    decontaminate_eval: bool = False,
+    eval_path: str | Path | None = DEFAULT_EVAL_BENCHMARK_PATH,
+    on_document_seen: Callable[[int], None] | None = None,
 ) -> Iterator[str]:
     """Deterministically mix documents across weighted streaming HF sources."""
     active: list[tuple[CorpusSourceSpec, Iterator[Mapping[str, Any]], int]] = []
     for spec in sources:
         if spec.weight <= 0:
             continue
-        ds = _open_streaming_dataset(spec, hf_token=hf_token, loader_fn=loader_fn)
-        active.append((spec, iter(ds), 0))
+        if (
+            spec.repo_id == SMOLTALK2_REPO
+            and loader_fn is None
+            and spec.config_name in {"Mid", "SFT", "Preference"}
+        ):
+            ds_iter = _open_smoltalk2_rows(
+                spec.config_name,
+                split=None if spec.split == "train" else spec.split,
+                hf_token=hf_token,
+            )
+            active.append((spec, ds_iter, 0))
+        else:
+            ds = _open_streaming_dataset(spec, hf_token=hf_token, loader_fn=loader_fn)
+            active.append((spec, iter(ds), 0))
 
     if not active:
         return
 
+    eval_ngrams: set[tuple[str, ...]] = set()
+    exact_prompts: set[str] = set()
+    if decontaminate_eval:
+        eval_ngrams, exact_prompts = build_eval_13gram_index(eval_path)
+
     rng = random.Random(int(seed))
     emitted_total = 0
+    seen_total = 0
     missing_col_counts = [0] * len(active)
     emitted_per_source = [0] * len(active)
 
@@ -786,25 +1147,41 @@ def stream_weighted_corpus(
         text = _extract_row_text(row, spec)
         if not text:
             continue
+        if enable_quality_filters and not spec.format_messages:
+            text = clean_and_filter_document(text, is_code=spec.is_code)
+            if not text:
+                continue
+        if decontaminate_eval and has_ngram_overlap(
+            text, eval_ngrams, exact_prompts=exact_prompts
+        ):
+            continue
         missing_col_counts[idx] = 0
         emitted_per_source[idx] += 1
+        seen_total += 1
+        if on_document_seen is not None:
+            on_document_seen(seen_total)
+        if seen_total <= int(skip_documents):
+            continue
         emitted_total += 1
         yield text
 
 
 def stream_stage1_25b_corpus(
     *,
-    max_total_documents: int = 100_000,
+    max_total_documents: int | None = 100_000,
+    skip_documents: int = 0,
     include_starcoder: bool = True,
-    starcoder_dirs: Sequence[str] = ("python", "markdown"),
-    finemath_subsets: Sequence[str] = ("finemath-3plus", "finemath-4plus"),
+    starcoder_dirs: Sequence[str] = ("python", "markdown", "sql", "javascript"),
+    finemath_subsets: Sequence[str] = ("finemath-3plus",),
     include_climb_mix: bool = False,
     allow_noncommercial: bool = False,
     seed: int = 42,
     hf_token: str | None = None,
     loader_fn: Callable[..., Any] | None = None,
+    enable_quality_filters: bool = True,
+    on_document_seen: Callable[[int], None] | None = None,
 ) -> Iterator[str]:
-    """Stream the weighted 25B direct-text corpus (finepdfs/finephrase/starcoderdata/finemath)."""
+    """Stream the 65/15/12/8 weighted 25B direct-text corpus with inline quality scrubbing."""
     sources = build_stage1_25b_sources(
         include_starcoder=include_starcoder,
         starcoder_dirs=starcoder_dirs,
@@ -815,10 +1192,175 @@ def stream_stage1_25b_corpus(
     yield from stream_weighted_corpus(
         sources,
         max_total_documents=max_total_documents,
+        skip_documents=skip_documents,
         seed=seed,
         hf_token=hf_token,
         loader_fn=loader_fn,
+        enable_quality_filters=enable_quality_filters,
+        decontaminate_eval=False,
+        on_document_seen=on_document_seen,
     )
+
+
+def stream_stage2_4b_corpus(
+    *,
+    max_total_documents: int | None = 2_000_000,
+    skip_documents: int = 0,
+    include_starcoder: bool = True,
+    starcoder_dirs: Sequence[str] = ("python", "markdown"),
+    smoltalk2_split: str | None = None,
+    include_builtin_traces: bool = True,
+    seed: int = 42,
+    hf_token: str | None = None,
+    loader_fn: Callable[..., Any] | None = None,
+    enable_quality_filters: bool = True,
+    decontaminate_eval: bool = True,
+    eval_path: str | Path | None = DEFAULT_EVAL_BENCHMARK_PATH,
+    on_document_seen: Callable[[int], None] | None = None,
+) -> Iterator[str]:
+    """Stream 35/25/20/20 weighted Stage 2 4k mid-training docs with 13-gram decontam."""
+    if include_builtin_traces and int(skip_documents) == 0:
+        for trace in build_builtin_stage2_traces():
+            yield format_stage2_conversation(trace, include_eos=True)
+    sources = build_stage2_4b_sources(
+        include_starcoder=include_starcoder,
+        starcoder_dirs=starcoder_dirs,
+        smoltalk2_split=smoltalk2_split,
+    )
+    yield from stream_weighted_corpus(
+        sources,
+        max_total_documents=max_total_documents,
+        skip_documents=skip_documents,
+        seed=seed,
+        hf_token=hf_token,
+        loader_fn=loader_fn,
+        enable_quality_filters=enable_quality_filters,
+        decontaminate_eval=decontaminate_eval,
+        eval_path=eval_path,
+        on_document_seen=on_document_seen,
+    )
+
+
+def load_pack_cursor(cursor_path: str | Path) -> dict[str, int]:
+    """Load resumable shard-packing cursor JSON if present."""
+    target = Path(cursor_path).expanduser().resolve()
+    if not target.is_file():
+        return {
+            "next_shard_index": 0,
+            "total_tokens": 0,
+            "total_documents": 0,
+            "seen_documents": 0,
+        }
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    return {
+        "next_shard_index": int(raw.get("next_shard_index", 0)),
+        "total_tokens": int(raw.get("total_tokens", 0)),
+        "total_documents": int(raw.get("total_documents", 0)),
+        "seen_documents": int(raw.get("seen_documents", 0)),
+    }
+
+
+def save_pack_cursor(cursor_path: str | Path, payload: Mapping[str, Any]) -> Path:
+    """Atomically write resumable shard-packing cursor metadata."""
+    target = Path(cursor_path).expanduser().resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(dict(payload), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    return target
+
+
+def _collect_shard_files(manifest_paths: Sequence[Path]) -> list[Path]:
+    files: list[Path] = []
+    seen: set[Path] = set()
+    for manifest_path in manifest_paths:
+        mpath = Path(manifest_path)
+        stem = mpath.name.removesuffix(".manifest.json")
+        parent = mpath.parent
+        candidates = [
+            mpath,
+            parent / f"{stem}.bin",
+            parent / f"{stem}.documents.u64",
+            parent / f"{stem}.target_ids.i64",
+            parent / f"{stem}.loss_mask.u8",
+        ]
+        for cand in candidates:
+            if cand.exists() and cand not in seen:
+                seen.add(cand)
+                files.append(cand)
+    return files
+
+
+def upload_and_prune_shard_batch(
+    manifest_paths: Sequence[Path],
+    *,
+    hf_upload_repo: str | None = None,
+    hf_path_prefix: str | None = None,
+    hf_token: str | None = None,
+    prune_local: bool = True,
+    cursor_path: str | Path | None = None,
+    next_shard_index: int = 0,
+    total_tokens: int = 0,
+    total_documents: int = 0,
+    seen_documents: int = 0,
+    hf_api: Any = None,
+) -> list[Path]:
+    """Upload a flushed batch of shards to HF Hub (via CommitOperationAdd) and prune locally."""
+    files = _collect_shard_files(manifest_paths)
+    if hf_upload_repo:
+        if hf_api is None:
+            try:
+                from huggingface_hub import CommitOperationAdd, HfApi
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Uploading shard batches requires 'huggingface-hub'."
+                ) from exc
+            api = HfApi(token=_resolve_hf_token(hf_token))
+            api.create_repo(repo_id=hf_upload_repo, repo_type="dataset", exist_ok=True)
+            prefix = hf_path_prefix.strip("/") if hf_path_prefix else ""
+            ops = [
+                CommitOperationAdd(
+                    path_in_repo=f"{prefix}/{fpath.name}" if prefix else fpath.name,
+                    path_or_fileobj=str(fpath),
+                )
+                for fpath in files
+            ]
+            if ops:
+                api.create_commit(
+                    repo_id=hf_upload_repo,
+                    repo_type="dataset",
+                    operations=ops,
+                    commit_message=f"Add shard batch ending before index {next_shard_index:05d}",
+                )
+        else:
+            prefix = hf_path_prefix.strip("/") if hf_path_prefix else ""
+            for fpath in files:
+                path_in_repo = f"{prefix}/{fpath.name}" if prefix else fpath.name
+                hf_api.upload_file(
+                    path_or_fileobj=str(fpath),
+                    path_in_repo=path_in_repo,
+                    repo_id=hf_upload_repo,
+                    repo_type="dataset",
+                )
+
+    pruned: list[Path] = []
+    if prune_local:
+        for fpath in files:
+            if fpath.exists():
+                fpath.unlink()
+                pruned.append(fpath)
+
+    if cursor_path is not None:
+        save_pack_cursor(
+            cursor_path,
+            {
+                "next_shard_index": int(next_shard_index),
+                "total_tokens": int(total_tokens),
+                "total_documents": int(total_documents),
+                "seen_documents": int(seen_documents),
+            },
+        )
+    return pruned
 
 
 def _normalize_smoltalk2_turns(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
@@ -1022,6 +1564,7 @@ def load_jsonl_trajectories(path: str | Path) -> list[list[dict[str, Any]]]:
 
 __all__ = [
     "CorpusSourceSpec",
+    "DEFAULT_EVAL_BENCHMARK_PATH",
     "FINEMATH_REPO",
     "FINEPDFS_DCLM_FINEWEB_REPO",
     "FINEPHRASE_REPO",
@@ -1031,22 +1574,39 @@ __all__ = [
     "SMOLLM_PYTHON_EDU_SUBSET",
     "SOFTWARE_HERITAGE_S3_BASE",
     "STAGE1_SMOLLM_SUBSETS",
+    "STAGE1_STARCODER_DEFAULT_WEIGHTS",
     "STARCODERDATA_REPO",
     "build_builtin_stage2_traces",
     "build_builtin_stage3_trajectories",
+    "build_eval_13gram_index",
     "build_stage1_25b_sources",
+    "build_stage2_4b_sources",
+    "clean_and_filter_document",
+    "deduplicate_and_decontaminate_preferences",
+    "deduplicate_and_decontaminate_sft",
+    "duplicate_line_ratio",
     "encode_sft_trajectory",
     "fetch_software_heritage_blob",
     "format_stage2_conversation",
+    "has_ngram_overlap",
     "load_jsonl_trajectories",
+    "load_pack_cursor",
+    "normalize_decontam_tokens",
+    "normalize_prompt_key",
     "pack_stage1_texts_to_shards",
     "pack_stage3_sft_trajectories",
     "pack_token_documents_to_shards",
+    "passes_code_quality_filter",
+    "repeated_ngram_ratio",
+    "save_pack_cursor",
     "stream_smoltalk2_documents",
     "stream_smoltalk2_preferences",
     "stream_smoltalk2_sft_trajectories",
     "stream_stage1_25b_corpus",
     "stream_stage1_corpus",
+    "stream_stage2_4b_corpus",
     "stream_stage2_smoltalk_documents",
     "stream_weighted_corpus",
+    "strip_web_boilerplate",
+    "upload_and_prune_shard_batch",
 ]
