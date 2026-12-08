@@ -5,7 +5,7 @@ arch_preset: trainlm_qna_85m
 vocab_size: 16384
 beta: 2.0
 simpo_gamma: 0.5
-max_length: 2048
+max_length: 4096
 learning_rate: 0.0000005
 batch_size: 4
 gradient_accumulation_steps: 2

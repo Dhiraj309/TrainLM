@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,22 @@ DEFAULT_PRESET_VOCAB_SIZES: dict[str, int] = {
     "trainlm_medium_385m": 32768,
     "trainlm_big_1b": 32768,
 }
+
+PRESET_STAGE_LR_DEFAULTS: dict[str, dict[str, float]] = {
+    "trainlm_qna_85m": {"stage1": 0.003, "stage2": 0.0015, "stage3": 0.0002},
+    "laughlm_micro_44m": {"stage1": 0.003, "stage2": 0.0015, "stage3": 0.0002},
+    "trainlm_small_165m": {"stage1": 0.0025, "stage2": 0.0012, "stage3": 0.00015},
+    "trainlm_medium_385m": {"stage1": 0.0018, "stage2": 0.0009, "stage3": 0.00012},
+    "trainlm_big_1b": {"stage1": 0.0012, "stage2": 0.0006, "stage3": 0.00008},
+}
+
+
+def resolve_stage_preset_learning_rate(arch_preset: str, stage: str) -> float | None:
+    """Return scale-aware Muon+AdamW peak LR for ``(arch_preset, stage)``."""
+    stage_map = PRESET_STAGE_LR_DEFAULTS.get(arch_preset)
+    if stage_map is None:
+        return None
+    return stage_map.get(stage)
 
 
 def resolve_preset_vocab_size(
@@ -98,8 +115,13 @@ def apply_context_extension_overrides(
     """Update ``max_position_embeddings`` and live RoPE ``rope_theta`` modules cleanly."""
     if max_position_embeddings is not None:
         model.config.max_position_embeddings = int(max_position_embeddings)
-    if rope_theta is not None:
-        theta = float(rope_theta)
+    effective_theta = (
+        float(rope_theta)
+        if rope_theta is not None
+        else getattr(getattr(model, "config", None), "rope_theta", None)
+    )
+    if effective_theta is not None:
+        theta = float(effective_theta)
         model.config.rope_theta = theta
         for module in model.modules():
             if hasattr(module, "rope_theta"):
@@ -130,6 +152,16 @@ def _load_state_dict_from_file(path: Path) -> dict[str, Any]:
     }
 
 
+def _read_checkpoint_config_metadata(config_file: Path) -> dict[str, Any]:
+    if not config_file.is_file():
+        return {}
+    try:
+        parsed = json.loads(config_file.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
 def load_weights_only_checkpoint(
     checkpoint_path: str | Path,
     *,
@@ -151,13 +183,26 @@ def load_weights_only_checkpoint(
 
     resolved_pack_doc = bool(pack_doc_boundary_mask) if pack_doc_boundary_mask is not None else False
     if ckpt_path.is_file():
+        meta = _read_checkpoint_config_metadata(ckpt_path.parent / "config.json")
+        eff_vocab = vocab_size if vocab_size is not None else meta.get("vocab_size")
+        eff_max_pos = (
+            max_position_embeddings
+            if max_position_embeddings is not None
+            else (meta.get("max_position_embeddings") or 2048)
+        )
+        eff_theta = rope_theta if rope_theta is not None else meta.get("rope_theta")
+        eff_gate = (
+            use_attn_output_gate
+            if use_attn_output_gate is not None
+            else meta.get("use_attn_output_gate")
+        )
         cfg = build_qna_model_config(
             arch_preset,
-            vocab_size=vocab_size,
-            max_position_embeddings=max_position_embeddings or 2048,
-            rope_theta=rope_theta,
+            vocab_size=eff_vocab,
+            max_position_embeddings=int(eff_max_pos),
+            rope_theta=float(eff_theta) if eff_theta is not None else None,
             pack_doc_boundary_mask=resolved_pack_doc,
-            use_attn_output_gate=use_attn_output_gate,
+            use_attn_output_gate=eff_gate,
             use_pallas_recurrent_norm=use_pallas_recurrent_norm,
             **overrides,
         )
@@ -176,8 +221,10 @@ def load_weights_only_checkpoint(
         trainer_state = ckpt_path / "trainer_state.pt"
         safetensors_file = model_dir / "model.safetensors"
         pytorch_bin = model_dir / "pytorch_model.bin"
+        config_file = model_dir / "config.json"
 
-        if (model_dir / "config.json").is_file():
+        has_hf_weights = safetensors_file.is_file() or pytorch_bin.is_file()
+        if config_file.is_file() and has_hf_weights:
             cfg_cls = (
                 LaughLMLoopForCausalLM
                 if arch_preset == "laughlm_micro_44m"
@@ -189,19 +236,34 @@ def load_weights_only_checkpoint(
                 from transformers import AutoModelForCausalLM
 
                 model = AutoModelForCausalLM.from_pretrained(str(model_dir))
-        elif trainer_state.is_file() or safetensors_file.is_file() or pytorch_bin.is_file():
+        elif trainer_state.is_file() or has_hf_weights:
             weight_file = (
                 trainer_state
                 if trainer_state.is_file()
                 else (safetensors_file if safetensors_file.is_file() else pytorch_bin)
             )
+            meta = _read_checkpoint_config_metadata(
+                config_file if config_file.is_file() else (ckpt_path / "config.json")
+            )
+            eff_vocab = vocab_size if vocab_size is not None else meta.get("vocab_size")
+            eff_max_pos = (
+                max_position_embeddings
+                if max_position_embeddings is not None
+                else (meta.get("max_position_embeddings") or 2048)
+            )
+            eff_theta = rope_theta if rope_theta is not None else meta.get("rope_theta")
+            eff_gate = (
+                use_attn_output_gate
+                if use_attn_output_gate is not None
+                else meta.get("use_attn_output_gate")
+            )
             cfg = build_qna_model_config(
                 arch_preset,
-                vocab_size=vocab_size,
-                max_position_embeddings=max_position_embeddings or 2048,
-                rope_theta=rope_theta,
+                vocab_size=eff_vocab,
+                max_position_embeddings=int(eff_max_pos),
+                rope_theta=float(eff_theta) if eff_theta is not None else None,
                 pack_doc_boundary_mask=resolved_pack_doc,
-                use_attn_output_gate=use_attn_output_gate,
+                use_attn_output_gate=eff_gate,
                 use_pallas_recurrent_norm=use_pallas_recurrent_norm,
                 **overrides,
             )
@@ -238,7 +300,7 @@ def build_qna_model(
     *,
     init_checkpoint: str | Path | None = None,
     vocab_size: int | None = None,
-    max_position_embeddings: int = 2048,
+    max_position_embeddings: int | None = None,
     rope_theta: float | None = None,
     pack_doc_boundary_mask: bool | None = None,
     use_attn_output_gate: bool | None = None,
@@ -264,7 +326,7 @@ def build_qna_model(
     cfg = build_qna_model_config(
         arch_preset,
         vocab_size=vocab_size,
-        max_position_embeddings=max_position_embeddings,
+        max_position_embeddings=int(max_position_embeddings if max_position_embeddings is not None else 2048),
         rope_theta=rope_theta,
         pack_doc_boundary_mask=bool(pack_doc_boundary_mask) if pack_doc_boundary_mask is not None else False,
         use_attn_output_gate=use_attn_output_gate,
@@ -367,6 +429,7 @@ def prepare_qna_model_for_device(
 
 __all__ = [
     "DEFAULT_PRESET_VOCAB_SIZES",
+    "PRESET_STAGE_LR_DEFAULTS",
     "QNA_ARCH_PRESETS",
     "apply_context_extension_overrides",
     "build_qna_model",
@@ -376,4 +439,5 @@ __all__ = [
     "prepare_qna_model_for_device",
     "resolve_preset_vocab_size",
     "resolve_qna_device_and_dtype",
+    "resolve_stage_preset_learning_rate",
 ]
