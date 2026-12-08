@@ -6,7 +6,9 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 import gzip
 import json
+import os
 from pathlib import Path
+import random
 from typing import Any
 import urllib.request
 import warnings
@@ -36,6 +38,25 @@ STAGE1_SMOLLM_SUBSETS: tuple[tuple[str, str, float], ...] = (
 SMOLLM_PYTHON_EDU_SUBSET: tuple[str, str] = ("HuggingFaceTB/smollm-corpus", "python-edu")
 SOFTWARE_HERITAGE_S3_BASE = "https://softwareheritage.s3.amazonaws.com/content"
 NEMOTRON_CLIMBMIX_REPO = "nvidia/Nemotron-ClimbMix"
+
+FINEPDFS_DCLM_FINEWEB_REPO = "HuggingFaceFW/finepdfs_edu_50BT-dclm_30BT-fineweb_edu_20BT-shuffled"
+FINEPHRASE_REPO = "HuggingFaceFW/finephrase"
+STARCODERDATA_REPO = "bigcode/starcoderdata"
+FINEMATH_REPO = "HuggingFaceTB/finemath"
+SMOLTALK2_REPO = "HuggingFaceTB/smoltalk2"
+
+
+@dataclass(frozen=True, slots=True)
+class CorpusSourceSpec:
+    """Declarative weighted Hugging Face streaming source."""
+
+    repo_id: str
+    config_name: str | None = None
+    data_dir: str | None = None
+    split: str = "train"
+    weight: float = 1.0
+    text_columns: tuple[str, ...] = ("text", "content")
+    gated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -584,6 +605,402 @@ def stream_stage2_smoltalk_documents(
                 break
 
 
+def _resolve_hf_token(hf_token: str | None = None) -> str | None:
+    if hf_token is not None and str(hf_token).strip():
+        return str(hf_token).strip()
+    env_tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    return env_tok.strip() if env_tok and env_tok.strip() else None
+
+
+def _is_auth_or_gated_error(exc: BaseException) -> bool:
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    return (
+        "gated" in name
+        or "gated" in msg
+        or "401" in msg
+        or "403" in msg
+        or "unauthorized" in msg
+        or "must be authenticated" in msg
+        or "access to dataset" in msg
+    )
+
+
+def _open_streaming_dataset(
+    spec: CorpusSourceSpec,
+    *,
+    hf_token: str | None = None,
+    loader_fn: Callable[..., Any] | None = None,
+) -> Any:
+    if loader_fn is None:
+        try:
+            from datasets import load_dataset
+        except ImportError as exc:
+            raise RuntimeError(
+                "Streaming Hugging Face datasets requires the 'datasets' package. "
+                "Install `trainlm[pretraining]` or `pip install datasets`."
+            ) from exc
+        active_loader = load_dataset
+    else:
+        active_loader = loader_fn
+
+    token = _resolve_hf_token(hf_token)
+    kwargs: dict[str, Any] = {"split": spec.split, "streaming": True}
+    if spec.data_dir is not None:
+        kwargs["data_dir"] = spec.data_dir
+    if token is not None:
+        kwargs["token"] = token
+
+    try:
+        if spec.config_name is not None:
+            return active_loader(spec.repo_id, spec.config_name, **kwargs)
+        return active_loader(spec.repo_id, **kwargs)
+    except Exception as exc:
+        if _is_auth_or_gated_error(exc):
+            raise PermissionError(
+                f"Dataset {spec.repo_id!r} is gated or requires authentication. "
+                f"Accept dataset terms at https://huggingface.co/datasets/{spec.repo_id} "
+                "and pass --hf-token <TOKEN> (or set HF_TOKEN / run `huggingface-cli login`)."
+            ) from exc
+        raise
+
+
+def _extract_row_text(row: Mapping[str, Any], spec: CorpusSourceSpec) -> str | None:
+    for col in spec.text_columns:
+        val = row.get(col)
+        if val is not None:
+            text = str(val).strip()
+            if text:
+                return text
+    return None
+
+
+def build_stage1_25b_sources(
+    *,
+    include_starcoder: bool = True,
+    starcoder_dirs: Sequence[str] = ("python", "markdown"),
+    finemath_subsets: Sequence[str] = ("finemath-3plus", "finemath-4plus"),
+    include_climb_mix: bool = False,
+    allow_noncommercial: bool = False,
+) -> tuple[CorpusSourceSpec, ...]:
+    """Build weighted direct-text Hugging Face sources for the 25B Stage 1 mix."""
+    if include_climb_mix and not allow_noncommercial:
+        raise ValueError(
+            f"{NEMOTRON_CLIMBMIX_REPO} requires explicit --allow-noncommercial confirmation."
+        )
+    sources: list[CorpusSourceSpec] = [
+        CorpusSourceSpec(
+            repo_id=FINEPDFS_DCLM_FINEWEB_REPO,
+            weight=0.55,
+            text_columns=("text", "content"),
+        ),
+        CorpusSourceSpec(
+            repo_id=FINEPHRASE_REPO,
+            weight=0.15,
+            text_columns=("text", "phrase", "content"),
+        ),
+    ]
+    if include_starcoder:
+        code_weight = 0.20 / max(1, len(starcoder_dirs))
+        for data_dir in starcoder_dirs:
+            sources.append(
+                CorpusSourceSpec(
+                    repo_id=STARCODERDATA_REPO,
+                    data_dir=str(data_dir),
+                    weight=code_weight,
+                    text_columns=("content", "text"),
+                    gated=True,
+                )
+            )
+    if finemath_subsets:
+        math_weight = 0.10 / max(1, len(finemath_subsets))
+        for subset in finemath_subsets:
+            sources.append(
+                CorpusSourceSpec(
+                    repo_id=FINEMATH_REPO,
+                    config_name=str(subset),
+                    weight=math_weight,
+                    text_columns=("text", "content"),
+                )
+            )
+    if include_climb_mix:
+        sources.append(
+            CorpusSourceSpec(
+                repo_id=NEMOTRON_CLIMBMIX_REPO,
+                weight=0.10,
+                text_columns=("text", "content"),
+            )
+        )
+    return tuple(sources)
+
+
+def stream_weighted_corpus(
+    sources: Sequence[CorpusSourceSpec],
+    *,
+    max_total_documents: int | None = None,
+    seed: int = 42,
+    hf_token: str | None = None,
+    loader_fn: Callable[..., Any] | None = None,
+) -> Iterator[str]:
+    """Deterministically mix documents across weighted streaming HF sources."""
+    active: list[tuple[CorpusSourceSpec, Iterator[Mapping[str, Any]], int]] = []
+    for spec in sources:
+        if spec.weight <= 0:
+            continue
+        ds = _open_streaming_dataset(spec, hf_token=hf_token, loader_fn=loader_fn)
+        active.append((spec, iter(ds), 0))
+
+    if not active:
+        return
+
+    rng = random.Random(int(seed))
+    emitted_total = 0
+    missing_col_counts = [0] * len(active)
+    emitted_per_source = [0] * len(active)
+
+    while active:
+        if max_total_documents is not None and emitted_total >= int(max_total_documents):
+            break
+        weights = [spec.weight for spec, _it, _ in active]
+        idx = rng.choices(range(len(active)), weights=weights, k=1)[0]
+        spec, it, _ = active[idx]
+        try:
+            row = next(it)
+        except StopIteration:
+            active.pop(idx)
+            missing_col_counts.pop(idx)
+            emitted_per_source.pop(idx)
+            continue
+
+        if not isinstance(row, Mapping):
+            continue
+        has_any_col = any(col in row for col in spec.text_columns)
+        if not has_any_col:
+            missing_col_counts[idx] += 1
+            if missing_col_counts[idx] >= 10 and emitted_per_source[idx] == 0:
+                raise ValueError(
+                    f"Dataset {spec.repo_id!r} rows contain none of expected text columns "
+                    f"{spec.text_columns}; observed keys: {sorted(row.keys())}."
+                )
+            continue
+        text = _extract_row_text(row, spec)
+        if not text:
+            continue
+        missing_col_counts[idx] = 0
+        emitted_per_source[idx] += 1
+        emitted_total += 1
+        yield text
+
+
+def stream_stage1_25b_corpus(
+    *,
+    max_total_documents: int = 100_000,
+    include_starcoder: bool = True,
+    starcoder_dirs: Sequence[str] = ("python", "markdown"),
+    finemath_subsets: Sequence[str] = ("finemath-3plus", "finemath-4plus"),
+    include_climb_mix: bool = False,
+    allow_noncommercial: bool = False,
+    seed: int = 42,
+    hf_token: str | None = None,
+    loader_fn: Callable[..., Any] | None = None,
+) -> Iterator[str]:
+    """Stream the weighted 25B direct-text corpus (finepdfs/finephrase/starcoderdata/finemath)."""
+    sources = build_stage1_25b_sources(
+        include_starcoder=include_starcoder,
+        starcoder_dirs=starcoder_dirs,
+        finemath_subsets=finemath_subsets,
+        include_climb_mix=include_climb_mix,
+        allow_noncommercial=allow_noncommercial,
+    )
+    yield from stream_weighted_corpus(
+        sources,
+        max_total_documents=max_total_documents,
+        seed=seed,
+        hf_token=hf_token,
+        loader_fn=loader_fn,
+    )
+
+
+def _normalize_smoltalk2_turns(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
+    turns: list[dict[str, str]] = []
+    for msg in messages:
+        raw_role = str(msg.get("role", "user")).strip().lower()
+        content = str(msg.get("content", ""))
+        if raw_role in {"tool", "tool_out", "observation"}:
+            role = "tool_out"
+        elif raw_role == "assistant":
+            role = "assistant"
+        else:
+            role = "user"
+        turns.append({"role": role, "content": content})
+    return turns
+
+
+def _open_smoltalk2_rows(
+    split_group: str,
+    *,
+    split: str | None = None,
+    hf_token: str | None = None,
+    loader_fn: Callable[..., Any] | None = None,
+) -> Iterator[Mapping[str, Any]]:
+    if split_group not in {"Mid", "SFT", "Preference"}:
+        raise ValueError(
+            f"Unsupported smoltalk2 split_group {split_group!r}; expected 'Mid', 'SFT', or 'Preference'."
+        )
+    token = _resolve_hf_token(hf_token)
+    if loader_fn is not None:
+        spec = CorpusSourceSpec(
+            repo_id=SMOLTALK2_REPO,
+            config_name=split_group,
+            split=split or "train",
+        )
+        yield from iter(_open_streaming_dataset(spec, hf_token=token, loader_fn=loader_fn))
+        return
+
+    try:
+        from datasets import get_dataset_split_names, load_dataset
+    except ImportError as exc:
+        raise RuntimeError(
+            "Streaming HuggingFaceTB/smoltalk2 requires the 'datasets' package."
+        ) from exc
+
+    split_names: Sequence[str]
+    if split is not None:
+        split_names = (split,)
+    else:
+        available = get_dataset_split_names(SMOLTALK2_REPO, split_group, token=token)
+        non_think = [s for s in available if not s.endswith("_think")]
+        split_names = non_think or available
+
+    for split_name in split_names:
+        kwargs: dict[str, Any] = {"split": split_name, "streaming": True}
+        if token is not None:
+            kwargs["token"] = token
+        ds = load_dataset(SMOLTALK2_REPO, split_group, **kwargs)
+        yield from iter(ds)
+
+
+def stream_smoltalk2_documents(
+    *,
+    split_group: str = "Mid",
+    split: str | None = None,
+    max_examples: int = 50_000,
+    include_builtin_traces: bool = True,
+    hf_token: str | None = None,
+    loader_fn: Callable[..., Any] | None = None,
+) -> Iterator[str]:
+    """Stream formatted Stage 2 documents from ``HuggingFaceTB/smoltalk2`` ('Mid'/'SFT')."""
+    if include_builtin_traces:
+        for trace in build_builtin_stage2_traces():
+            yield format_stage2_conversation(trace, include_eos=True)
+
+    emitted = 0
+    missing_col_count = 0
+    for row in _open_smoltalk2_rows(
+        split_group, split=split, hf_token=hf_token, loader_fn=loader_fn
+    ):
+        if not isinstance(row, Mapping):
+            continue
+        messages = row.get("messages")
+        if isinstance(messages, Sequence) and not isinstance(messages, (str, bytes)):
+            turns = _normalize_smoltalk2_turns(messages)
+            formatted = format_stage2_conversation(turns, include_eos=True)
+        elif row.get("text"):
+            formatted = f"{str(row['text']).strip()}{EOS_TOKEN}"
+        else:
+            missing_col_count += 1
+            if missing_col_count >= 10 and emitted == 0:
+                raise ValueError(
+                    f"{SMOLTALK2_REPO} ({split_group}) rows missing 'messages'/'text'; "
+                    f"observed keys: {sorted(row.keys())}."
+                )
+            continue
+        if formatted:
+            missing_col_count = 0
+            yield formatted
+            emitted += 1
+            if emitted >= max_examples:
+                break
+
+
+def stream_smoltalk2_sft_trajectories(
+    *,
+    split: str | None = None,
+    max_examples: int = 50_000,
+    include_builtin_seed: bool = True,
+    hf_token: str | None = None,
+    loader_fn: Callable[..., Any] | None = None,
+) -> Iterator[list[dict[str, str]]]:
+    """Stream Stage 3 multi-turn trajectories from ``HuggingFaceTB/smoltalk2`` ('SFT')."""
+    if include_builtin_seed:
+        for item in build_builtin_stage3_trajectories():
+            yield item["turns"]
+
+    emitted = 0
+    missing_col_count = 0
+    for row in _open_smoltalk2_rows(
+        "SFT", split=split, hf_token=hf_token, loader_fn=loader_fn
+    ):
+        if not isinstance(row, Mapping):
+            continue
+        messages = row.get("messages") or row.get("turns")
+        if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes)):
+            missing_col_count += 1
+            if missing_col_count >= 10 and emitted == 0:
+                raise ValueError(
+                    f"{SMOLTALK2_REPO} ('SFT') rows missing 'messages'/'turns'; "
+                    f"observed keys: {sorted(row.keys())}."
+                )
+            continue
+        turns = _normalize_smoltalk2_turns(messages)
+        if not any(t["role"] == "assistant" for t in turns):
+            continue
+        missing_col_count = 0
+        yield turns
+        emitted += 1
+        if emitted >= max_examples:
+            break
+
+
+def stream_smoltalk2_preferences(
+    *,
+    split: str | None = None,
+    max_examples: int = 50_000,
+    hf_token: str | None = None,
+    loader_fn: Callable[..., Any] | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Stream Stage 4 preference pairs from ``HuggingFaceTB/smoltalk2`` ('Preference')."""
+    emitted = 0
+    missing_col_count = 0
+    for row in _open_smoltalk2_rows(
+        "Preference", split=split, hf_token=hf_token, loader_fn=loader_fn
+    ):
+        if not isinstance(row, Mapping):
+            continue
+        chosen = row.get("chosen")
+        rejected = row.get("rejected")
+        prompt = row.get("prompt")
+        if prompt is None and row.get("messages") is not None:
+            prompt = row.get("messages")
+        if chosen is None or rejected is None:
+            missing_col_count += 1
+            if missing_col_count >= 10 and emitted == 0:
+                raise ValueError(
+                    f"{SMOLTALK2_REPO} ('Preference') rows missing 'chosen'/'rejected'; "
+                    f"observed keys: {sorted(row.keys())}."
+                )
+            continue
+        missing_col_count = 0
+        yield {
+            "prompt": prompt if prompt is not None else "",
+            "chosen": chosen,
+            "rejected": rejected,
+        }
+        emitted += 1
+        if emitted >= max_examples:
+            break
+
+
 def load_jsonl_trajectories(path: str | Path) -> list[list[dict[str, Any]]]:
     """Load Stage 3 multi-turn trajectories from a JSONL file."""
     file_path = Path(path).expanduser().resolve()
@@ -604,13 +1021,20 @@ def load_jsonl_trajectories(path: str | Path) -> list[list[dict[str, Any]]]:
 
 
 __all__ = [
+    "CorpusSourceSpec",
+    "FINEMATH_REPO",
+    "FINEPDFS_DCLM_FINEWEB_REPO",
+    "FINEPHRASE_REPO",
     "NEMOTRON_CLIMBMIX_REPO",
     "PackedShardSummary",
+    "SMOLTALK2_REPO",
     "SMOLLM_PYTHON_EDU_SUBSET",
     "SOFTWARE_HERITAGE_S3_BASE",
     "STAGE1_SMOLLM_SUBSETS",
+    "STARCODERDATA_REPO",
     "build_builtin_stage2_traces",
     "build_builtin_stage3_trajectories",
+    "build_stage1_25b_sources",
     "encode_sft_trajectory",
     "fetch_software_heritage_blob",
     "format_stage2_conversation",
@@ -618,6 +1042,11 @@ __all__ = [
     "pack_stage1_texts_to_shards",
     "pack_stage3_sft_trajectories",
     "pack_token_documents_to_shards",
+    "stream_smoltalk2_documents",
+    "stream_smoltalk2_preferences",
+    "stream_smoltalk2_sft_trajectories",
+    "stream_stage1_25b_corpus",
     "stream_stage1_corpus",
     "stream_stage2_smoltalk_documents",
+    "stream_weighted_corpus",
 ]
