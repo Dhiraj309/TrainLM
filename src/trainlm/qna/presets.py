@@ -268,13 +268,14 @@ def build_qna_model(
 
 def count_unique_parameters(model: Any) -> int:
     """Count unique trainable parameters (without double-counting tied weights)."""
-    seen: set[int] = set()
+    seen: set[tuple[int, int]] = set()
     total = 0
     for param in model.parameters():
         ptr = param.data_ptr()
-        if ptr in seen:
+        key = (1, ptr) if ptr != 0 else (0, id(param))
+        if key in seen:
             continue
-        seen.add(ptr)
+        seen.add(key)
         total += param.numel()
     return total
 
