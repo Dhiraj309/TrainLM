@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+import gzip
 import json
 from pathlib import Path
 from typing import Any
+import urllib.request
+import warnings
 
 from trainlm.data.writer import write_packed_binary_shard
 
@@ -23,11 +26,15 @@ from .tokenizer import (
     USER_TOKEN,
 )
 
+# Default Stage 1 subsets provide direct inline text without external S3 fetches.
+# Note: HuggingFaceTB/smollm-corpus 'python-edu' stores only blob_id metadata and
+# requires explicit Software Heritage S3 resolution (fetch_python_edu_from_s3=True).
 STAGE1_SMOLLM_SUBSETS: tuple[tuple[str, str, float], ...] = (
-    ("HuggingFaceTB/smollm-corpus", "fineweb-edu-dedup", 0.55),
-    ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", 0.30),
-    ("HuggingFaceTB/smollm-corpus", "python-edu", 0.15),
+    ("HuggingFaceTB/smollm-corpus", "fineweb-edu-dedup", 0.65),
+    ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", 0.35),
 )
+SMOLLM_PYTHON_EDU_SUBSET: tuple[str, str] = ("HuggingFaceTB/smollm-corpus", "python-edu")
+SOFTWARE_HERITAGE_S3_BASE = "https://softwareheritage.s3.amazonaws.com/content"
 NEMOTRON_CLIMBMIX_REPO = "nvidia/Nemotron-ClimbMix"
 
 
@@ -434,16 +441,55 @@ def build_builtin_stage3_trajectories() -> list[dict[str, Any]]:
     ]
 
 
+def fetch_software_heritage_blob(
+    blob_id: str,
+    *,
+    timeout_s: float = 10.0,
+) -> str | None:
+    """Fetch gzip-compressed source text for a Software Heritage ``blob_id``."""
+    cleaned = str(blob_id).strip()
+    if not cleaned:
+        return None
+    url = f"{SOFTWARE_HERITAGE_S3_BASE}/{cleaned}"
+    req = urllib.request.Request(url, headers={"User-Agent": "TrainLM-QnA/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+            raw = resp.read()
+        try:
+            decoded = gzip.decompress(raw)
+        except OSError:
+            decoded = raw
+        text = decoded.decode("utf-8", errors="replace").strip()
+        return text or None
+    except Exception:
+        return None
+
+
 def stream_stage1_corpus(
     *,
     max_documents_per_source: int = 100_000,
     include_climb_mix: bool = False,
     allow_noncommercial: bool = False,
+    include_python_edu: bool = False,
+    fetch_python_edu_from_s3: bool = False,
+    swh_fetcher: Callable[[str], str | None] | None = None,
 ) -> Iterator[str]:
-    """Stream Stage 1 English pretraining documents from Hugging Face datasets."""
+    """Stream Stage 1 English pretraining documents from Hugging Face datasets.
+
+    By default streams direct-text subsets from ``HuggingFaceTB/smollm-corpus``
+    (``fineweb-edu-dedup`` + ``cosmopedia-v2``). ``python-edu`` contains only
+    ``blob_id`` metadata without inline ``text`` and is disabled unless both
+    ``include_python_edu=True`` and ``fetch_python_edu_from_s3=True`` (or an
+    explicit ``swh_fetcher``) are provided.
+    """
     if include_climb_mix and not allow_noncommercial:
         raise ValueError(
             f"{NEMOTRON_CLIMBMIX_REPO} requires explicit --allow-noncommercial confirmation."
+        )
+    if include_python_edu and not fetch_python_edu_from_s3 and swh_fetcher is None:
+        raise ValueError(
+            "HuggingFaceTB/smollm-corpus 'python-edu' stores blob_id metadata without inline text; "
+            "pass fetch_python_edu_from_s3=True (--include-python-edu-s3) or provide swh_fetcher."
         )
     try:
         from datasets import load_dataset
@@ -456,8 +502,16 @@ def stream_stage1_corpus(
     sources: list[tuple[str, str | None]] = [
         (repo, subset) for repo, subset, _weight in STAGE1_SMOLLM_SUBSETS
     ]
+    if include_python_edu:
+        sources.append(SMOLLM_PYTHON_EDU_SUBSET)
     if include_climb_mix:
         sources.append((NEMOTRON_CLIMBMIX_REPO, None))
+
+    active_fetcher = (
+        swh_fetcher
+        if swh_fetcher is not None
+        else (fetch_software_heritage_blob if fetch_python_edu_from_s3 else None)
+    )
 
     for repo, subset in sources:
         ds = (
@@ -466,11 +520,28 @@ def stream_stage1_corpus(
             else load_dataset(repo, split="train", streaming=True)
         )
         emitted = 0
+        consecutive_metadata_only = 0
         for row in ds:
             text = row.get("text") or row.get("content") or ""
             text_str = str(text).strip()
+            if not text_str and row.get("blob_id"):
+                if active_fetcher is not None:
+                    fetched = active_fetcher(str(row["blob_id"]))
+                    text_str = fetched.strip() if fetched else ""
+                else:
+                    consecutive_metadata_only += 1
+                    if consecutive_metadata_only >= 10 and emitted == 0:
+                        warnings.warn(
+                            f"Skipping metadata-only source {repo}/{subset}: rows contain 'blob_id' "
+                            "without inline 'text'/'content' and SWH S3 fetching is disabled.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        break
+                    continue
             if not text_str:
                 continue
+            consecutive_metadata_only = 0
             yield text_str
             emitted += 1
             if emitted >= max_documents_per_source:
@@ -535,10 +606,13 @@ def load_jsonl_trajectories(path: str | Path) -> list[list[dict[str, Any]]]:
 __all__ = [
     "NEMOTRON_CLIMBMIX_REPO",
     "PackedShardSummary",
+    "SMOLLM_PYTHON_EDU_SUBSET",
+    "SOFTWARE_HERITAGE_S3_BASE",
     "STAGE1_SMOLLM_SUBSETS",
     "build_builtin_stage2_traces",
     "build_builtin_stage3_trajectories",
     "encode_sft_trajectory",
+    "fetch_software_heritage_blob",
     "format_stage2_conversation",
     "load_jsonl_trajectories",
     "pack_stage1_texts_to_shards",

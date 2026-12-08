@@ -156,39 +156,60 @@ class SearXNGSearchBackend:
         return results
 
 
-class DuckDuckGoSearchBackend:
-    """Live DuckDuckGo search adapter via lazy ``ddgs`` or stdlib Instant Answer fallback."""
+class SearchRateLimitError(RuntimeError):
+    """Raised when a live search backend hits rate limiting."""
 
-    def search(
-        self,
+
+def _is_timeout_exception(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, TimeoutError):
+        return True
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    return "timeout" in name or "timed out" in msg or "timeout" in msg
+
+
+def _is_ratelimit_exception(exc: BaseException) -> bool:
+    if isinstance(exc, SearchRateLimitError):
+        return True
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    return (
+        "ratelimit" in name
+        or "rate_limit" in name
+        or "ratelimit" in msg
+        or "rate limit" in msg
+        or "429" in msg
+        or "202 ratelimit" in msg
+    )
+
+
+class DuckDuckGoSearchBackend:
+    """Live DuckDuckGo search adapter via ``from ddgs import DDGS`` (or legacy fallback)."""
+
+    @staticmethod
+    def _resolve_ddgs_class() -> type[Any] | None:
+        try:
+            from ddgs import DDGS
+
+            return DDGS
+        except ImportError:
+            try:
+                from duckduckgo_search import DDGS
+
+                return DDGS
+            except ImportError:
+                return None
+
+    @staticmethod
+    def _instant_answer_fallback(
         query: str,
         *,
-        max_results: int = 3,
-        timeout_s: float = 5.0,
+        max_results: int,
+        timeout_s: float,
     ) -> list[SearchResult]:
-        ddgs_cls = None
-        for mod_name in ("ddgs", "duckduckgo_search"):
-            try:
-                mod = __import__(mod_name, fromlist=["DDGS"])
-                ddgs_cls = getattr(mod, "DDGS", None)
-                if ddgs_cls is not None:
-                    break
-            except ImportError:
-                continue
-
-        if ddgs_cls is not None:
-            results: list[SearchResult] = []
-            with ddgs_cls(timeout=float(timeout_s)) as client:
-                for row in client.text(query, max_results=int(max_results)):
-                    results.append(
-                        SearchResult(
-                            title=str(row.get("title", "")),
-                            url=str(row.get("href", row.get("url", ""))),
-                            snippet=str(row.get("body", row.get("snippet", ""))),
-                        )
-                    )
-            return results
-
         params = urllib.parse.urlencode(
             {"q": query, "format": "json", "no_html": "1", "skip_disambig": "1"}
         )
@@ -198,7 +219,7 @@ class DuckDuckGoSearchBackend:
         )
         with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-        results = []
+        results: list[SearchResult] = []
         abstract = str(payload.get("AbstractText", "")).strip()
         if abstract:
             results.append(
@@ -220,6 +241,63 @@ class DuckDuckGoSearchBackend:
                     )
                 )
         return results[:max_results]
+
+    def search(
+        self,
+        query: str,
+        *,
+        max_results: int = 3,
+        timeout_s: float = 5.0,
+    ) -> list[SearchResult]:
+        ddgs_cls = self._resolve_ddgs_class()
+        if ddgs_cls is not None:
+            try:
+                try:
+                    client = ddgs_cls(timeout=float(timeout_s))
+                except TypeError:
+                    client = ddgs_cls()
+                if hasattr(client, "__enter__") and hasattr(client, "__exit__"):
+                    with client as active:
+                        rows = list(active.text(query, max_results=int(max_results)) or ())
+                else:
+                    rows = list(client.text(query, max_results=int(max_results)) or ())
+                return [
+                    SearchResult(
+                        title=str(row.get("title", "")),
+                        url=str(row.get("href", row.get("url", ""))),
+                        snippet=str(row.get("body", row.get("snippet", ""))),
+                    )
+                    for row in rows[: int(max_results)]
+                ]
+            except Exception as exc:
+                if _is_timeout_exception(exc):
+                    raise TimeoutError(f"DuckDuckGo search timed out: {exc}") from exc
+                if _is_ratelimit_exception(exc):
+                    try:
+                        fallback = self._instant_answer_fallback(
+                            query, max_results=max_results, timeout_s=timeout_s
+                        )
+                        if fallback:
+                            return fallback
+                    except Exception:
+                        pass
+                    raise SearchRateLimitError(
+                        f"DuckDuckGo search rate-limited: {exc}"
+                    ) from exc
+                raise
+
+        try:
+            return self._instant_answer_fallback(
+                query, max_results=max_results, timeout_s=timeout_s
+            )
+        except Exception as exc:
+            if _is_timeout_exception(exc):
+                raise TimeoutError(f"DuckDuckGo search timed out: {exc}") from exc
+            if _is_ratelimit_exception(exc):
+                raise SearchRateLimitError(
+                    f"DuckDuckGo search rate-limited: {exc}"
+                ) from exc
+            raise
 
 
 _PYTHON_SANDBOX_DRIVER = r"""
@@ -450,11 +528,13 @@ def execute_search_tool(
             ok=True,
         )
     except Exception as exc:
+        timed_out = _is_timeout_exception(exc)
         return ToolExecutionResult(
             tool="search",
             query=cleaned,
             output=f"Search error: {exc}",
             ok=False,
+            timed_out=timed_out,
             error=str(exc),
         )
 
@@ -463,6 +543,7 @@ __all__ = [
     "DuckDuckGoSearchBackend",
     "MockSearchBackend",
     "SearchBackend",
+    "SearchRateLimitError",
     "SearchResult",
     "SearXNGSearchBackend",
     "ToolExecutionResult",

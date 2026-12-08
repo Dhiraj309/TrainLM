@@ -252,3 +252,107 @@ def test_qna_cli_scripts_dry_run_end_to_end(tmp_path: Path) -> None:
     assert s1_args.distributed_strategy == "ddp"
     assert s1_args.packing is True
 
+
+def test_duckduckgo_backend_ddgs_import_fallback_and_exceptions(monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+    import sys
+    import types
+
+    from trainlm.qna.tools import (
+        DuckDuckGoSearchBackend,
+        SearchResult,
+        execute_search_tool,
+    )
+
+    # 1. Primary `from ddgs import DDGS` (including non-context-manager client).
+    ddgs_mod = types.ModuleType("ddgs")
+
+    class _FakeDDGS:
+        def __init__(self, timeout: float = 5.0) -> None:
+            self.timeout = timeout
+
+        def text(self, query: str, max_results: int = 3):
+            return [{"title": "DDGS", "href": "https://example.org", "body": f"Result for {query}"}]
+
+    ddgs_mod.DDGS = _FakeDDGS
+    monkeypatch.setitem(sys.modules, "ddgs", ddgs_mod)
+    backend = DuckDuckGoSearchBackend()
+    res = execute_search_tool("trainlm", backend=backend)
+    assert res.ok is True
+    assert "DDGS" in res.output
+
+    # 2. Legacy `duckduckgo_search` fallback when `ddgs` is missing.
+    monkeypatch.delitem(sys.modules, "ddgs", raising=False)
+    real_import = builtins.__import__
+
+    def _block_ddgs(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "ddgs":
+            raise ImportError("no ddgs")
+        return real_import(name, globals, locals, fromlist, level)
+
+    legacy_mod = types.ModuleType("duckduckgo_search")
+
+    class _LegacyDDGS:
+        def __init__(self, timeout: float = 5.0) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def text(self, query: str, max_results: int = 3):
+            return [{"title": "Legacy", "href": "https://legacy.org", "body": f"Legacy {query}"}]
+
+    legacy_mod.DDGS = _LegacyDDGS
+    monkeypatch.setitem(sys.modules, "duckduckgo_search", legacy_mod)
+    monkeypatch.setattr(builtins, "__import__", _block_ddgs)
+    legacy_res = execute_search_tool("trainlm", backend=backend)
+    assert legacy_res.ok is True
+    assert "Legacy" in legacy_res.output
+
+    # 3. Rate-limit and timeout exception handling in execute_search_tool.
+    class RatelimitException(Exception):
+        pass
+
+    class _RateLimitedDDGS:
+        def __init__(self, timeout: float = 5.0) -> None:
+            pass
+
+        def text(self, query: str, max_results: int = 3):
+            raise RatelimitException("202 Ratelimit")
+
+    legacy_mod.DDGS = _RateLimitedDDGS
+    monkeypatch.setattr(backend, "_instant_answer_fallback", lambda *a, **kw: [])
+    rl_res = execute_search_tool("trainlm", backend=backend)
+    assert rl_res.ok is False
+    assert rl_res.timed_out is False
+    assert "rate-limited" in (rl_res.error or "").lower()
+
+    # Fallback returns results when rate-limited and Instant Answer succeeds.
+    monkeypatch.setattr(
+        backend,
+        "_instant_answer_fallback",
+        lambda *a, **kw: [SearchResult(title="IA", url="", snippet="Fallback answer")],
+    )
+    rl_fallback = execute_search_tool("trainlm", backend=backend)
+    assert rl_fallback.ok is True
+    assert "Fallback answer" in rl_fallback.output
+
+    class TimeoutException(Exception):
+        pass
+
+    class _TimedOutDDGS:
+        def __init__(self, timeout: float = 5.0) -> None:
+            pass
+
+        def text(self, query: str, max_results: int = 3):
+            raise TimeoutException("request timed out")
+
+    legacy_mod.DDGS = _TimedOutDDGS
+    to_res = execute_search_tool("trainlm", backend=backend)
+    assert to_res.ok is False
+    assert to_res.timed_out is True
+
+

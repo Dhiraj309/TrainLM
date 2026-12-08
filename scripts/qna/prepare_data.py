@@ -25,6 +25,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-docs-per-source", type=int, default=100_000)
     parser.add_argument("--max-conversations", type=int, default=50_000)
     parser.add_argument(
+        "--include-python-edu-s3",
+        action="store_true",
+        help="Opt-in: include smollm-corpus python-edu by fetching blob_id content from Software Heritage S3.",
+    )
+    parser.add_argument(
         "--include-climb-mix",
         action="store_true",
         help="Include nvidia/Nemotron-ClimbMix in Stage 1 (requires --allow-noncommercial).",
@@ -92,6 +97,8 @@ def main(argv: list[str] | None = None) -> int:
                 max_documents_per_source=args.max_docs_per_source,
                 include_climb_mix=args.include_climb_mix,
                 allow_noncommercial=args.allow_noncommercial,
+                include_python_edu=args.include_python_edu_s3,
+                fetch_python_edu_from_s3=args.include_python_edu_s3,
             )
         summary = pack_stage1_texts_to_shards(
             texts,

@@ -192,3 +192,35 @@ def test_stage3_sft_sidecar_masks_prompts_and_tool_outputs_to_zero(tmp_path: Pat
 def test_climb_mix_requires_allow_noncommercial_guard() -> None:
     with pytest.raises(ValueError, match="allow-noncommercial"):
         next(stream_stage1_corpus(include_climb_mix=True, allow_noncommercial=False))
+
+
+def test_python_edu_excluded_by_default_and_guarded_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    from trainlm.qna.data_prep import STAGE1_SMOLLM_SUBSETS
+
+    assert all(subset != "python-edu" for _repo, subset, _w in STAGE1_SMOLLM_SUBSETS)
+    with pytest.raises(ValueError, match="blob_id"):
+        next(stream_stage1_corpus(include_python_edu=True, fetch_python_edu_from_s3=False))
+
+    fake_datasets = types.ModuleType("datasets")
+
+    def _fake_load_dataset(repo: str, subset: str | None = None, **_kwargs):
+        if subset == "python-edu":
+            return [{"blob_id": "abc123"}]
+        return [{"text": f"Inline doc from {subset}"}]
+
+    fake_datasets.load_dataset = _fake_load_dataset
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets)
+
+    docs = list(
+        stream_stage1_corpus(
+            max_documents_per_source=5,
+            include_python_edu=True,
+            swh_fetcher=lambda blob_id: f"def fetched_{blob_id}():\n    return 42",
+        )
+    )
+    assert "Inline doc from fineweb-edu-dedup" in docs
+    assert "Inline doc from cosmopedia-v2" in docs
+    assert any("def fetched_abc123" in d for d in docs)
