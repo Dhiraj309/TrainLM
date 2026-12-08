@@ -5,11 +5,14 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 import gzip
+import importlib.util
 import json
 import os
 from pathlib import Path
 import random
 import re
+import shutil
+import subprocess
 from typing import Any
 import urllib.request
 import warnings
@@ -1291,6 +1294,103 @@ def _collect_shard_files(manifest_paths: Sequence[Path]) -> list[Path]:
     return files
 
 
+def compress_file_zstd(
+    src: str | Path,
+    dst: str | Path | None = None,
+    *,
+    remove_source: bool = False,
+) -> Path:
+    """Compress ``src`` into a ``.zst`` file via ``zstd`` CLI or optional ``zstandard``."""
+    src_path = Path(src).expanduser().resolve()
+    if not src_path.is_file():
+        raise FileNotFoundError(f"Source file for zstd compression does not exist: {src_path}")
+    dst_path = (
+        Path(dst).expanduser().resolve()
+        if dst is not None
+        else src_path.with_name(f"{src_path.name}.zst")
+    )
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst_path.with_name(f".{dst_path.name}.tmp.{os.getpid()}")
+
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin is not None:
+        try:
+            subprocess.run(
+                [zstd_bin, "-q", "-f", "-T0", "-o", str(tmp_path), str(src_path)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError:
+            subprocess.run(
+                [zstd_bin, "-q", "-f", "-o", str(tmp_path), str(src_path)],
+                check=True,
+            )
+        os.replace(tmp_path, dst_path)
+    else:
+        try:
+            import zstandard as zstd  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                "zstd compression requires either the 'zstd' CLI binary on PATH "
+                "or the optional 'zstandard' Python package."
+            ) from exc
+        cctx = zstd.ZstdCompressor()
+        with src_path.open("rb") as fin, tmp_path.open("wb") as fout:
+            cctx.copy_stream(fin, fout)
+        os.replace(tmp_path, dst_path)
+
+    if remove_source and src_path.exists() and src_path != dst_path:
+        src_path.unlink()
+    return dst_path
+
+
+def decompress_file_zstd(
+    src: str | Path,
+    dst: str | Path | None = None,
+    *,
+    remove_source: bool = False,
+) -> Path:
+    """Decompress a ``.zst`` file back to its raw binary path."""
+    src_path = Path(src).expanduser().resolve()
+    if not src_path.is_file():
+        raise FileNotFoundError(f"Compressed shard file does not exist: {src_path}")
+    if dst is not None:
+        dst_path = Path(dst).expanduser().resolve()
+    elif src_path.name.endswith(".zst"):
+        dst_path = src_path.with_name(src_path.name[:-4])
+    else:
+        raise ValueError(
+            f"Cannot infer decompressed filename for {src_path.name!r}; expected '.zst' suffix."
+        )
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst_path.with_name(f".{dst_path.name}.tmp.{os.getpid()}")
+
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin is not None:
+        subprocess.run(
+            [zstd_bin, "-q", "-f", "-d", "-o", str(tmp_path), str(src_path)],
+            check=True,
+        )
+        os.replace(tmp_path, dst_path)
+    else:
+        try:
+            import zstandard as zstd  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                "zstd decompression requires either the 'zstd' CLI binary on PATH "
+                "or the optional 'zstandard' Python package."
+            ) from exc
+        dctx = zstd.ZstdDecompressor()
+        with src_path.open("rb") as fin, tmp_path.open("wb") as fout:
+            dctx.copy_stream(fin, fout)
+        os.replace(tmp_path, dst_path)
+
+    if remove_source and src_path.exists() and src_path != dst_path:
+        src_path.unlink()
+    return dst_path
+
+
 def upload_and_prune_shard_batch(
     manifest_paths: Sequence[Path],
     *,
@@ -1298,6 +1398,7 @@ def upload_and_prune_shard_batch(
     hf_path_prefix: str | None = None,
     hf_token: str | None = None,
     prune_local: bool = True,
+    compress: str = "none",
     cursor_path: str | Path | None = None,
     next_shard_index: int = 0,
     total_tokens: int = 0,
@@ -1305,43 +1406,65 @@ def upload_and_prune_shard_batch(
     seen_documents: int = 0,
     hf_api: Any = None,
 ) -> list[Path]:
-    """Upload a flushed batch of shards to HF Hub (via CommitOperationAdd) and prune locally."""
+    """Upload a flushed batch of shards to HF Hub (optionally zstd-compressed) and prune locally."""
+    if compress not in {"none", "zstd"}:
+        raise ValueError(f"Unsupported shard compression {compress!r}; expected 'none' or 'zstd'.")
+
     files = _collect_shard_files(manifest_paths)
-    if hf_upload_repo:
-        if hf_api is None:
-            try:
-                from huggingface_hub import CommitOperationAdd, HfApi
-            except ImportError as exc:
-                raise RuntimeError(
-                    "Uploading shard batches requires 'huggingface-hub'."
-                ) from exc
-            api = HfApi(token=_resolve_hf_token(hf_token))
-            api.create_repo(repo_id=hf_upload_repo, repo_type="dataset", exist_ok=True)
-            prefix = hf_path_prefix.strip("/") if hf_path_prefix else ""
-            ops = [
-                CommitOperationAdd(
-                    path_in_repo=f"{prefix}/{fpath.name}" if prefix else fpath.name,
-                    path_or_fileobj=str(fpath),
-                )
-                for fpath in files
-            ]
-            if ops:
-                api.create_commit(
-                    repo_id=hf_upload_repo,
-                    repo_type="dataset",
-                    operations=ops,
-                    commit_message=f"Add shard batch ending before index {next_shard_index:05d}",
-                )
-        else:
-            prefix = hf_path_prefix.strip("/") if hf_path_prefix else ""
+    upload_files: list[Path] = []
+    temp_compressed: list[Path] = []
+
+    try:
+        if compress == "zstd" and hf_upload_repo:
             for fpath in files:
-                path_in_repo = f"{prefix}/{fpath.name}" if prefix else fpath.name
-                hf_api.upload_file(
-                    path_or_fileobj=str(fpath),
-                    path_in_repo=path_in_repo,
-                    repo_id=hf_upload_repo,
-                    repo_type="dataset",
-                )
+                if fpath.suffix == ".json" or fpath.name.endswith(".manifest.json"):
+                    upload_files.append(fpath)
+                else:
+                    zst_path = compress_file_zstd(fpath)
+                    temp_compressed.append(zst_path)
+                    upload_files.append(zst_path)
+        else:
+            upload_files = list(files)
+
+        if hf_upload_repo:
+            if hf_api is None:
+                try:
+                    from huggingface_hub import CommitOperationAdd, HfApi
+                except ImportError as exc:
+                    raise RuntimeError(
+                        "Uploading shard batches requires 'huggingface-hub'."
+                    ) from exc
+                api = HfApi(token=_resolve_hf_token(hf_token))
+                api.create_repo(repo_id=hf_upload_repo, repo_type="dataset", exist_ok=True)
+                prefix = hf_path_prefix.strip("/") if hf_path_prefix else ""
+                ops = [
+                    CommitOperationAdd(
+                        path_in_repo=f"{prefix}/{fpath.name}" if prefix else fpath.name,
+                        path_or_fileobj=str(fpath),
+                    )
+                    for fpath in upload_files
+                ]
+                if ops:
+                    api.create_commit(
+                        repo_id=hf_upload_repo,
+                        repo_type="dataset",
+                        operations=ops,
+                        commit_message=f"Add shard batch ending before index {next_shard_index:05d}",
+                    )
+            else:
+                prefix = hf_path_prefix.strip("/") if hf_path_prefix else ""
+                for fpath in upload_files:
+                    path_in_repo = f"{prefix}/{fpath.name}" if prefix else fpath.name
+                    hf_api.upload_file(
+                        path_or_fileobj=str(fpath),
+                        path_in_repo=path_in_repo,
+                        repo_id=hf_upload_repo,
+                        repo_type="dataset",
+                    )
+    finally:
+        for zst_path in temp_compressed:
+            if zst_path.exists():
+                zst_path.unlink()
 
     pruned: list[Path] = []
     if prune_local:
@@ -1361,6 +1484,89 @@ def upload_and_prune_shard_batch(
             },
         )
     return pruned
+
+
+def pull_and_decompress_shards(
+    repo_id: str,
+    output_dir: str | Path,
+    *,
+    path_prefix: str | None = None,
+    hf_token: str | None = None,
+    remove_compressed: bool = True,
+    snapshot_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Download packed shards from an HF dataset repo and decompress ``.zst`` files.
+
+    Places manifests and raw ``.bin``/``.u64`` (and optional sidecar) files directly
+    inside ``output_dir`` so ``PackedBinDataset.from_directory(output_dir)`` loads
+    them without modifying its zero-Rust ``readinto`` path.
+    """
+    out_root = Path(output_dir).expanduser().resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    token = _resolve_hf_token(hf_token)
+    if importlib.util.find_spec("hf_transfer") is not None:
+        os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+
+    prefix = path_prefix.strip("/") if path_prefix else ""
+    allow_patterns = [f"{prefix}/*"] if prefix else None
+
+    staging_dir = out_root / f".hf_pull_staging_{os.getpid()}"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    downloaded_count = 0
+    try:
+        if snapshot_fn is None:
+            try:
+                from huggingface_hub import snapshot_download
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Pulling shards from Hugging Face Hub requires 'huggingface-hub'."
+                ) from exc
+            snapshot_kwargs: dict[str, Any] = {
+                "repo_id": repo_id,
+                "repo_type": "dataset",
+                "local_dir": str(staging_dir),
+            }
+            if allow_patterns is not None:
+                snapshot_kwargs["allow_patterns"] = allow_patterns
+            if token is not None:
+                snapshot_kwargs["token"] = token
+            snapshot_download(**snapshot_kwargs)
+        else:
+            snapshot_fn(
+                repo_id=repo_id,
+                local_dir=str(staging_dir),
+                allow_patterns=allow_patterns,
+                token=token,
+            )
+
+        source_root = staging_dir / prefix if prefix else staging_dir
+        if not source_root.exists():
+            raise FileNotFoundError(
+                f"Downloaded repo {repo_id!r} did not contain prefix {path_prefix!r}."
+            )
+        for item in sorted(source_root.iterdir()):
+            if item.name.startswith(".huggingface") or item.name == ".cache":
+                continue
+            if item.is_file():
+                target = out_root / item.name
+                shutil.move(str(item), str(target))
+                downloaded_count += 1
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+    decompressed_files: list[str] = []
+    for zst_path in sorted(out_root.glob("*.zst")):
+        raw_path = decompress_file_zstd(zst_path, remove_source=remove_compressed)
+        decompressed_files.append(str(raw_path))
+
+    manifest_count = len(list(out_root.glob("*.manifest.json")))
+    return {
+        "output_dir": str(out_root),
+        "downloaded_files": downloaded_count,
+        "decompressed_files": decompressed_files,
+        "manifest_count": manifest_count,
+    }
 
 
 def _normalize_smoltalk2_turns(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
@@ -1582,6 +1788,8 @@ __all__ = [
     "build_stage1_25b_sources",
     "build_stage2_4b_sources",
     "clean_and_filter_document",
+    "compress_file_zstd",
+    "decompress_file_zstd",
     "deduplicate_and_decontaminate_preferences",
     "deduplicate_and_decontaminate_sft",
     "duplicate_line_ratio",
@@ -1597,6 +1805,7 @@ __all__ = [
     "pack_stage3_sft_trajectories",
     "pack_token_documents_to_shards",
     "passes_code_quality_filter",
+    "pull_and_decompress_shards",
     "repeated_ngram_ratio",
     "save_pack_cursor",
     "stream_smoltalk2_documents",
