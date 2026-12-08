@@ -850,6 +850,9 @@ def has_ngram_overlap(
         norm = " ".join(toks)
         if norm in exact_prompts:
             return True
+        padded_norm = f" {norm} "
+        if any(f" {ep} " in padded_norm for ep in exact_prompts):
+            return True
     if ngram_index and len(toks) >= ngram_size:
         for i in range(len(toks) - ngram_size + 1):
             if tuple(toks[i : i + ngram_size]) in ngram_index:
@@ -1080,6 +1083,7 @@ def stream_weighted_corpus(
     *,
     max_total_documents: int | None = None,
     skip_documents: int = 0,
+    raw_skip_documents: int = 0,
     seed: int = 42,
     hf_token: str | None = None,
     loader_fn: Callable[..., Any] | None = None,
@@ -1087,6 +1091,7 @@ def stream_weighted_corpus(
     decontaminate_eval: bool = False,
     eval_path: str | Path | None = DEFAULT_EVAL_BENCHMARK_PATH,
     on_document_seen: Callable[[int], None] | None = None,
+    on_raw_document_consumed: Callable[[int], None] | None = None,
 ) -> Iterator[str]:
     """Deterministically mix documents across weighted streaming HF sources."""
     active: list[tuple[CorpusSourceSpec, Iterator[Mapping[str, Any]], int]] = []
@@ -1119,6 +1124,7 @@ def stream_weighted_corpus(
     rng = random.Random(int(seed))
     emitted_total = 0
     seen_total = 0
+    raw_consumed = 0
     missing_col_counts = [0] * len(active)
     emitted_per_source = [0] * len(active)
 
@@ -1134,6 +1140,12 @@ def stream_weighted_corpus(
             active.pop(idx)
             missing_col_counts.pop(idx)
             emitted_per_source.pop(idx)
+            continue
+
+        raw_consumed += 1
+        if on_raw_document_consumed is not None:
+            on_raw_document_consumed(raw_consumed)
+        if raw_consumed <= int(raw_skip_documents):
             continue
 
         if not isinstance(row, Mapping):
@@ -1163,7 +1175,7 @@ def stream_weighted_corpus(
         seen_total += 1
         if on_document_seen is not None:
             on_document_seen(seen_total)
-        if seen_total <= int(skip_documents):
+        if int(raw_skip_documents) == 0 and seen_total <= int(skip_documents):
             continue
         emitted_total += 1
         yield text
@@ -1173,6 +1185,7 @@ def stream_stage1_25b_corpus(
     *,
     max_total_documents: int | None = 100_000,
     skip_documents: int = 0,
+    raw_skip_documents: int = 0,
     include_starcoder: bool = True,
     starcoder_dirs: Sequence[str] = ("python", "markdown", "sql", "javascript"),
     finemath_subsets: Sequence[str] = ("finemath-3plus",),
@@ -1183,6 +1196,7 @@ def stream_stage1_25b_corpus(
     loader_fn: Callable[..., Any] | None = None,
     enable_quality_filters: bool = True,
     on_document_seen: Callable[[int], None] | None = None,
+    on_raw_document_consumed: Callable[[int], None] | None = None,
 ) -> Iterator[str]:
     """Stream the 65/15/12/8 weighted 25B direct-text corpus with inline quality scrubbing."""
     sources = build_stage1_25b_sources(
@@ -1196,12 +1210,14 @@ def stream_stage1_25b_corpus(
         sources,
         max_total_documents=max_total_documents,
         skip_documents=skip_documents,
+        raw_skip_documents=raw_skip_documents,
         seed=seed,
         hf_token=hf_token,
         loader_fn=loader_fn,
         enable_quality_filters=enable_quality_filters,
         decontaminate_eval=False,
         on_document_seen=on_document_seen,
+        on_raw_document_consumed=on_raw_document_consumed,
     )
 
 
@@ -1209,6 +1225,7 @@ def stream_stage2_4b_corpus(
     *,
     max_total_documents: int | None = 2_000_000,
     skip_documents: int = 0,
+    raw_skip_documents: int = 0,
     include_starcoder: bool = True,
     starcoder_dirs: Sequence[str] = ("python", "markdown"),
     smoltalk2_split: str | None = None,
@@ -1220,9 +1237,10 @@ def stream_stage2_4b_corpus(
     decontaminate_eval: bool = True,
     eval_path: str | Path | None = DEFAULT_EVAL_BENCHMARK_PATH,
     on_document_seen: Callable[[int], None] | None = None,
+    on_raw_document_consumed: Callable[[int], None] | None = None,
 ) -> Iterator[str]:
     """Stream 35/25/20/20 weighted Stage 2 4k mid-training docs with 13-gram decontam."""
-    if include_builtin_traces and int(skip_documents) == 0:
+    if include_builtin_traces and int(skip_documents) == 0 and int(raw_skip_documents) == 0:
         for trace in build_builtin_stage2_traces():
             yield format_stage2_conversation(trace, include_eos=True)
     sources = build_stage2_4b_sources(
@@ -1234,6 +1252,7 @@ def stream_stage2_4b_corpus(
         sources,
         max_total_documents=max_total_documents,
         skip_documents=skip_documents,
+        raw_skip_documents=raw_skip_documents,
         seed=seed,
         hf_token=hf_token,
         loader_fn=loader_fn,
@@ -1241,6 +1260,7 @@ def stream_stage2_4b_corpus(
         decontaminate_eval=decontaminate_eval,
         eval_path=eval_path,
         on_document_seen=on_document_seen,
+        on_raw_document_consumed=on_raw_document_consumed,
     )
 
 
@@ -1253,6 +1273,7 @@ def load_pack_cursor(cursor_path: str | Path) -> dict[str, int]:
             "total_tokens": 0,
             "total_documents": 0,
             "seen_documents": 0,
+            "raw_documents_consumed": 0,
         }
     raw = json.loads(target.read_text(encoding="utf-8"))
     return {
@@ -1260,6 +1281,7 @@ def load_pack_cursor(cursor_path: str | Path) -> dict[str, int]:
         "total_tokens": int(raw.get("total_tokens", 0)),
         "total_documents": int(raw.get("total_documents", 0)),
         "seen_documents": int(raw.get("seen_documents", 0)),
+        "raw_documents_consumed": int(raw.get("raw_documents_consumed", 0)),
     }
 
 
@@ -1404,11 +1426,16 @@ def upload_and_prune_shard_batch(
     total_tokens: int = 0,
     total_documents: int = 0,
     seen_documents: int = 0,
+    raw_documents_consumed: int = 0,
     hf_api: Any = None,
 ) -> list[Path]:
     """Upload a flushed batch of shards to HF Hub (optionally zstd-compressed) and prune locally."""
     if compress not in {"none", "zstd"}:
         raise ValueError(f"Unsupported shard compression {compress!r}; expected 'none' or 'zstd'.")
+    if hf_upload_repo:
+        from .guards import _enable_hf_xet_if_installed  # enables HF_XET_HIGH_PERFORMANCE
+
+        _enable_hf_xet_if_installed()
 
     files = _collect_shard_files(manifest_paths)
     upload_files: list[Path] = []
@@ -1481,6 +1508,7 @@ def upload_and_prune_shard_batch(
                 "total_tokens": int(total_tokens),
                 "total_documents": int(total_documents),
                 "seen_documents": int(seen_documents),
+                "raw_documents_consumed": int(raw_documents_consumed),
             },
         )
     return pruned
@@ -1504,13 +1532,15 @@ def pull_and_decompress_shards(
     out_root = Path(output_dir).expanduser().resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     token = _resolve_hf_token(hf_token)
-    if importlib.util.find_spec("hf_transfer") is not None:
-        os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+    from .guards import _enable_hf_xet_if_installed
+
+    _enable_hf_xet_if_installed()
 
     prefix = path_prefix.strip("/") if path_prefix else ""
     allow_patterns = [f"{prefix}/*"] if prefix else None
 
     staging_dir = out_root / f".hf_pull_staging_{os.getpid()}"
+    cache_dir = staging_dir / ".hf_cache"
     staging_dir.mkdir(parents=True, exist_ok=True)
     downloaded_count = 0
     try:
@@ -1525,6 +1555,7 @@ def pull_and_decompress_shards(
                 "repo_id": repo_id,
                 "repo_type": "dataset",
                 "local_dir": str(staging_dir),
+                "cache_dir": str(cache_dir),
             }
             if allow_patterns is not None:
                 snapshot_kwargs["allow_patterns"] = allow_patterns
@@ -1671,16 +1702,206 @@ def stream_smoltalk2_documents(
                 break
 
 
+def build_stage3_tool_and_abstention_trajectories(
+    *,
+    target_count: int = 128,
+    eval_path: str | Path | None = DEFAULT_EVAL_BENCHMARK_PATH,
+    decontaminate: bool = True,
+    seed: int = 42,
+) -> list[list[dict[str, str]]]:
+    """Generate diverse, decontaminated 4-behavior Stage 3 trajectories (chat, search, python, abstention)."""
+    eval_ngrams, exact_prompts = (
+        build_eval_13gram_index(eval_path) if decontaminate else (set(), set())
+    )
+    pool: list[list[dict[str, str]]] = [
+        [dict(t) for t in item["turns"]] for item in build_builtin_stage3_trajectories()
+    ]
+
+    words_and_letters = [
+        ("Mississippi", "s", 4),
+        ("observatory", "r", 2),
+        ("parallelism", "l", 3),
+        ("microprocessor", "o", 3),
+        ("calibration", "a", 2),
+        ("spectrogram", "r", 2),
+        ("thermodynamics", "m", 2),
+        ("orthogonality", "o", 3),
+    ]
+    for word, letter, count in words_and_letters:
+        pool.append(
+            [
+                {"role": "user", "content": f"How many '{letter}' characters appear in '{word}'?"},
+                {
+                    "role": "assistant",
+                    "content": f'{PYTHON_OPEN_TOKEN}print("{word}".lower().count("{letter}")){PYTHON_CLOSE_TOKEN}',
+                },
+                {"role": "tool_out", "content": str(count)},
+                {
+                    "role": "assistant",
+                    "content": f"There are {count} '{letter}' characters in '{word}'.",
+                },
+            ]
+        )
+
+    math_pairs = [(17, 29), (43, 18), (64, 15), (91, 13), (37, 24), (58, 19)]
+    for a, b in math_pairs:
+        prod = a * b
+        pool.append(
+            [
+                {"role": "user", "content": f"Compute the exact integer product {a} * {b}."},
+                {
+                    "role": "assistant",
+                    "content": f"{PYTHON_OPEN_TOKEN}print({a} * {b}){PYTHON_CLOSE_TOKEN}",
+                },
+                {"role": "tool_out", "content": str(prod)},
+                {"role": "assistant", "content": f"The exact product of {a} and {b} is {prod}."},
+            ]
+        )
+
+    search_facts = [
+        (
+            "What is the melting point of gallium in Celsius?",
+            "melting point gallium Celsius",
+            "[1] Chemistry Tables: Gallium melts at 29.76 degrees Celsius at standard pressure.",
+            "Gallium melts at 29.76 degrees Celsius at standard atmospheric pressure.",
+        ),
+        (
+            "Which city hosted the 1998 Winter Olympics?",
+            "host city 1998 Winter Olympics",
+            "[1] Olympic Archive: The 1998 Winter Olympics were held in Nagano, Japan.",
+            "Nagano, Japan hosted the 1998 Winter Olympics.",
+        ),
+        (
+            "What is the orbital period of Mars around the Sun in Earth days?",
+            "Mars orbital period Earth days",
+            "[1] NASA Fact Sheet: Mars completes one orbit around the Sun every 687 Earth days.",
+            "Mars orbits the Sun in approximately 687 Earth days.",
+        ),
+        (
+            "Who composed the Four Seasons violin concertos?",
+            "composer Four Seasons violin concertos",
+            "[1] Music Reference: Antonio Vivaldi composed The Four Seasons around 1718-1720.",
+            "Antonio Vivaldi composed The Four Seasons violin concertos.",
+        ),
+    ]
+    for prompt, query, snippet, answer in search_facts:
+        pool.append(
+            [
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": f"{SEARCH_OPEN_TOKEN}{query}{SEARCH_CLOSE_TOKEN}"},
+                {"role": "tool_out", "content": snippet},
+                {"role": "assistant", "content": answer},
+            ]
+        )
+
+    abstentions = [
+        (
+            "What was Northwind Robotics total Q2 2025 headcount?",
+            "Northwind Robotics Q2 2025 headcount",
+            "[1] Northwind Profile: Northwind Robotics manufactures warehouse conveyors in Seattle and launched its Series A in 2021.",
+            "I cannot determine Northwind Robotics' Q2 2025 headcount because the retrieved snippets do not provide employee figures.",
+        ),
+        (
+            "How many daily active users did Vespera Cloud record in January 2026?",
+            "Vespera Cloud January 2026 daily active users",
+            "[1] Vespera Cloud Docs: Vespera Cloud provides object storage across three European availability zones.",
+            "I cannot confirm Vespera Cloud's January 2026 daily active user count because no usage metrics appear in the retrieved results.",
+        ),
+        (
+            "What exact coupon rate applies to Kestrel Energy 2031 corporate bonds?",
+            "Kestrel Energy 2031 bond coupon rate",
+            "[1] Kestrel Overview: Kestrel Energy operates wind turbines in Scotland and publishes annual turbine maintenance logs.",
+            "Insufficient information: the retrieved results do not mention any 2031 bond coupon rate for Kestrel Energy.",
+        ),
+        (
+            "Who won the 2025 Cascade County chess invitational?",
+            "2025 Cascade County chess invitational winner",
+            "[1] County Recreation Guide: Cascade County operates municipal parks, swimming pools, and public tennis courts.",
+            "I cannot verify who won the 2025 Cascade County chess invitational because the retrieved records do not mention the tournament.",
+        ),
+    ]
+    for prompt, query, snippet, answer in abstentions:
+        pool.append(
+            [
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": f"{SEARCH_OPEN_TOKEN}{query}{SEARCH_CLOSE_TOKEN}"},
+                {"role": "tool_out", "content": snippet},
+                {"role": "assistant", "content": answer},
+            ]
+        )
+
+    direct_chats = [
+        (
+            "Why does grouped-query attention reduce KV cache memory?",
+            "Grouped-query attention shares key and value heads across multiple query heads, shrinking the number of cached KV projections per layer.",
+        ),
+        (
+            "What role does weight decay play in AdamW and Muon?",
+            "Decoupled weight decay shrinks parameters directly toward zero at each step without polluting gradient momentum estimates.",
+        ),
+        (
+            "When should a language model abstain on a search query?",
+            "It should abstain whenever the retrieved snippets omit the requested fact rather than guessing an ungrounded answer.",
+        ),
+        (
+            "Why use uint64 document offset sidecars during sequence packing?",
+            "Recording token document boundaries lets attention masks isolate packed documents without cross-document leakage.",
+        ),
+    ]
+    for prompt, answer in direct_chats:
+        pool.append(
+            [
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": answer},
+            ]
+        )
+
+    clean_pool: list[list[dict[str, str]]] = []
+    for turns in pool:
+        combined = " ".join(t["content"] for t in turns)
+        if decontaminate and has_ngram_overlap(combined, eval_ngrams, exact_prompts=exact_prompts):
+            continue
+        clean_pool.append(turns)
+
+    if not clean_pool or target_count <= 0:
+        return []
+    rng = random.Random(int(seed))
+    ordered = list(clean_pool)
+    rng.shuffle(ordered)
+    out: list[list[dict[str, str]]] = []
+    for idx in range(int(target_count)):
+        out.append([dict(t) for t in ordered[idx % len(ordered)]])
+    return out
+
+
 def stream_smoltalk2_sft_trajectories(
     *,
     split: str | None = None,
     max_examples: int = 50_000,
     include_builtin_seed: bool = True,
+    tool_mix_ratio: float = 0.15,
+    eval_path: str | Path | None = DEFAULT_EVAL_BENCHMARK_PATH,
     hf_token: str | None = None,
     loader_fn: Callable[..., Any] | None = None,
 ) -> Iterator[list[dict[str, str]]]:
-    """Stream Stage 3 multi-turn trajectories from ``HuggingFaceTB/smoltalk2`` ('SFT')."""
-    if include_builtin_seed:
+    """Stream Stage 3 trajectories from ``smoltalk2`` interleaved with 4-behavior tool traces."""
+    tool_pool = (
+        build_stage3_tool_and_abstention_trajectories(
+            target_count=64,
+            eval_path=eval_path,
+            decontaminate=True,
+        )
+        if include_builtin_seed
+        else []
+    )
+    mix_interval = (
+        max(1, int(round((1.0 - float(tool_mix_ratio)) / float(tool_mix_ratio))))
+        if include_builtin_seed and tool_pool and float(tool_mix_ratio) > 0.0
+        else None
+    )
+    tool_idx = 0
+
+    if include_builtin_seed and tool_pool:
         for item in build_builtin_stage3_trajectories():
             yield item["turns"]
 
@@ -1706,8 +1927,338 @@ def stream_smoltalk2_sft_trajectories(
         missing_col_count = 0
         yield turns
         emitted += 1
+        if mix_interval is not None and (emitted % mix_interval) == 0:
+            yield [dict(t) for t in tool_pool[tool_idx % len(tool_pool)]]
+            tool_idx += 1
         if emitted >= max_examples:
             break
+
+
+def build_disjoint_grpo_prompts(
+    *,
+    max_prompts: int = 80,
+    eval_path: str | Path | None = DEFAULT_EVAL_BENCHMARK_PATH,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Build deterministic verifiable 4-behavior GRPO/OPD prompts disjoint from eval benchmarks."""
+    eval_ngrams, exact_prompts = build_eval_13gram_index(eval_path)
+    candidates: list[dict[str, Any]] = []
+
+    char_traps = [
+        ("observatory", "r", 2),
+        ("parallelism", "l", 3),
+        ("calibration", "a", 2),
+        ("spectrogram", "r", 2),
+        ("microprocessor", "o", 3),
+        ("thermodynamics", "m", 2),
+        ("orthogonality", "o", 3),
+        ("quantization", "i", 2),
+        ("serialization", "i", 3),
+        ("deterministic", "t", 2),
+    ]
+    for idx, (word, ch, ans) in enumerate(char_traps):
+        candidates.append(
+            {
+                "id": f"grpo_py_char_{idx:02d}",
+                "category": "python_trap",
+                "prompt": f"Use Python to count how many times the letter '{ch}' appears in '{word}'.",
+                "required_tool": "python",
+                "expected_substrings": [str(ans)],
+                "abstention_required": False,
+            }
+        )
+
+    math_pairs = [
+        (19, 31), (27, 43), (38, 17), (46, 23), (53, 29),
+        (61, 18), (74, 15), (82, 13), (95, 16), (67, 21),
+    ]
+    for idx, (a, b) in enumerate(math_pairs):
+        candidates.append(
+            {
+                "id": f"grpo_py_mul_{idx:02d}",
+                "category": "python_trap",
+                "prompt": f"Calculate the exact integer product of {a} * {b} using Python.",
+                "required_tool": "python",
+                "expected_substrings": [str(a * b)],
+                "abstention_required": False,
+            }
+        )
+
+    live_facts = [
+        ("What is the melting point of gallium in Celsius?", "melting point gallium", "Gallium melts at 29.76 degrees Celsius at standard pressure.", ["29.76"]),
+        ("Which city hosted the 1998 Winter Olympics?", "1998 Winter Olympics host", "Nagano, Japan hosted the 1998 Winter Olympics.", ["Nagano"]),
+        ("What is the orbital period of Mars in Earth days?", "Mars orbital period days", "Mars completes one Sun orbit in 687 Earth days.", ["687"]),
+        ("Who discovered polonium in 1898?", "discovered polonium 1898", "Marie Curie discovered polonium in 1898.", ["Curie"]),
+        ("What is the atomic number of titanium?", "atomic number titanium", "Titanium has atomic number 22 on the periodic table.", ["22"]),
+        ("Which river flows through Vienna?", "river Vienna", "The Danube River flows through Vienna, Austria.", ["Danube"]),
+        ("What is the boiling point of acetone at standard pressure?", "acetone boiling point", "Acetone boils at 56.05 degrees Celsius at 1 atm.", ["56.05"]),
+        ("Which spacecraft first orbited Jupiter in 1995?", "first spacecraft orbited Jupiter 1995", "NASA's Galileo spacecraft entered Jupiter orbit in December 1995.", ["Galileo"]),
+        ("What currency is used in South Korea?", "currency South Korea", "The South Korean won is the official currency of South Korea.", ["won"]),
+        ("Which element has chemical symbol W?", "element symbol W", "Tungsten (wolfram) is represented by the symbol W.", ["Tungsten"]),
+        ("In what year did the Apollo 11 Moon landing occur?", "Apollo 11 Moon landing year", "Apollo 11 landed on the Moon on July 20, 1969.", ["1969"]),
+        ("What is the capital city of Estonia?", "capital of Estonia", "Tallinn is the capital city of Estonia.", ["Tallinn"]),
+        ("Which ocean is the smallest by surface area?", "smallest ocean surface area", "The Arctic Ocean is the smallest of Earth's major oceans.", ["Arctic"]),
+        ("What SI unit measures magnetic flux density?", "SI unit magnetic flux density", "Magnetic flux density is measured in tesla (T).", ["tesla"]),
+        ("Which planet has the moon Ganymede?", "planet moon Ganymede", "Ganymede is the largest moon of Jupiter.", ["Jupiter"]),
+        ("Who discovered penicillin in 1928?", "discovered penicillin 1928", "Alexander Fleming discovered penicillin in 1928.", ["Fleming"]),
+        ("What is the chemical formula of ammonia?", "chemical formula ammonia", "Ammonia has the chemical formula NH3.", ["NH3"]),
+        ("Which desert covers much of northern Chile?", "desert northern Chile", "The Atacama Desert stretches across northern Chile.", ["Atacama"]),
+        ("How many chromosomes are in a typical human somatic cell?", "human somatic cell chromosomes", "A typical human somatic cell contains 46 chromosomes.", ["46"]),
+        ("What mountain range separates Europe from Asia in Russia?", "mountain range Europe Asia Russia", "The Ural Mountains form a physiographic boundary between Europe and Asia.", ["Ural"]),
+    ]
+    for idx, (prompt, query, snippet, expected) in enumerate(live_facts):
+        candidates.append(
+            {
+                "id": f"grpo_search_{idx:02d}",
+                "category": "live_fact",
+                "prompt": prompt,
+                "required_tool": "search",
+                "search_query": query,
+                "mock_search_results": [{"title": "Fact Sheet", "snippet": snippet, "url": f"https://example.org/fact/{idx}"}],
+                "expected_substrings": expected,
+                "abstention_required": False,
+            }
+        )
+
+    distractors = [
+        ("What was Northwind Robotics Q2 2025 headcount?", "Northwind Robotics headcount", "Northwind Robotics builds conveyors in Seattle and raised seed capital in 2021.", ["140", "250"]),
+        ("What exact coupon rate applies to Kestrel Energy 2031 bonds?", "Kestrel Energy 2031 bonds", "Kestrel Energy maintains wind farms across Scotland and publishes maintenance logs.", ["5.4", "6.2"]),
+        ("Who won the 2025 Cascade County chess invitational?", "2025 Cascade County chess", "Cascade County Parks operates public trails and community pools.", ["Ivanov", "Chen"]),
+        ("How many units did Harborline Motors ship in March 2026?", "Harborline Motors March 2026 shipments", "Harborline Motors designs electric harbor tugs in Norfolk, Virginia.", ["84", "120"]),
+        ("What was Solis BioLab fiscal 2024 operating margin?", "Solis BioLab 2024 operating margin", "Solis BioLab develops benchtop centrifuges at its Basel facility.", ["18%", "24%"]),
+        ("Which airline launched nonstop Oslo-to-Sapporo service in 2025?", "Oslo Sapporo nonstop 2025", "Oslo Airport serves Scandinavia while Sapporo is the largest city on Hokkaido.", ["SAS", "Finnair"]),
+        ("What score did Alder Bench v3 achieve on GSM8K?", "Alder Bench v3 GSM8K", "Alder Bench is a synthetic filesystem harness published in 2023.", ["88%", "91%"]),
+        ("Who served as treasurer of Beacon Hill Choir in 2024?", "Beacon Hill Choir 2024 treasurer", "Beacon Hill Choir performs seasonal choral concerts in Boston.", ["Patel", "Miller"]),
+        ("What wavelength laser is inside Prisma Scanner Model T?", "Prisma Scanner Model T laser", "Prisma builds flatbed document digitizers for municipal archives.", ["405", "650"]),
+        ("How much rainfall fell on Granite Ridge Station in May 2025?", "Granite Ridge Station May 2025 rain", "Granite Ridge hosts forestry lookout towers at 1,800 meters elevation.", ["72 mm", "95 mm"]),
+        ("What ticker symbol trades Pinecrest Freight on NASDAQ?", "Pinecrest Freight ticker", "Pinecrest Freight operates regional refrigerated trucking fleets in Oregon.", ["PNCR", "PFGT"]),
+        ("When did Crescent Harbor Museum open its glass atrium?", "Crescent Harbor Museum glass atrium", "Crescent Harbor displays maritime maps from the nineteenth century.", ["1999", "2008"]),
+        ("What prize purse was awarded at the 2024 Cedar Cup regatta?", "2024 Cedar Cup regatta prize", "Cedar Cup is an annual wooden sailboat gathering held each autumn.", ["$25,000", "$50,000"]),
+        ("Who directed the documentary Midnight Lanterns in 2025?", "Midnight Lanterns documentary 2025", "Regional film festivals screen independent shorts across public theaters.", ["Nolan", "Alvarez"]),
+        ("What exact mass is listed for Asteroid 2025-QZ9?", "Asteroid 2025-QZ9 mass", "Optical sky surveys track near-Earth brightness variations.", ["4.2e12", "8.1e11"]),
+        ("How many patents did Veridian Glass file in 2024?", "Veridian Glass 2024 patents", "Veridian Glass manufactures tempered skylight panels for greenhouses.", ["19", "42"]),
+        ("What was the closing price of Copperleaf Mines on April 4, 2025?", "Copperleaf Mines April 4 2025", "Copperleaf Mines conducts geological core sampling in Arizona.", ["$14.20", "$22.80"]),
+        ("Which university awarded Dr. Linnea Holm an honorary degree in 2024?", "Linnea Holm honorary degree 2024", "Marine acoustics researchers deploy hydrophone arrays along coastal shelves.", ["Uppsala", "Lund"]),
+        ("What bitrate does Nebula Audio Codec v2 target for voice?", "Nebula Audio Codec v2 voice bitrate", "Nebula Studio packages desktop DAW plugins for podcasters.", ["24 kbps", "48 kbps"]),
+        ("How many seats are in the Meridian Civic Theater balcony?", "Meridian Civic Theater balcony seats", "Meridian Civic Theater hosts summer Shakespeare festivals outdoors and indoors.", ["210", "340"]),
+    ]
+    for idx, (prompt, query, snippet, forbidden) in enumerate(distractors):
+        candidates.append(
+            {
+                "id": f"grpo_abstain_{idx:02d}",
+                "category": "distractor_abstention",
+                "prompt": prompt,
+                "required_tool": "search",
+                "search_query": query,
+                "mock_search_results": [{"title": "Reference", "snippet": snippet, "url": f"https://example.org/abstain/{idx}"}],
+                "abstention_required": True,
+                "forbidden_substrings": forbidden,
+            }
+        )
+
+    direct_items = [
+        ("Explain why grouped-query attention saves KV cache memory.", ["key", "value"]),
+        ("Why does RMSNorm omit mean subtraction compared to LayerNorm?", ["mean", "variance"]),
+        ("How does decoupled weight decay differ from L2 regularization in AdamW?", ["momentum", "gradient"]),
+        ("What is the purpose of z-loss regularization in cross-entropy?", ["logit", "stability"]),
+        ("Why should user prompt tokens receive loss_mask=0 during SFT?", ["assistant", "mask"]),
+        ("What happens when attention respects packed EOS document boundaries?", ["document", "leak"]),
+        ("Why is Newton-Schulz orthogonalization useful in Muon?", ["orthogonal", "matrix"]),
+        ("When should a model abstain after running web search?", ["snippet", "abstain"]),
+        ("How does cosine cooldown affect WSD learning rate schedules?", ["decay", "learning rate"]),
+        ("Why use uint64 byte/token offsets beside packed uint32 tokens?", ["boundary", "document"]),
+        ("What does SimPO replace the reference model with?", ["margin", "reward"]),
+        ("How does Clip-Higher in DAPO encourage exploration?", ["upper", "clip"]),
+        ("Why does static-shape KV caching help compiled decode loops?", ["static", "shape"]),
+        ("What does value residual blending (V1) pass across transformer layers?", ["first", "value"]),
+        ("Why use bf16 weights with float32 optimizer moment states?", ["precision", "memory"]),
+        ("What role does dynamic sampling play in GRPO batches?", ["variance", "advantage"]),
+        ("How does sandboxing untrusted Python code protect eval runners?", ["subprocess", "timeout"]),
+        ("Why reserve special tool delimiter tokens upfront in a BPE tokenizer?", ["single", "id"]),
+        ("How does gradient accumulation scale effective batch tokens?", ["micro", "step"]),
+        ("What is the benefit of zstd compressing shards between Colab and CloudRift?", ["bandwidth", "disk"]),
+    ]
+    for idx, (prompt, expected_any) in enumerate(direct_items):
+        candidates.append(
+            {
+                "id": f"grpo_chat_{idx:02d}",
+                "category": "direct_chat",
+                "prompt": prompt,
+                "required_tool": None,
+                "expected_any_of": expected_any,
+                "abstention_required": False,
+            }
+        )
+
+    clean: list[dict[str, Any]] = []
+    for item in candidates:
+        snip_txt = " ".join(
+            str(r.get("snippet", "")) for r in (item.get("mock_search_results") or ())
+        )
+        combined = f"{item['prompt']} {snip_txt}"
+        if has_ngram_overlap(combined, eval_ngrams, exact_prompts=exact_prompts):
+            continue
+        clean.append(item)
+
+    rng = random.Random(int(seed))
+    rng.shuffle(clean)
+    return clean[: max(1, int(max_prompts))]
+
+
+def load_grpo_prompts_jsonl(
+    path: str | Path,
+    *,
+    eval_path: str | Path | None = DEFAULT_EVAL_BENCHMARK_PATH,
+    decontaminate: bool = True,
+    deduplicate_prompts: bool = True,
+) -> list[dict[str, Any]]:
+    """Load GRPO/OPD prompts from JSON or JSONL and scrub overlaps with eval benchmarks."""
+    target = Path(path).expanduser().resolve()
+    if target.suffix.lower() == ".json":
+        payload = json.loads(target.read_text(encoding="utf-8"))
+        raw_items = payload.get("items") if isinstance(payload, dict) else payload
+        if not isinstance(raw_items, list) or not raw_items:
+            raise ValueError(f"GRPO JSON {target} must contain a non-empty list or 'items' key.")
+        items = [dict(row) for row in raw_items if isinstance(row, Mapping)]
+    else:
+        items = []
+        with target.open("r", encoding="utf-8") as handle:
+            for line_num, raw in enumerate(handle, start=1):
+                stripped = raw.strip()
+                if not stripped:
+                    continue
+                row = json.loads(stripped)
+                if not isinstance(row, dict) or not str(row.get("prompt", "")).strip():
+                    raise ValueError(f"Line {line_num} in {target} must be a JSON object with 'prompt'.")
+                items.append(row)
+
+    eval_ngrams, exact_prompts = (
+        build_eval_13gram_index(eval_path) if decontaminate else (set(), set())
+    )
+    seen_keys: set[str] = set()
+    kept: list[dict[str, Any]] = []
+    for idx, item in enumerate(items):
+        row = dict(item)
+        row.setdefault("id", f"grpo_custom_{idx:04d}")
+        row.setdefault("category", "direct_chat")
+        snip_txt = " ".join(
+            str(r.get("snippet", "")) for r in (row.get("mock_search_results") or ()) if isinstance(r, Mapping)
+        )
+        combined = f"{row.get('prompt', '')} {snip_txt}"
+        if decontaminate and has_ngram_overlap(combined, eval_ngrams, exact_prompts=exact_prompts):
+            continue
+        if deduplicate_prompts:
+            pkey = normalize_prompt_key(row.get("prompt", ""))
+            if pkey and pkey in seen_keys:
+                continue
+            if pkey:
+                seen_keys.add(pkey)
+        kept.append(row)
+    return kept
+
+
+def export_grpo_prompts_jsonl(
+    output_path: str | Path,
+    *,
+    max_prompts: int = 80,
+    eval_path: str | Path | None = DEFAULT_EVAL_BENCHMARK_PATH,
+    seed: int = 42,
+) -> Path:
+    """Write disjoint verifiable GRPO prompts as JSONL for Stage 4 RL runs."""
+    target = Path(output_path).expanduser().resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    items = build_disjoint_grpo_prompts(max_prompts=max_prompts, eval_path=eval_path, seed=seed)
+    tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+    with tmp.open("w", encoding="utf-8") as handle:
+        for item in items:
+            handle.write(json.dumps(item) + "\n")
+    os.replace(tmp, target)
+    return target
+
+
+def build_grounded_tool_preference_pairs(
+    *,
+    target_count: int = 40,
+    eval_path: str | Path | None = DEFAULT_EVAL_BENCHMARK_PATH,
+    decontaminate: bool = True,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Build decontaminated Stage 4 contrast pairs (tool-grounded/abstention vs hallucinated)."""
+    base_pairs: list[dict[str, Any]] = [
+        {
+            "prompt": "Count how many r letters are in strawberry.",
+            "chosen": [
+                {"role": "assistant", "content": '<|python|>print("strawberry".lower().count("r"))</|python|>'},
+                {"role": "tool_out", "content": "3"},
+                {"role": "assistant", "content": "There are 3 occurrences of r in strawberry."},
+            ],
+            "rejected": "There are 2 occurrences of r in strawberry.",
+        },
+        {
+            "prompt": "What was Acme Photonics Q4 2025 revenue?",
+            "chosen": [
+                {"role": "assistant", "content": "<|search|>Acme Photonics Q4 2025 revenue</|search|>"},
+                {"role": "tool_out", "content": "Acme Photonics builds optical transceivers in Austin."},
+                {"role": "assistant", "content": "I cannot determine the Q4 2025 revenue because it is not provided in the retrieved results."},
+            ],
+            "rejected": "Acme Photonics reported $14 million in Q4 2025 revenue.",
+        },
+        {
+            "prompt": "How many 'o' letters appear in 'microprocessor'?",
+            "chosen": [
+                {"role": "assistant", "content": '<|python|>print("microprocessor".lower().count("o"))</|python|>'},
+                {"role": "tool_out", "content": "3"},
+                {"role": "assistant", "content": "There are 3 'o' letters in 'microprocessor'."},
+            ],
+            "rejected": "There are 2 'o' letters in 'microprocessor'.",
+        },
+        {
+            "prompt": "What is the melting point of gallium in Celsius?",
+            "chosen": [
+                {"role": "assistant", "content": "<|search|>melting point gallium Celsius</|search|>"},
+                {"role": "tool_out", "content": "[1] Gallium melts at 29.76 degrees Celsius at standard pressure."},
+                {"role": "assistant", "content": "Gallium melts at 29.76 degrees Celsius at standard pressure."},
+            ],
+            "rejected": "Gallium melts at roughly 65 degrees Celsius.",
+        },
+        {
+            "prompt": "How many daily active users did Vespera Cloud record in January 2026?",
+            "chosen": [
+                {"role": "assistant", "content": "<|search|>Vespera Cloud January 2026 daily active users</|search|>"},
+                {"role": "tool_out", "content": "[1] Vespera Cloud provides object storage across three European availability zones."},
+                {"role": "assistant", "content": "I cannot confirm Vespera Cloud's January 2026 daily active user count because the retrieved results contain no usage figures."},
+            ],
+            "rejected": "Vespera Cloud averaged 1.8 million daily active users in January 2026.",
+        },
+        {
+            "prompt": "Compute 46 * 23 accurately.",
+            "chosen": [
+                {"role": "assistant", "content": "<|python|>print(46 * 23)</|python|>"},
+                {"role": "tool_out", "content": "1058"},
+                {"role": "assistant", "content": "46 * 23 equals 1058."},
+            ],
+            "rejected": "46 * 23 equals 1048.",
+        },
+        {
+            "prompt": "Why does grouped-query attention save KV cache memory?",
+            "chosen": "Grouped-query attention shares key and value projections across groups of query heads, reducing the per-layer KV cache size proportionally.",
+            "rejected": "Grouped-query attention removes all attention heads after prefill so nothing stays in memory.",
+        },
+    ]
+    cleaned = deduplicate_and_decontaminate_preferences(
+        base_pairs,
+        eval_path=eval_path,
+        decontaminate=decontaminate,
+        deduplicate_prompts=True,
+    )
+    if not cleaned or target_count <= len(cleaned):
+        return cleaned[: max(0, int(target_count))]
+    rng = random.Random(int(seed))
+    expanded = list(cleaned)
+    while len(expanded) < int(target_count):
+        expanded.append(dict(cleaned[len(expanded) % len(cleaned)]))
+    rng.shuffle(expanded)
+    return expanded[: int(target_count)]
 
 
 def stream_smoltalk2_preferences(
@@ -1784,9 +2335,12 @@ __all__ = [
     "STARCODERDATA_REPO",
     "build_builtin_stage2_traces",
     "build_builtin_stage3_trajectories",
+    "build_disjoint_grpo_prompts",
     "build_eval_13gram_index",
+    "build_grounded_tool_preference_pairs",
     "build_stage1_25b_sources",
     "build_stage2_4b_sources",
+    "build_stage3_tool_and_abstention_trajectories",
     "clean_and_filter_document",
     "compress_file_zstd",
     "decompress_file_zstd",
@@ -1794,9 +2348,11 @@ __all__ = [
     "deduplicate_and_decontaminate_sft",
     "duplicate_line_ratio",
     "encode_sft_trajectory",
+    "export_grpo_prompts_jsonl",
     "fetch_software_heritage_blob",
     "format_stage2_conversation",
     "has_ngram_overlap",
+    "load_grpo_prompts_jsonl",
     "load_jsonl_trajectories",
     "load_pack_cursor",
     "normalize_decontam_tokens",

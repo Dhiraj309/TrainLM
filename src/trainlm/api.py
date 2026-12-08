@@ -3247,6 +3247,16 @@ class TrainLMTrainer:
                 payload = self._training_checkpoint_payload(engine)
                 torch.save(payload, temporary)
                 temporary.replace(path / "trainer_state.pt")
+                unwrapped = getattr(
+                    getattr(engine.model, "_orig_mod", engine.model),
+                    "module",
+                    getattr(engine.model, "_orig_mod", engine.model),
+                )
+                model_cfg = getattr(unwrapped, "config", None)
+                if callable(getattr(model_cfg, "to_json_file", None)):
+                    tmp_cfg = path / "config.json.tmp"
+                    model_cfg.to_json_file(str(tmp_cfg))
+                    tmp_cfg.replace(path / "config.json")
                 if pending_config is not None and manifest_path is not None:
                     self._write_scratch_run_configuration(
                         manifest_path,
@@ -3275,12 +3285,26 @@ class TrainLMTrainer:
             if (is_primary and pending_config is not None)
             else None
         )
+        unwrapped_async = getattr(
+            getattr(engine.model, "_orig_mod", engine.model),
+            "module",
+            getattr(engine.model, "_orig_mod", engine.model),
+        )
+        async_cfg_json: str | None = None
+        if is_primary:
+            model_cfg = getattr(unwrapped_async, "config", None)
+            if callable(getattr(model_cfg, "to_json_string", None)):
+                async_cfg_json = model_cfg.to_json_string()
 
         if is_primary:
             def _write_and_prune() -> None:
                 if cpu_payload is not None:
                     torch.save(cpu_payload, temporary)
                     temporary.replace(path / "trainer_state.pt")
+                    if async_cfg_json is not None:
+                        tmp_cfg = path / "config.json.tmp"
+                        tmp_cfg.write_text(async_cfg_json, encoding="utf-8")
+                        tmp_cfg.replace(path / "config.json")
                     if pending_config_copy is not None and manifest_path is not None:
                         self._write_scratch_run_configuration(
                             manifest_path,

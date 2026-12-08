@@ -54,7 +54,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--preference-jsonl", default=None)
     parser.add_argument("--use-smoltalk2-preference", action="store_true")
     parser.add_argument("--max-examples", type=int, default=10_000)
-    parser.add_argument("--grpo-dataset", default=str(REPO_ROOT / "benchmarks" / "qna_eval_100.json"))
+    parser.add_argument(
+        "--grpo-prompts-jsonl",
+        "--grpo-dataset",
+        dest="grpo_dataset",
+        default=None,
+        help="Optional GRPO/OPD prompts JSONL/JSON (defaults to disjoint 4-behavior prompt generator).",
+    )
+    parser.add_argument(
+        "--allow-eval-as-grpo",
+        action="store_true",
+        help="Explicitly allow training GRPO/OPD on --eval-benchmark (forbidden by default to avoid leakage).",
+    )
+    parser.add_argument(
+        "--max-grpo-prompts",
+        type=int,
+        default=80,
+        help="Maximum generated disjoint GRPO/OPD prompts when --grpo-prompts-jsonl is omitted.",
+    )
     parser.add_argument("--eval-benchmark", default=str(REPO_ROOT / "benchmarks" / "qna_eval_100.json"))
     parser.add_argument("--decontaminate-eval", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--dedup-prompts", action=argparse.BooleanOptionalAction, default=True)
@@ -100,10 +117,12 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     from trainlm.qna.data_prep import (
+        build_disjoint_grpo_prompts,
+        build_grounded_tool_preference_pairs,
         deduplicate_and_decontaminate_preferences,
+        load_grpo_prompts_jsonl,
         stream_smoltalk2_preferences,
     )
-    from trainlm.qna.eval_harness import load_qna_eval_suite
     from trainlm.qna.posttrain import (
         GRPOConfig,
         OPDConfig,
@@ -115,6 +134,28 @@ def main(argv: list[str] | None = None) -> int:
         load_preference_jsonl,
     )
     from trainlm.qna.tokenizer import build_qna_bpe_tokenizer
+
+    def _load_grpo_or_opd_items(*, limit: int | None = None) -> list[dict[str, Any]]:
+        if args.grpo_dataset is not None:
+            grpo_resolved = Path(args.grpo_dataset).expanduser().resolve()
+            eval_resolved = Path(args.eval_benchmark).expanduser().resolve()
+            if grpo_resolved == eval_resolved and not args.allow_eval_as_grpo:
+                raise ValueError(
+                    f"Refusing to train GRPO/OPD directly on eval benchmark {eval_resolved}. "
+                    "Omit --grpo-prompts-jsonl/--grpo-dataset to use disjoint prompts, "
+                    "provide a decontaminated prompt file, or pass --allow-eval-as-grpo explicitly."
+                )
+            loaded = load_grpo_prompts_jsonl(
+                grpo_resolved,
+                eval_path=args.eval_benchmark,
+                decontaminate=(args.decontaminate_eval and not args.allow_eval_as_grpo),
+                deduplicate_prompts=args.dedup_prompts,
+            )
+            return loaded[:limit] if limit is not None else loaded
+        return build_disjoint_grpo_prompts(
+            max_prompts=int(limit if limit is not None else args.max_grpo_prompts),
+            eval_path=args.eval_benchmark,
+        )
 
     if args.dry_run:
         with tempfile.TemporaryDirectory() as tmp:
@@ -146,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
                     max_position_embeddings=256,
                     use_pallas_recurrent_norm=False,
                 )
-                items = load_qna_eval_suite(args.grpo_dataset)[:2]
+                items = _load_grpo_or_opd_items(limit=2)
                 opd_cfg = OPDConfig(
                     max_new_tokens=24,
                     max_tool_hops=1,
@@ -162,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
                 trainer = OnPolicyDistillationTrainer(model, teacher, tok, config=opd_cfg)
                 summary = trainer.train(items)
             elif mode == "grpo":
-                items = load_qna_eval_suite(args.grpo_dataset)[:2]
+                items = _load_grpo_or_opd_items(limit=2)
                 grpo_cfg = GRPOConfig(
                     group_size=int(args.group_size or 2),
                     max_new_tokens=24,
@@ -248,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
             vocab_size=resolve_preset_vocab_size(teacher_preset, args.vocab_size),
             use_pallas_recurrent_norm=False,
         )
-        items = load_qna_eval_suite(args.grpo_dataset)
+        items = _load_grpo_or_opd_items()
         opd_cfg = OPDConfig(
             max_new_tokens=int(args.max_new_tokens or cfg.get("max_new_tokens", 160)),
             max_tool_hops=int(args.max_tool_hops or cfg.get("max_tool_hops", 2)),
@@ -265,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
         trainer = OnPolicyDistillationTrainer(model, teacher_model, tokenizer, config=opd_cfg)
         summary = trainer.train(items)
     elif mode == "grpo":
-        items = load_qna_eval_suite(args.grpo_dataset)
+        items = _load_grpo_or_opd_items()
         grpo_cfg = GRPOConfig(
             group_size=int(args.group_size or cfg.get("group_size", 4)),
             max_new_tokens=int(args.max_new_tokens or cfg.get("max_new_tokens", 160)),
@@ -307,14 +348,23 @@ def main(argv: list[str] | None = None) -> int:
         if args.preference_jsonl is not None:
             pairs = load_preference_jsonl(args.preference_jsonl)
         elif args.use_smoltalk2_preference:
-            pairs = list(
+            grounded_pairs = build_grounded_tool_preference_pairs(
+                target_count=40,
+                eval_path=args.eval_benchmark,
+                decontaminate=args.decontaminate_eval,
+            )
+            pairs = grounded_pairs + list(
                 stream_smoltalk2_preferences(
                     max_examples=int(args.max_examples),
                     hf_token=args.hf_token,
                 )
             )
         else:
-            pairs = build_builtin_preference_pairs()
+            pairs = build_grounded_tool_preference_pairs(
+                target_count=16,
+                eval_path=args.eval_benchmark,
+                decontaminate=args.decontaminate_eval,
+            )
         if args.decontaminate_eval or args.dedup_prompts:
             pairs = deduplicate_and_decontaminate_preferences(
                 pairs,
@@ -326,7 +376,7 @@ def main(argv: list[str] | None = None) -> int:
             mode=mode,  # type: ignore[arg-type]
             beta=float(args.beta or cfg.get("beta", 2.0)),
             simpo_gamma=float(args.simpo_gamma if args.simpo_gamma is not None else cfg.get("simpo_gamma", 0.5)),
-            max_length=int(args.max_length or cfg.get("max_length", 2048)),
+            max_length=int(args.max_length or cfg.get("max_length", 4096)),
             learning_rate=float(args.learning_rate or cfg.get("learning_rate", 5e-7)),
             batch_size=int(args.batch_size or cfg.get("batch_size", 4)),
             gradient_accumulation_steps=int(

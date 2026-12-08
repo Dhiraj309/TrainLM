@@ -5,7 +5,7 @@ vocab_size: 16384
 sequence_length: 4096
 rope_theta: 500000.0
 pack_doc_boundary_mask: true
-max_tokens: 300000000
+max_tokens: 4000000000
 per_device_train_batch_size: 8
 gradient_accumulation_steps: 4
 optim: muon
@@ -15,7 +15,7 @@ max_grad_norm: 1.0
 lr_scheduler_type: wsd
 wsd_stable_fraction: 0.0
 wsd_decay_style: linear
-warmup_steps: 0
+warmup_steps: 100
 min_lr_ratio: 0.0
 z_loss_weight: 0.0001
 loss_implementation: chunked_linear

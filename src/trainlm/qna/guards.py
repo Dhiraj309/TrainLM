@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 import importlib.util
 import logging
 import math
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 from typing import Any
 import urllib.request
 
@@ -20,6 +22,19 @@ except ImportError:  # pragma: no cover - pure-Python fallback when torch is abs
         """Lightweight fallback base class when torch-backed training package is unavailable."""
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _enable_hf_xet_if_installed() -> bool:
+    present = sys.modules.get("hf_xet") is not None
+    if not present:
+        try:
+            present = importlib.util.find_spec("hf_xet") is not None
+        except ValueError:
+            present = "hf_xet" in sys.modules
+    if present:
+        os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+        return True
+    return False
 
 
 def _resolve_hf_token(hf_token: str | None = None) -> str | None:
@@ -98,8 +113,7 @@ def upload_checkpoint_directory(
         raise FileNotFoundError(f"Checkpoint directory does not exist: {src_dir}")
     repo_subdir = path_in_repo.strip("/") if path_in_repo else src_dir.name
     msg = commit_message or f"Sync checkpoint {src_dir.name}"
-    if importlib.util.find_spec("hf_transfer") is not None:
-        os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+    _enable_hf_xet_if_installed()
 
     try:
         if hf_api is None:
@@ -172,8 +186,7 @@ def pull_latest_hf_checkpoint(
 ) -> Path | None:
     """Download the newest ``checkpoint-<step>`` from ``hf_repo`` into ``output_dir``."""
     token = _resolve_hf_token(hf_token)
-    if importlib.util.find_spec("hf_transfer") is not None:
-        os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+    _enable_hf_xet_if_installed()
     prefix = hf_prefix.strip("/") if hf_prefix else ""
 
     if list_files_fn is None:
@@ -205,6 +218,7 @@ def pull_latest_hf_checkpoint(
     target_dir = out_root / ckpt_name
 
     staging_dir = out_root / f".hf_ckpt_staging_{os.getpid()}"
+    cache_dir = staging_dir / ".hf_cache"
     staging_dir.mkdir(parents=True, exist_ok=True)
     try:
         allow_patterns = [f"{repo_subpath}/*"]
@@ -215,6 +229,7 @@ def pull_latest_hf_checkpoint(
                 "repo_id": hf_repo,
                 "repo_type": "model",
                 "local_dir": str(staging_dir),
+                "cache_dir": str(cache_dir),
                 "allow_patterns": allow_patterns,
             }
             if token is not None:
@@ -257,6 +272,7 @@ class HFCheckpointSyncCallback(TrainerCallback):
         is_rank_zero_fn: Callable[[], bool] | None = None,
         hf_api: Any = None,
         fail_silently: bool = True,
+        async_upload: bool = False,
     ) -> None:
         self.output_dir = Path(output_dir).expanduser().resolve()
         self.hf_repo = hf_repo
@@ -267,18 +283,20 @@ class HFCheckpointSyncCallback(TrainerCallback):
         self.is_rank_zero_fn = is_rank_zero_fn or (lambda: True)
         self.hf_api = hf_api
         self.fail_silently = bool(fail_silently)
+        self.async_upload = bool(async_upload)
+        self._executor: ThreadPoolExecutor | None = None
+        self._pending_future: Future[bool] | None = None
         self.synced_steps: list[int] = []
         self.synced_paths: list[Path] = []
 
-    def on_save_checkpoint(self, state, control) -> None:
-        del control
-        if not self.is_rank_zero_fn():
-            return
-        if self.flush_fn is not None:
-            self.flush_fn()
-        ckpt_dir = self.output_dir / f"checkpoint-{int(state.step)}"
-        if not ckpt_dir.is_dir():
-            return
+    def flush(self) -> None:
+        """Wait for any in-flight asynchronous checkpoint upload."""
+        fut = self._pending_future
+        self._pending_future = None
+        if fut is not None:
+            fut.result()
+
+    def _upload_step(self, ckpt_dir: Path, step: int) -> bool:
         path_in_repo = (
             f"{self.hf_prefix}/{ckpt_dir.name}" if self.hf_prefix else ckpt_dir.name
         )
@@ -288,13 +306,41 @@ class HFCheckpointSyncCallback(TrainerCallback):
             path_in_repo=path_in_repo,
             private=self.private,
             hf_token=self.hf_token,
-            commit_message=f"Sync {ckpt_dir.name} at step {int(state.step)}",
+            commit_message=f"Sync {ckpt_dir.name} at step {step}",
             hf_api=self.hf_api,
             fail_silently=self.fail_silently,
         )
         if ok:
-            self.synced_steps.append(int(state.step))
+            self.synced_steps.append(step)
             self.synced_paths.append(ckpt_dir)
+        return ok
+
+    def on_save_checkpoint(self, state, control) -> None:
+        del control
+        if not self.is_rank_zero_fn():
+            return
+        self.flush()
+        if self.flush_fn is not None:
+            self.flush_fn()
+        step = int(state.step)
+        ckpt_dir = self.output_dir / f"checkpoint-{step}"
+        if not ckpt_dir.is_dir():
+            return
+        if self.async_upload:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(max_workers=1)
+            self._pending_future = self._executor.submit(self._upload_step, ckpt_dir, step)
+        else:
+            self._upload_step(ckpt_dir, step)
+
+    def on_train_end(self, state, control) -> None:
+        del state, control
+        try:
+            self.flush()
+        finally:
+            if self._executor is not None:
+                self._executor.shutdown(wait=True)
+                self._executor = None
 
 
 class NanAbortCallback(TrainerCallback):

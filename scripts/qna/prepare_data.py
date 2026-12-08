@@ -13,11 +13,15 @@ if str(REPO_ROOT) not in sys.path:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Pack Stage 1 pretraining, Stage 2 mid-training, and Stage 3 sidecar SFT shards."
+        description="Pack Stage 1-3 shards or export decontaminated Stage 4 preference / GRPO datasets."
     )
-    parser.add_argument("--stage", default=None, choices=("stage1", "stage2", "stage3"))
+    parser.add_argument(
+        "--stage",
+        default=None,
+        choices=("stage1", "stage2", "stage3", "stage4", "grpo"),
+    )
     parser.add_argument("--tokenizer-dir", default=None, help="Saved Q&A tokenizer directory.")
-    parser.add_argument("--output-dir", required=True, help="Directory for output packed shards.")
+    parser.add_argument("--output-dir", required=True, help="Directory for output packed shards or JSONL.")
     parser.add_argument("--seq-len", type=int, default=2048)
     parser.add_argument("--vocab-size", type=int, default=None)
     parser.add_argument("--shard-prefix", default=None)
@@ -30,6 +34,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional document cap (defaults to 100,000 when --max-total-tokens is unset).",
     )
     parser.add_argument("--max-conversations", type=int, default=50_000)
+    parser.add_argument(
+        "--tool-mix-ratio",
+        type=float,
+        default=0.15,
+        help="Target Stage 3 interleaving ratio for 4-behavior tool/abstention trajectories.",
+    )
+    parser.add_argument(
+        "--max-grpo-prompts",
+        type=int,
+        default=80,
+        help="Number of verifiable disjoint prompts to emit for --stage grpo.",
+    )
+    parser.add_argument(
+        "--grpo-out",
+        default=None,
+        help="Optional output JSONL path for --stage grpo (defaults to <output-dir>/grpo_prompts.jsonl).",
+    )
+    parser.add_argument(
+        "--preference-out",
+        default=None,
+        help="Optional output JSONL path for --stage stage4 (defaults to <output-dir>/stage4_preferences.jsonl).",
+    )
     parser.add_argument(
         "--corpus-profile",
         default="smollm",
@@ -72,13 +98,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--decontaminate-eval",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Scrub 13-gram overlaps against --eval-benchmark on Stage 2 and Stage 3.",
+        help="Scrub 13-gram overlaps against --eval-benchmark on Stage 2, Stage 3, Stage 4, and GRPO.",
     )
     parser.add_argument(
         "--dedup-prompts",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Deduplicate normalized user prompts on Stage 3 SFT.",
+        help="Deduplicate normalized user prompts on Stage 3 SFT and Stage 4 preferences.",
     )
     parser.add_argument(
         "--eval-benchmark",
@@ -132,7 +158,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Pack small built-in seed data locally without downloading Hugging Face datasets.",
+        help="Pack/export small built-in seed data locally without downloading Hugging Face datasets.",
     )
     return parser.parse_args(argv)
 
@@ -151,17 +177,24 @@ def _load_tokenizer(tokenizer_dir: str | Path):
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    import json
+    import os
     from trainlm.qna.data_prep import (
         build_builtin_stage2_traces,
         build_builtin_stage3_trajectories,
+        build_grounded_tool_preference_pairs,
+        deduplicate_and_decontaminate_preferences,
         deduplicate_and_decontaminate_sft,
+        export_grpo_prompts_jsonl,
         format_stage2_conversation,
         load_jsonl_trajectories,
         load_pack_cursor,
         pack_stage1_texts_to_shards,
         pack_stage3_sft_trajectories,
         pull_and_decompress_shards,
+        save_pack_cursor,
         stream_smoltalk2_documents,
+        stream_smoltalk2_preferences,
         stream_smoltalk2_sft_trajectories,
         stream_stage1_25b_corpus,
         stream_stage1_corpus,
@@ -188,8 +221,60 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.stage:
         raise ValueError("--stage is required unless --pull-shards-repo is specified.")
+
+    if args.stage == "grpo":
+        target_path = (
+            Path(args.grpo_out).expanduser().resolve()
+            if args.grpo_out is not None
+            else Path(args.output_dir).expanduser().resolve() / "grpo_prompts.jsonl"
+        )
+        written = export_grpo_prompts_jsonl(
+            target_path,
+            max_prompts=4 if args.dry_run else int(args.max_grpo_prompts),
+            eval_path=args.eval_benchmark if args.decontaminate_eval else None,
+            seed=args.seed,
+        )
+        line_count = sum(1 for _ in written.open("r", encoding="utf-8"))
+        print(f"[qna-data:grpo] prompts={line_count} -> {written}", flush=True)
+        return 0
+
+    if args.stage == "stage4":
+        target_path = (
+            Path(args.preference_out).expanduser().resolve()
+            if args.preference_out is not None
+            else Path(args.output_dir).expanduser().resolve() / "stage4_preferences.jsonl"
+        )
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        pairs = build_grounded_tool_preference_pairs(
+            target_count=6 if args.dry_run else 40,
+            eval_path=args.eval_benchmark,
+            decontaminate=args.decontaminate_eval,
+            seed=args.seed,
+        )
+        if not args.dry_run:
+            pairs = pairs + list(
+                stream_smoltalk2_preferences(
+                    split=args.smoltalk2_split,
+                    max_examples=args.max_conversations,
+                    hf_token=args.hf_token,
+                )
+            )
+            pairs = deduplicate_and_decontaminate_preferences(
+                pairs,
+                eval_path=args.eval_benchmark,
+                decontaminate=args.decontaminate_eval,
+                deduplicate_prompts=args.dedup_prompts,
+            )
+        tmp = target_path.with_name(f".{target_path.name}.tmp.{os.getpid()}")
+        with tmp.open("w", encoding="utf-8") as handle:
+            for item in pairs:
+                handle.write(json.dumps(item) + "\n")
+        os.replace(tmp, target_path)
+        print(f"[qna-data:stage4] pairs={len(pairs)} -> {target_path}", flush=True)
+        return 0
+
     if not args.tokenizer_dir:
-        raise ValueError("--tokenizer-dir is required unless --pull-shards-repo is specified.")
+        raise ValueError("--tokenizer-dir is required unless --pull-shards-repo, --stage grpo, or --stage stage4 is specified.")
 
     if args.include_climb_mix and not args.allow_noncommercial:
         raise ValueError(
@@ -208,24 +293,59 @@ def main(argv: list[str] | None = None) -> int:
             else None
         )
     )
-    cursor = load_pack_cursor(cursor_path) if cursor_path is not None else {
-        "next_shard_index": 0,
-        "total_tokens": 0,
-        "total_documents": 0,
-        "seen_documents": 0,
-    }
+    cursor = (
+        load_pack_cursor(cursor_path)
+        if cursor_path is not None
+        else {
+            "next_shard_index": 0,
+            "total_tokens": 0,
+            "total_documents": 0,
+            "seen_documents": 0,
+            "raw_documents_consumed": 0,
+        }
+    )
     start_shard_idx = max(int(args.start_shard_idx), int(cursor["next_shard_index"]))
     skip_docs = int(cursor["seen_documents"])
+    raw_skip = int(cursor.get("raw_documents_consumed", 0))
     prev_tokens = int(cursor["total_tokens"])
+    if args.max_total_tokens is not None and prev_tokens >= int(args.max_total_tokens):
+        print(
+            f"[qna-data:{args.stage}] target tokens already met ({prev_tokens:,} >= {int(args.max_total_tokens):,}); nothing to pack.",
+            flush=True,
+        )
+        return 0
     remaining_tokens = (
-        max(1, int(args.max_total_tokens) - prev_tokens)
+        int(args.max_total_tokens) - prev_tokens
         if args.max_total_tokens is not None
         else None
     )
-    seen_tracker = {"seen": skip_docs}
+    progress = {
+        "latest_seen": skip_docs,
+        "latest_raw": raw_skip,
+        "committed_seen": skip_docs,
+        "committed_raw": raw_skip,
+    }
 
     def _on_seen(count: int) -> None:
-        seen_tracker["seen"] = count
+        progress["latest_seen"] = (
+            skip_docs + int(count) if raw_skip > 0 else int(count)
+        )
+
+    def _on_raw(count: int) -> None:
+        progress["latest_raw"] = int(count)
+
+    def _track_committed_progress(stream_iter):
+        it = iter(stream_iter)
+        while True:
+            progress["committed_seen"] = progress["latest_seen"]
+            progress["committed_raw"] = progress["latest_raw"]
+            try:
+                item = next(it)
+            except StopIteration:
+                progress["committed_seen"] = progress["latest_seen"]
+                progress["committed_raw"] = progress["latest_raw"]
+                return
+            yield item
 
     def _on_batch(manifest_paths, next_idx: int, batch_tokens: int, batch_docs: int) -> None:
         upload_and_prune_shard_batch(
@@ -239,7 +359,8 @@ def main(argv: list[str] | None = None) -> int:
             next_shard_index=next_idx,
             total_tokens=prev_tokens + batch_tokens,
             total_documents=int(cursor["total_documents"]) + batch_docs,
-            seen_documents=seen_tracker["seen"],
+            seen_documents=progress["committed_seen"],
+            raw_documents_consumed=progress["committed_raw"],
         )
 
     effective_max_docs = (
@@ -256,16 +377,20 @@ def main(argv: list[str] | None = None) -> int:
                 "Packed binary shards preserve EOS document boundaries via uint64 offsets.",
             ] * 16
         elif args.corpus_profile == "25b":
-            texts = stream_stage1_25b_corpus(
-                max_total_documents=effective_max_docs,
-                skip_documents=skip_docs,
-                include_starcoder=not args.no_starcoder,
-                include_climb_mix=args.include_climb_mix,
-                allow_noncommercial=args.allow_noncommercial,
-                seed=args.seed,
-                hf_token=args.hf_token,
-                enable_quality_filters=args.enable_quality_filters,
-                on_document_seen=_on_seen,
+            texts = _track_committed_progress(
+                stream_stage1_25b_corpus(
+                    max_total_documents=effective_max_docs,
+                    skip_documents=0 if raw_skip > 0 else skip_docs,
+                    raw_skip_documents=raw_skip,
+                    include_starcoder=not args.no_starcoder,
+                    include_climb_mix=args.include_climb_mix,
+                    allow_noncommercial=args.allow_noncommercial,
+                    seed=args.seed,
+                    hf_token=args.hf_token,
+                    enable_quality_filters=args.enable_quality_filters,
+                    on_document_seen=_on_seen,
+                    on_raw_document_consumed=_on_raw,
+                )
             )
         else:
             texts = stream_stage1_corpus(
@@ -287,22 +412,37 @@ def main(argv: list[str] | None = None) -> int:
             flush_every_shards=args.flush_every_shards,
             on_shard_batch=_on_batch if (args.flush_every_shards or args.hf_upload_repo) else None,
         )
+        if cursor_path is not None and not (args.flush_every_shards or args.hf_upload_repo):
+            save_pack_cursor(
+                cursor_path,
+                next_shard_index=summary.next_shard_index,
+                total_tokens=prev_tokens + summary.total_tokens,
+                total_documents=int(cursor["total_documents"]) + summary.total_documents,
+                seen_documents=progress["committed_seen"],
+                raw_documents_consumed=progress["committed_raw"],
+            )
     elif args.stage == "stage2":
         if args.dry_run:
             traces = build_builtin_stage2_traces() * 8
             docs = [format_stage2_conversation(t, include_eos=True) for t in traces]
         elif args.stage2_source == "4b_mix":
-            docs = stream_stage2_4b_corpus(
-                max_total_documents=effective_max_docs if args.max_docs_per_source is not None else args.max_conversations,
-                skip_documents=skip_docs,
-                include_starcoder=not args.no_starcoder,
-                smoltalk2_split=args.smoltalk2_split,
-                seed=args.seed,
-                hf_token=args.hf_token,
-                enable_quality_filters=args.enable_quality_filters,
-                decontaminate_eval=args.decontaminate_eval,
-                eval_path=args.eval_benchmark,
-                on_document_seen=_on_seen,
+            docs = _track_committed_progress(
+                stream_stage2_4b_corpus(
+                    max_total_documents=(
+                        effective_max_docs if args.max_docs_per_source is not None else args.max_conversations
+                    ),
+                    skip_documents=0 if raw_skip > 0 else skip_docs,
+                    raw_skip_documents=raw_skip,
+                    include_starcoder=not args.no_starcoder,
+                    smoltalk2_split=args.smoltalk2_split,
+                    seed=args.seed,
+                    hf_token=args.hf_token,
+                    enable_quality_filters=args.enable_quality_filters,
+                    decontaminate_eval=args.decontaminate_eval,
+                    eval_path=args.eval_benchmark,
+                    on_document_seen=_on_seen,
+                    on_raw_document_consumed=_on_raw,
+                )
             )
         elif args.stage2_source == "smoltalk2":
             docs = stream_smoltalk2_documents(
@@ -326,6 +466,15 @@ def main(argv: list[str] | None = None) -> int:
             flush_every_shards=args.flush_every_shards,
             on_shard_batch=_on_batch if (args.flush_every_shards or args.hf_upload_repo) else None,
         )
+        if cursor_path is not None and not (args.flush_every_shards or args.hf_upload_repo):
+            save_pack_cursor(
+                cursor_path,
+                next_shard_index=summary.next_shard_index,
+                total_tokens=prev_tokens + summary.total_tokens,
+                total_documents=int(cursor["total_documents"]) + summary.total_documents,
+                seen_documents=progress["committed_seen"],
+                raw_documents_consumed=progress["committed_raw"],
+            )
     else:
         if args.sft_jsonl is not None:
             trajectories = load_jsonl_trajectories(args.sft_jsonl)
@@ -333,6 +482,8 @@ def main(argv: list[str] | None = None) -> int:
             trajectories = stream_smoltalk2_sft_trajectories(
                 split=args.smoltalk2_split,
                 max_examples=args.max_conversations,
+                tool_mix_ratio=args.tool_mix_ratio,
+                eval_path=args.eval_benchmark,
                 hf_token=args.hf_token,
             )
         else:
