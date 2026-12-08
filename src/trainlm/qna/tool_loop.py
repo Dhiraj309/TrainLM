@@ -45,6 +45,9 @@ class ToolLoopTrace:
     tool_hops: int = 0
     generated_tokens: int = 0
     stopped_reason: str = "end_token"
+    prompt_token_ids: tuple[int, ...] = field(default_factory=tuple)
+    response_token_ids: tuple[int, ...] = field(default_factory=tuple)
+    response_loss_mask: tuple[int, ...] = field(default_factory=tuple)
 
 
 def _encode_special_or_text(tokenizer: Any, text: str) -> list[int]:
@@ -196,6 +199,7 @@ class ToolLoopRunner:
             )
 
         generated_ids: list[int] = []
+        generated_mask: list[int] = []
         events: list[ToolCallEvent] = []
         tool_hops = 0
         stopped_reason = "max_new_tokens"
@@ -227,6 +231,7 @@ class ToolLoopRunner:
                         break
                     next_id = _select_next_token(logits, temperature=self.temperature)
                     generated_ids.append(next_id)
+                    generated_mask.append(1)
 
                     if end_id is not None and next_id == end_id:
                         stopped_reason = "end_token"
@@ -291,6 +296,7 @@ class ToolLoopRunner:
                             stopped_reason = "max_cache_len"
                             break
                         generated_ids.extend(inj_ids)
+                        generated_mask.extend([0] * len(inj_ids))
                         logits = _forward_tokens(inj_ids)
         finally:
             if was_training and hasattr(self.model, "train"):
@@ -306,6 +312,9 @@ class ToolLoopRunner:
             tool_hops=tool_hops,
             generated_tokens=len(generated_ids),
             stopped_reason=stopped_reason,
+            prompt_token_ids=tuple(prompt_ids),
+            response_token_ids=tuple(generated_ids),
+            response_loss_mask=tuple(generated_mask),
         )
 
 
