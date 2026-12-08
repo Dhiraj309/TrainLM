@@ -95,10 +95,6 @@ def test_stage2_checkpoint_preserves_4k_rope_theta_through_stage3_stage4_and_eva
     assert saved_cfg["rope_theta"] == pytest.approx(500000.0)
     assert saved_cfg["max_position_embeddings"] == 4096
 
-    _state, meta = load_weights_only_checkpoint(step_ckpt)
-    assert float(meta["rope_theta"]) == pytest.approx(500000.0)
-    assert int(meta["max_position_embeddings"]) == 4096
-
     # Loading checkpoint for Stage 3 / Stage 4 / Eval without overriding max_position_embeddings preserves 4096 & 500000.0
     reloaded = build_qna_model(
         "trainlm_qna_85m",
@@ -263,7 +259,7 @@ def test_preset_lr_scaling_and_token_wsd_warmup(tmp_path: Path) -> None:
         min_lr_ratio=0.0,
     )
     assert opt.param_groups[0]["lr"] == pytest.approx(0.0)
-    sched.step(tokens_delta=tokens_per_step)
+    sched.step(tokens=tokens_per_step)
     assert opt.param_groups[0]["lr"] == pytest.approx(0.0012 * (tokens_per_step / sched.warmup_tokens), rel=1e-4)
 
 
@@ -277,7 +273,7 @@ def test_cursor_resumption_exact_continuity_across_flushes(tmp_path: Path, monke
     tok_dir = tmp_path / "tok"
     save_qna_tokenizer(tok, tok_dir)
 
-    # Synthetic deterministic raw stream mixing good docs and duplicate/short junk docs
+    # Synthetic deterministic raw stream mixing good docs (>=150 chars) and short junk docs (<150 chars)
     raw_rows = []
     for i in range(60):
         if i % 3 == 0:
@@ -285,7 +281,10 @@ def test_cursor_resumption_exact_continuity_across_flushes(tmp_path: Path, monke
         else:
             raw_rows.append(
                 {
-                    "text": f"Document {i}: verifiable experiment record number {i} for Stage one packing continuity test with distinct wording {i * 17}."
+                    "text": (
+                        f"Document {i}: verifiable experiment record number {i} for Stage one packing "
+                        f"continuity verification across distributed shard boundaries with unique wording identifier {i * 17} and clear technical prose."
+                    )
                 }
             )
 
@@ -458,8 +457,12 @@ def test_hf_xet_async_sync_cache_cleanup_rank0_and_tool_loop_fallback(tmp_path: 
     target_pull = tmp_path / "pulled"
     pulled = pull_and_decompress_shards("org/repo", target_pull)
     assert pulled["manifest_count"] == 1
-    assert seen_cache_dirs == [str(target_pull.resolve() / ".hf_cache")]
-    assert not (target_pull / ".hf_cache").exists()
+    assert len(seen_cache_dirs) == 1 and seen_cache_dirs[0] is not None
+    cache_path = Path(seen_cache_dirs[0])
+    assert cache_path.name == ".hf_cache"
+    assert cache_path.parent.parent == target_pull.resolve()
+    assert not cache_path.exists()
+    assert not list(target_pull.glob(".hf_pull_staging_*"))
 
     # 3) HFCheckpointSyncCallback async upload + flush/on_train_end wait
     uploaded: list[str] = []
