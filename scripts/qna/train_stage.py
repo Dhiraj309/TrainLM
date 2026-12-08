@@ -25,6 +25,7 @@ from trainlm.qna.presets import (
     QNA_ARCH_PRESETS,
     build_qna_model,
     resolve_preset_vocab_size,
+    resolve_stage_preset_learning_rate,
 )
 
 DEFAULT_STAGE_CONFIGS: dict[str, Path] = {
@@ -155,6 +156,9 @@ def build_stage_training_arguments(
     *,
     output_dir: str | Path,
     accel_kind: str,
+    stage: str | None = None,
+    arch_preset: str | None = None,
+    use_preset_lr_default: bool = False,
     no_compile: bool = False,
     max_steps_override: int | None = None,
     max_tokens_override: int | None = None,
@@ -225,6 +229,16 @@ def build_stage_training_arguments(
         if bf16_override is not None
         else (bool(cfg.get("bf16", True)) and accel_kind in {"tpu", "cuda"})
     )
+    preset_lr = (
+        resolve_stage_preset_learning_rate(arch_preset, stage)
+        if use_preset_lr_default and arch_preset is not None and stage is not None
+        else None
+    )
+    resolved_lr = float(
+        learning_rate_override
+        if learning_rate_override is not None
+        else (preset_lr if preset_lr is not None else cfg.get("learning_rate", 3e-4))
+    )
 
     return TrainLMTrainingArguments(
         output_dir=str(output_dir),
@@ -244,11 +258,7 @@ def build_stage_training_arguments(
         max_tokens=resolved_max_tokens,
         num_train_epochs=resolved_epochs,
         optim=str(optim_override or cfg.get("optim", "muon")),
-        learning_rate=float(
-            learning_rate_override
-            if learning_rate_override is not None
-            else cfg.get("learning_rate", 3e-4)
-        ),
+        learning_rate=resolved_lr,
         weight_decay=float(cfg.get("weight_decay", 0.1)),
         max_grad_norm=float(cfg.get("max_grad_norm", 1.0)),
         lr_scheduler_type=str(cfg.get("lr_scheduler_type", "wso")),
@@ -407,14 +417,41 @@ def main(argv: list[str] | None = None) -> int:
             hf_token=args.hf_token,
         )
 
+    model_max_pos: int | None
+    if args.max_seq_len is not None:
+        model_max_pos = int(args.max_seq_len)
+    elif args.init_checkpoint is not None and args.stage == "stage3":
+        model_max_pos = None
+    else:
+        model_max_pos = seq_len
+
+    model = build_qna_model(
+        arch_preset,
+        init_checkpoint=args.init_checkpoint,
+        vocab_size=vocab_size,
+        max_position_embeddings=model_max_pos,
+        rope_theta=rope_theta,
+        pack_doc_boundary_mask=pack_doc_boundary,
+        use_attn_output_gate=args.use_attn_output_gate,
+        use_pallas_recurrent_norm=(not args.no_pallas_recurrent_norm) and accel_kind == "tpu",
+    )
+    effective_seq_len = (
+        int(args.max_seq_len)
+        if args.max_seq_len is not None
+        else int(getattr(model.config, "max_position_embeddings", seq_len))
+    )
+
     t_args = build_stage_training_arguments(
         cfg,
         output_dir=output_dir,
         accel_kind=accel_kind,
+        stage=args.stage,
+        arch_preset=arch_preset,
+        use_preset_lr_default=(args.config is None),
         no_compile=args.no_compile,
         max_steps_override=args.max_steps,
         max_tokens_override=args.max_tokens,
-        seq_len_override=seq_len,
+        seq_len_override=effective_seq_len,
         distributed_strategy_override=args.distributed_strategy,
         batch_size_override=args.per_device_train_batch_size,
         grad_accum_override=args.gradient_accumulation_steps,
@@ -428,16 +465,6 @@ def main(argv: list[str] | None = None) -> int:
         pack_doc_boundary_override=args.pack_doc_boundary_mask,
         bf16_override=args.bf16,
     )
-    model = build_qna_model(
-        arch_preset,
-        init_checkpoint=args.init_checkpoint,
-        vocab_size=vocab_size,
-        max_position_embeddings=seq_len,
-        rope_theta=rope_theta,
-        pack_doc_boundary_mask=pack_doc_boundary,
-        use_attn_output_gate=args.use_attn_output_gate,
-        use_pallas_recurrent_norm=(not args.no_pallas_recurrent_norm) and accel_kind == "tpu",
-    )
     tokenizer = None
     if args.tokenizer_dir is not None:
         from transformers import AutoTokenizer
@@ -446,7 +473,7 @@ def main(argv: list[str] | None = None) -> int:
 
     train_dataset = PackedBinDataset.from_directory(
         args.data_dir,
-        sequence_length=seq_len,
+        sequence_length=effective_seq_len,
     )
 
     trainer_holder: dict[str, Any] = {}
@@ -463,6 +490,7 @@ def main(argv: list[str] | None = None) -> int:
                 hf_prefix=args.hf_checkpoint_prefix,
                 private=args.hf_private,
                 hf_token=args.hf_token,
+                async_upload=True,
                 flush_fn=lambda: (
                     trainer_holder["trainer"].engine.flush_checkpoints()
                     if trainer_holder.get("trainer") is not None
@@ -511,30 +539,38 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 1
 
-    final_dir = atomic_save_model_snapshot(
-        trainer.model, tokenizer, out_root / "final_model"
-    )
-    if args.hf_checkpoint_repo is not None and rank_zero:
-        prefix = args.hf_checkpoint_prefix.strip("/") if args.hf_checkpoint_prefix else ""
-        upload_checkpoint_directory(
-            final_dir,
-            hf_repo=args.hf_checkpoint_repo,
-            path_in_repo=f"{prefix}/final_model" if prefix else "final_model",
-            private=args.hf_private,
-            hf_token=args.hf_token,
-            commit_message=f"Upload final_model at step {state.step}",
-        )
+    final_dir = out_root / "final_model"
+    runtime = getattr(trainer, "runtime", None)
+    is_dist = bool(getattr(runtime, "is_distributed", False))
+    barrier = getattr(runtime, "barrier", None)
+    if is_dist and callable(barrier):
+        barrier("before-final-model")
     if rank_zero:
+        final_dir = atomic_save_model_snapshot(
+            trainer.model, tokenizer, final_dir
+        )
+        if args.hf_checkpoint_repo is not None:
+            prefix = args.hf_checkpoint_prefix.strip("/") if args.hf_checkpoint_prefix else ""
+            upload_checkpoint_directory(
+                final_dir,
+                hf_repo=args.hf_checkpoint_repo,
+                path_in_repo=f"{prefix}/final_model" if prefix else "final_model",
+                private=args.hf_private,
+                hf_token=args.hf_token,
+                commit_message=f"Upload final_model at step {state.step}",
+            )
         send_notify_webhook(
             args.notify_url,
             title=f"TrainLM {args.stage} COMPLETED ({arch_preset})",
             message=f"step={state.step} loss={state.loss} -> {final_dir}",
             tags="white_check_mark",
         )
-    print(
-        f"[qna-train:{args.stage}] arch={arch_preset} step={state.step} loss={state.loss} -> {final_dir}",
-        flush=True,
-    )
+        print(
+            f"[qna-train:{args.stage}] arch={arch_preset} step={state.step} loss={state.loss} -> {final_dir}",
+            flush=True,
+        )
+    if is_dist and callable(barrier):
+        barrier("after-final-model")
     return 0
 
 
