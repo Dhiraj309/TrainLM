@@ -113,7 +113,7 @@ def test_stage2_smoltalk2_mid_filters_think_and_caps_length_and_preserves_2k_4k_
     oversized_row = {
         "messages": [
             {"role": "user", "content": "Write a huge essay."},
-            {"role": "assistant", "content": "word " * 220},
+            {"role": "assistant", "content": "word " * 350},
         ]
     }
 
@@ -135,7 +135,7 @@ def test_stage2_smoltalk2_mid_filters_think_and_caps_length_and_preserves_2k_4k_
             split_group="Mid",
             max_examples=10,
             max_chars=5_000,
-            max_tokens=45,
+            max_tokens=150,
             tokenizer=tok,
             include_think=False,
             include_multilingual=False,
@@ -210,7 +210,7 @@ def test_stage2_smoltalk2_mid_filters_think_and_caps_length_and_preserves_2k_4k_
             code_source="swallow_code_v2",
             include_long_english_docs=True,
             smoltalk2_max_chars=5_000,
-            smoltalk2_max_tokens=80,
+            smoltalk2_max_tokens=150,
             tokenizer=tok,
             loader_fn=_fake_mix_loader,
         )
@@ -303,7 +303,7 @@ def test_stage3_smoltalk2_sft_english_allowlist_and_skip_oversized_no_truncate(t
     assert summary.total_documents == 3
     assert summary.has_sidecars is True
     ds = PackedBinDataset.from_directory(out_dir, sequence_length=32)
-    sample = ds[0]
+    sample = next(iter(ds))
     decoded = tok.decode(sample["input_ids"].tolist(), skip_special_tokens=False)
     assert decoded.rstrip().endswith(END_TOKEN) or END_TOKEN in decoded
     assert USER_TOKEN in decoded and ASSISTANT_TOKEN in decoded
@@ -376,7 +376,7 @@ def test_dataclean_custom_dataset_interoperability_and_cli(tmp_path: Path) -> No
         )
         == 0
     )
-    assert len(PackedBinDataset.from_directory(s1_out, sequence_length=64)) > 0
+    assert len(list(PackedBinDataset.from_directory(s1_out, sequence_length=64))) > 0
 
     # 2. Stage 2 custom JSONL: filters eval leak + <think> and respects --smoltalk2-max-chars.
     eval_items = json.loads(Path(DEFAULT_EVAL_BENCHMARK_PATH).read_text(encoding="utf-8"))["items"]
@@ -448,8 +448,9 @@ def test_dataclean_custom_dataset_interoperability_and_cli(tmp_path: Path) -> No
     )
     s3_ds = PackedBinDataset.from_directory(s3_out, sequence_length=32)
     assert s3_ds.has_supervision_sidecars is True
-    assert len(s3_ds) >= 1
-    assert "loss_mask" in s3_ds[0]
+    s3_samples = list(s3_ds)
+    assert len(s3_samples) >= 1
+    assert "loss_mask" in s3_samples[0]
 
     # 4. Stage 4 custom preferences (JSONL + repo::config loader).
     s4_in = tmp_path / "dataclean_pref.jsonl"

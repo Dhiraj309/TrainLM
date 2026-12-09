@@ -521,11 +521,13 @@ def main(argv: list[str] | None = None) -> int:
         if cursor_path is not None and not (args.flush_every_shards or args.hf_upload_repo):
             save_pack_cursor(
                 cursor_path,
-                next_shard_index=summary.next_shard_index,
-                total_tokens=prev_tokens + summary.total_tokens,
-                total_documents=int(cursor["total_documents"]) + summary.total_documents,
-                seen_documents=progress["committed_seen"],
-                raw_documents_consumed=progress["committed_raw"],
+                {
+                    "next_shard_index": summary.next_shard_index,
+                    "total_tokens": prev_tokens + summary.total_tokens,
+                    "total_documents": int(cursor["total_documents"]) + summary.total_documents,
+                    "seen_documents": progress["committed_seen"],
+                    "raw_documents_consumed": progress["committed_raw"],
+                },
             )
     elif args.stage == "stage2":
         if args.dry_run:
@@ -615,11 +617,13 @@ def main(argv: list[str] | None = None) -> int:
         if cursor_path is not None and not (args.flush_every_shards or args.hf_upload_repo):
             save_pack_cursor(
                 cursor_path,
-                next_shard_index=summary.next_shard_index,
-                total_tokens=prev_tokens + summary.total_tokens,
-                total_documents=int(cursor["total_documents"]) + summary.total_documents,
-                seen_documents=progress["committed_seen"],
-                raw_documents_consumed=progress["committed_raw"],
+                {
+                    "next_shard_index": summary.next_shard_index,
+                    "total_tokens": prev_tokens + summary.total_tokens,
+                    "total_documents": int(cursor["total_documents"]) + summary.total_documents,
+                    "seen_documents": progress["committed_seen"],
+                    "raw_documents_consumed": progress["committed_raw"],
+                },
             )
     else:
         if args.sft_jsonl is not None:

@@ -1454,12 +1454,18 @@ def load_pack_cursor(cursor_path: str | Path) -> dict[str, int]:
     }
 
 
-def save_pack_cursor(cursor_path: str | Path, payload: Mapping[str, Any]) -> Path:
+def save_pack_cursor(
+    cursor_path: str | Path,
+    payload: Mapping[str, Any] | None = None,
+    **kwargs: Any,
+) -> Path:
     """Atomically write resumable shard-packing cursor metadata."""
+    merged = dict(payload or {})
+    merged.update(kwargs)
     target = Path(cursor_path).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(dict(payload), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, target)
     return target
 
