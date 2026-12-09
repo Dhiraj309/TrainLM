@@ -2260,7 +2260,18 @@ def _enable_scratch_gradient_checkpointing(model: Any) -> None:
     if has_use_cache:
         model_config.use_cache = False
     try:
-        enable()
+        import inspect
+
+        try:
+            params = inspect.signature(enable).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "gradient_checkpointing_kwargs" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        else:
+            enable()
     except Exception:
         if has_use_cache:
             model_config.use_cache = original_use_cache

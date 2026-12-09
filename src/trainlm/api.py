@@ -991,13 +991,24 @@ class TrainLMTrainingArguments:
 
 
 def _enable_model_gradient_checkpointing(model: nn.Module) -> None:
+    import inspect
+
     enable = getattr(model, "gradient_checkpointing_enable", None)
     if not callable(enable):
         raise ValueError("The selected model does not support gradient checkpointing.")
     config = getattr(model, "config", None)
     if config is not None and hasattr(config, "use_cache"):
         config.use_cache = False
-    enable()
+    try:
+        params = inspect.signature(enable).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "gradient_checkpointing_kwargs" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    else:
+        enable()
 
 
 class _MetricsReporterCallback(TrainerCallback):

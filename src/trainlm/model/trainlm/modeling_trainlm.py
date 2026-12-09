@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import functools
 import math
 from typing import Any, Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint
 from transformers import GenerationMixin, PreTrainedModel
 from transformers.modeling_outputs import (
     BaseModelOutputWithPast,
@@ -108,18 +110,53 @@ class TrainLMPreTrainedModel(PreTrainedModel):
 
     def _set_gradient_checkpointing(
         self,
-        module: nn.Module,
+        module: nn.Module | bool | None = None,
         enable: bool = False,
+        *,
+        gradient_checkpointing_func: Any = None,
+        every_n_layers: int | None = None,
+        **kwargs: Any,
     ) -> None:
         """
-        Enable/disable gradient checkpointing.
-
-        Actual modules supporting checkpointing will be introduced
-        in later milestones.
+        Enable/disable gradient checkpointing across transformers 4.x and 5.x.
         """
+        del kwargs
+        if isinstance(module, nn.Module):
+            is_enabled = bool(enable)
+            if hasattr(module, "gradient_checkpointing"):
+                module.gradient_checkpointing = is_enabled
+            if gradient_checkpointing_func is not None:
+                module._gradient_checkpointing_func = gradient_checkpointing_func
+            return
 
-        if hasattr(module, "gradient_checkpointing"):
-            module.gradient_checkpointing = enable
+        is_enabled = bool(module) if isinstance(module, bool) else bool(enable)
+        ckpt_func = (
+            gradient_checkpointing_func
+            if gradient_checkpointing_func is not None
+            else functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=False)
+        )
+        stride = int(every_n_layers) if every_n_layers is not None else None
+        if stride is not None and stride < 1:
+            raise ValueError(f"every_n_layers must be >= 1, got {every_n_layers!r}.")
+
+        for mod in self.modules():
+            if hasattr(mod, "gradient_checkpointing"):
+                mod.gradient_checkpointing = is_enabled
+            if hasattr(mod, "layers") or hasattr(mod, "prelude_layers"):
+                mod._gradient_checkpointing_func = ckpt_func
+
+        if stride is not None:
+            for mod in self.modules():
+                layers = getattr(mod, "layers", None)
+                if isinstance(layers, nn.ModuleList):
+                    for idx, layer in enumerate(layers):
+                        layer.gradient_checkpointing = bool(is_enabled and (idx % stride == 0))
+        else:
+            for mod in self.modules():
+                layers = getattr(mod, "layers", None)
+                if isinstance(layers, nn.ModuleList):
+                    for layer in layers:
+                        layer.gradient_checkpointing = is_enabled
 
     def get_input_embeddings(self) -> Optional[nn.Module]:
         """
@@ -360,9 +397,46 @@ class TrainLMModel(TrainLMPreTrainedModel):
         use_v_res = bool(getattr(self.config, "use_value_residual", False))
         v_anchor: torch.Tensor | None = None
 
+        ckpt_fn = getattr(self, "_gradient_checkpointing_func", None) or functools.partial(
+            torch.utils.checkpoint.checkpoint,
+            use_reentrant=False,
+        )
+        grad_enabled = self.training and torch.is_grad_enabled() and not active_use_cache
+
         for layer_idx, layer in enumerate(self.layers):
             capture_v = use_v_res and v_anchor is None and layer_idx == 0
-            if (
+            layer_ckpt = bool(
+                grad_enabled and getattr(layer, "gradient_checkpointing", self.gradient_checkpointing)
+            )
+            if layer_ckpt:
+                if (
+                    segment_ids is not None
+                    or v_anchor is not None
+                    or capture_v
+                    or gpu_doc_mask is not None
+                ):
+                    layer_out = ckpt_fn(
+                        layer.__call__,
+                        hidden_states,
+                        position_ids,
+                        attention_mask,
+                        segment_ids,
+                        v_anchor,
+                        capture_v,
+                        gpu_doc_mask,
+                    )
+                else:
+                    layer_out = ckpt_fn(
+                        layer.__call__,
+                        hidden_states,
+                        position_ids,
+                        attention_mask,
+                    )
+                if capture_v:
+                    hidden_states, v_anchor = layer_out
+                else:
+                    hidden_states = layer_out
+            elif (
                 active_use_cache
                 or segment_ids is not None
                 or v_anchor is not None
