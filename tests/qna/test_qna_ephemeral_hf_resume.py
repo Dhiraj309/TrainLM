@@ -30,7 +30,7 @@ def _tiny_tok(tmp_path: Path):
     ] * 16
     return build_qna_bpe_tokenizer(
         corpus,
-        vocab_size=256,
+        vocab_size=512,
         min_frequency=1,
         output_dir=tmp_path / "tok",
     )
@@ -172,7 +172,6 @@ def test_train_stage_cold_vm_auto_resume_fresh_and_remote(tmp_path: Path, monkey
         data_dir,
         shard_id="stage1_00000",
         vocab_size=len(tok),
-        token_dtype="uint16",
     )
 
     # 1) Cold VM with --resume-from-checkpoint auto and empty local+remote starts fresh at step 0 -> 2.
@@ -312,17 +311,57 @@ def test_train_stage_cold_vm_auto_resume_fresh_and_remote(tmp_path: Path, monkey
 
 
 def test_pull_assets_excludes_state_dir_and_loads_uint16_explicit_v1(tmp_path: Path) -> None:
+    from array import array
+    import hashlib
+    import sys
+
     from scripts.qna import pull_assets
+    from trainlm.data.manifest import DocumentIndex, PackedBinaryShardManifest
 
     src_dir = tmp_path / "src_stage1"
     src_dir.mkdir(parents=True)
-    write_packed_binary_shard(
-        [[10, 11, 12, 13, 14, 15, 16, 17] * 4] * 2,
-        src_dir,
+
+    docs = [[10, 11, 12, 13, 14, 15, 16, 17] * 4] * 2
+    flat_tokens = [tok for doc in docs for tok in doc]
+    tok_arr = array("H", flat_tokens)
+    if sys.byteorder != "little":
+        tok_arr.byteswap()
+    tok_bytes = tok_arr.tobytes()
+
+    offsets_arr = array("Q", [0, len(docs[0]), len(flat_tokens)])
+    if sys.byteorder != "little":
+        offsets_arr.byteswap()
+    offsets_bytes = offsets_arr.tobytes()
+
+    data_path = src_dir / "stage1_00000.bin"
+    offsets_path = src_dir / "stage1_00000.documents.u64"
+    data_path.write_bytes(tok_bytes)
+    offsets_path.write_bytes(offsets_bytes)
+
+    manifest = PackedBinaryShardManifest(
+        schema_version=1,
         shard_id="stage1_00000",
-        vocab_size=32768,
+        data_path=data_path.name,
+        compatibility_profile="explicit_v1",
+        header_bytes=0,
         token_dtype="uint16",
+        byte_order="little",
+        token_count=len(flat_tokens),
+        token_id_min=min(flat_tokens),
+        token_id_max=max(flat_tokens),
+        vocab_size=32768,
+        file_size_bytes=len(tok_bytes),
+        sha256=hashlib.sha256(tok_bytes).hexdigest(),
+        documents=DocumentIndex(
+            storage="uint64_offsets",
+            document_count=len(docs),
+            path=offsets_path.name,
+            sha256=hashlib.sha256(offsets_bytes).hexdigest(),
+            size_bytes=len(offsets_bytes),
+        ),
     )
+    (src_dir / "stage1_00000.manifest.json").write_text(manifest.to_json() + "\n", encoding="utf-8")
+
     state_dir = src_dir / "_state"
     state_dir.mkdir()
     (state_dir / "cursor.json").write_text('{"row": 123}', encoding="utf-8")
