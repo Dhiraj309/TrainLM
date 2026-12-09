@@ -423,7 +423,21 @@ def prepare_qna_model_for_device(
         if getattr(cfg, "tie_word_embeddings", False) and hasattr(model, "tie_weights"):
             model.tie_weights()
         if gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
-            model.gradient_checkpointing_enable()
+            import inspect
+
+            if cfg is not None and hasattr(cfg, "use_cache"):
+                cfg.use_cache = False
+            enable_fn = model.gradient_checkpointing_enable
+            try:
+                params = inspect.signature(enable_fn).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "gradient_checkpointing_kwargs" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                enable_fn(gradient_checkpointing_kwargs={"use_reentrant": False})
+            else:
+                enable_fn()
     return model, target_device, target_dtype
 
 

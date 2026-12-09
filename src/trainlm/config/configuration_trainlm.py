@@ -72,6 +72,7 @@ class TrainLMConfig(PretrainedConfig):
         deep_init_scale: bool = False,
         mtp_num_heads: int = 0,
         mtp_loss_weight: float = 0.2,
+        use_cache: bool = True,
         **kwargs,
     ) -> None:
         super().__init__(
@@ -81,6 +82,7 @@ class TrainLMConfig(PretrainedConfig):
             tie_word_embeddings=tie_word_embeddings,
             **kwargs,
         )
+        self.use_cache = bool(use_cache)
 
         #
         # Vocabulary
