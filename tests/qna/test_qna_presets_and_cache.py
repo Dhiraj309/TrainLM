@@ -365,3 +365,46 @@ def test_trainlm_gradient_checkpointing_transformers_v5_and_backward() -> None:
     _ = functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=False)
 
 
+def test_flex_attention_compile_dispatch_and_sm_fallback(monkeypatch) -> None:
+    import trainlm.model.trainlm.attention as attn_mod
+
+    assert attn_mod._supports_fused_flex_attention(torch.device("cpu")) is False
+
+    # Simulate CUDA SM 7.5 (Turing T4) vs SM 8.9 (Ada L4/L40S).
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(attn_mod.torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (7, 5))
+    assert attn_mod._supports_fused_flex_attention(torch.device("cuda", 0)) is False
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (8, 9))
+    assert attn_mod._supports_fused_flex_attention(torch.device("cuda", 0)) is True
+
+    # Reset cached compiled flex function and test torch.compile dispatch on SM 8.9.
+    compile_calls: list[dict] = []
+    sentinel_raw = lambda q, k, v, **kw: q  # noqa: E731
+    sentinel_compiled = lambda q, k, v, **kw: q + 1  # noqa: E731
+
+    def _fake_compile(fn, **kwargs):
+        compile_calls.append({"fn": fn, "kwargs": kwargs})
+        return sentinel_compiled
+
+    monkeypatch.setattr(attn_mod, "_FLEX_ATTENTION_FN", sentinel_raw)
+    monkeypatch.setattr(attn_mod, "_COMPILED_FLEX_ATTENTION_FN", None)
+    monkeypatch.setattr(attn_mod, "_is_torch_compiling", lambda: False)
+    monkeypatch.setattr(torch, "compile", _fake_compile)
+
+    resolved_eager = attn_mod._resolve_compiled_flex_attention(sentinel_raw, device=torch.device("cuda", 0))
+    assert resolved_eager is sentinel_compiled
+    assert len(compile_calls) == 1
+    assert compile_calls[0]["kwargs"].get("dynamic") is False
+
+    # Second call reuses cached compiled wrapper.
+    assert attn_mod._resolve_compiled_flex_attention(sentinel_raw, device=torch.device("cuda", 0)) is sentinel_compiled
+    assert len(compile_calls) == 1
+
+    # Inside outer torch.compile, return raw flex_fn directly.
+    monkeypatch.setattr(attn_mod, "_is_torch_compiling", lambda: True)
+    assert attn_mod._resolve_compiled_flex_attention(sentinel_raw, device=torch.device("cuda", 0)) is sentinel_raw
+
+
+
