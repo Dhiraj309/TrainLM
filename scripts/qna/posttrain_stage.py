@@ -51,7 +51,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--teacher-arch-preset", default=None, choices=QNA_ARCH_PRESETS)
     parser.add_argument("--teacher-offload-cpu", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--tokenizer-dir", default=None)
-    parser.add_argument("--preference-jsonl", default=None)
+    parser.add_argument(
+        "--preference-jsonl",
+        default=None,
+        help="Optional preference JSONL, Parquet file/dir, or HF dataset repo (optionally repo::config).",
+    )
+    parser.add_argument("--custom-config", default=None, help="Optional dataset config for --preference-jsonl.")
+    parser.add_argument("--custom-split", default="train", help="Dataset split for --preference-jsonl HF/Parquet.")
     parser.add_argument("--use-smoltalk2-preference", action="store_true")
     parser.add_argument("--max-examples", type=int, default=10_000)
     parser.add_argument(
@@ -120,6 +126,7 @@ def main(argv: list[str] | None = None) -> int:
         build_disjoint_grpo_prompts,
         build_grounded_tool_preference_pairs,
         deduplicate_and_decontaminate_preferences,
+        load_custom_preference_pairs,
         load_grpo_prompts_jsonl,
         stream_smoltalk2_preferences,
     )
@@ -346,7 +353,17 @@ def main(argv: list[str] | None = None) -> int:
                 use_pallas_recurrent_norm=False,
             )
         if args.preference_jsonl is not None:
-            pairs = load_preference_jsonl(args.preference_jsonl)
+            pref_path = Path(args.preference_jsonl).expanduser()
+            if pref_path.exists() and pref_path.is_file() and pref_path.suffix.lower() == ".jsonl":
+                pairs = load_preference_jsonl(pref_path)
+            else:
+                pairs = load_custom_preference_pairs(
+                    args.preference_jsonl,
+                    config_name=args.custom_config,
+                    split=args.custom_split,
+                    max_examples=int(args.max_examples),
+                    hf_token=args.hf_token,
+                )
         elif args.use_smoltalk2_preference:
             grounded_pairs = build_grounded_tool_preference_pairs(
                 target_count=40,
