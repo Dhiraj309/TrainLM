@@ -1,4 +1,4 @@
-"""Build or extend a compact Q&A BPE tokenizer with reserved single-ID tool tokens."""
+"""[DEPRECATED / LEGACY: active data prep moved to Dhiraj309/DataClean] Build or extend a compact Q&A BPE tokenizer with reserved single-ID tool tokens (retained for --dry-run smoke tests)."""
 
 from __future__ import annotations
 
@@ -25,7 +25,10 @@ def _builtin_seed_texts() -> list[str]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build a 16k (8k-32k configurable) BPE tokenizer with reserved Q&A tool tokens."
+        description=(
+            "[DEPRECATED / LEGACY: active data prep moved to Dhiraj309/DataClean] "
+            "Build a 16k (8k-32k configurable) BPE tokenizer with reserved Q&A tool tokens."
+        )
     )
     parser.add_argument("--output-dir", required=True, help="Output directory for tokenizer files.")
     parser.add_argument(

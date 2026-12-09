@@ -1,4 +1,4 @@
-"""Stage 1-3 streaming dataset preparation and TokenSidecar SFT packing for Q&A."""
+"""[DEPRECATED / LEGACY: active raw data prep moved to Dhiraj309/DataClean] Stage 1-3 dataset utilities, shard pulling, SFT sidecar encoding, and Stage 4/GRPO loaders."""
 
 from __future__ import annotations
 
