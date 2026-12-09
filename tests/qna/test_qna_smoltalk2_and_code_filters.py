@@ -170,14 +170,14 @@ def test_stage2_smoltalk2_mid_filters_think_and_caps_length_and_preserves_2k_4k_
     assert FINEPDFS_DCLM_FINEWEB_REPO in repos
 
     long_2k_4k_text = " ".join(
-        f"Section {i} examines transformer layer normalization index {i * 7}, attention head routing {i % 13}, and memory bandwidth across packed sequences."
-        for i in range(90)
+        f"Chapter {i}: metric alpha_{i * 11} balances gradient norm beta_{i * 17} and schedule step gamma_{i * 23}."
+        for i in range(110)
     )
     too_short_long_slot = "Too short for 2K-4K slot."
 
     def _fake_mix_loader(repo_id: str, name: str | None = None, data_dir: str | None = None, **_kwargs):
         if repo_id == FINEPDFS_DCLM_FINEWEB_REPO:
-            return [{"text": too_short_long_slot}, {"text": long_2k_4k_text}]
+            return [{"text": too_short_long_slot}] + [{"text": long_2k_4k_text} for _ in range(4)]
         if repo_id == SWALLOW_MATH_V2_REPO:
             return [
                 {
@@ -186,14 +186,14 @@ def test_stage2_smoltalk2_mid_filters_think_and_caps_length_and_preserves_2k_4k_
                         "possesses a unique global minimizer under Euclidean L2 regularization constraints."
                     )
                 }
-            ]
+            ] * 4
         if repo_id == SWALLOW_CODE_V2_REPO:
             return [
                 {"code": "def broken(x:\n  return x\n" + ("# unique_comment " + "".join(f"w{k} " for k in range(30)))},
                 {"code": "def square(x: int) -> int:\n    return x * x\nprint(square(12), 'long enough valid python sample for quality checks')"},
-            ]
+            ] * 3
         if repo_id == SMOLTALK2_REPO:
-            return [short_clean, think_row]
+            return [short_clean, think_row] * 3
         return [
             {
                 "text": (
@@ -201,11 +201,11 @@ def test_stage2_smoltalk2_mid_filters_think_and_caps_length_and_preserves_2k_4k_
                     "linear projections, keeping attention entropy well behaved during pretraining."
                 )
             }
-        ]
+        ] * 4
 
     mix_docs = list(
         stream_stage2_4b_corpus(
-            max_total_documents=6,
+            max_total_documents=20,
             math_source="swallow_math_v2",
             code_source="swallow_code_v2",
             include_long_english_docs=True,
