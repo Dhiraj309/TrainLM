@@ -83,6 +83,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dedup-prompts", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--hf-token", default=None)
     parser.add_argument("--output-dir", default=None)
+    parser.add_argument("--hf-checkpoint-repo", default=None)
+    parser.add_argument("--hf-checkpoint-prefix", default=None)
+    parser.add_argument("--hf-private", action="store_true")
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=None)
@@ -410,6 +413,19 @@ def main(argv: list[str] | None = None) -> int:
         summary = trainer.train(pairs)
 
     final_dir = atomic_save_model_snapshot(trainer.model, tokenizer, output_dir / "final_model")
+    if args.hf_checkpoint_repo is not None:
+        from trainlm.qna.guards import upload_checkpoint_directory
+
+        prefix = args.hf_checkpoint_prefix.strip("/") if args.hf_checkpoint_prefix else ""
+        upload_checkpoint_directory(
+            final_dir,
+            hf_repo=args.hf_checkpoint_repo,
+            path_in_repo=f"{prefix}/final_model" if prefix else "final_model",
+            private=args.hf_private,
+            hf_token=args.hf_token,
+            commit_message=f"Upload posttrain {mode} final_model ({summary['steps']} steps)",
+            fail_silently=False,
+        )
     print(f"[qna-posttrain:{mode}] steps={summary['steps']} -> {final_dir}", flush=True)
     return 0
 

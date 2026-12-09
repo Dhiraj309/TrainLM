@@ -1713,6 +1713,11 @@ def pull_and_decompress_shards(
 
     prefix = path_prefix.strip("/") if path_prefix else ""
     allow_patterns = [f"{prefix}/*"] if prefix else None
+    ignore_patterns = (
+        [f"{prefix}/_state/*", f"{prefix}/_state/**", "_state/*", "_state/**"]
+        if prefix
+        else ["_state/*", "_state/**"]
+    )
 
     staging_dir = out_root / f".hf_pull_staging_{os.getpid()}"
     cache_dir = staging_dir / ".hf_cache"
@@ -1731,6 +1736,7 @@ def pull_and_decompress_shards(
                 "repo_type": "dataset",
                 "local_dir": str(staging_dir),
                 "cache_dir": str(cache_dir),
+                "ignore_patterns": ignore_patterns,
             }
             if allow_patterns is not None:
                 snapshot_kwargs["allow_patterns"] = allow_patterns
@@ -1751,7 +1757,7 @@ def pull_and_decompress_shards(
                 f"Downloaded repo {repo_id!r} did not contain prefix {path_prefix!r}."
             )
         for item in sorted(source_root.iterdir()):
-            if item.name.startswith(".huggingface") or item.name == ".cache":
+            if item.name.startswith(".huggingface") or item.name in {".cache", "_state"}:
                 continue
             if item.is_file():
                 target = out_root / item.name

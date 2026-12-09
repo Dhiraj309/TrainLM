@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime, timezone
 import importlib.util
+import json
 import logging
 import math
 import os
@@ -96,6 +98,28 @@ def send_notify_webhook(
         return False
 
 
+HF_CHECKPOINT_COMPLETE_MARKER = "hf_sync_complete.json"
+
+
+def _write_hf_completion_marker(ckpt_dir: Path, *, step: int | None = None) -> Path:
+    marker_path = ckpt_dir / HF_CHECKPOINT_COMPLETE_MARKER
+    files = sorted(
+        p.relative_to(ckpt_dir).as_posix()
+        for p in ckpt_dir.rglob("*")
+        if p.is_file() and p.name != HF_CHECKPOINT_COMPLETE_MARKER
+    )
+    payload = {
+        "schema": "trainlm_hf_ckpt_v1",
+        "step": int(step) if step is not None else None,
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+        "files": files,
+    }
+    tmp_path = ckpt_dir / f".{HF_CHECKPOINT_COMPLETE_MARKER}.tmp.{os.getpid()}"
+    tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp_path, marker_path)
+    return marker_path
+
+
 def upload_checkpoint_directory(
     local_dir: str | Path,
     *,
@@ -106,6 +130,8 @@ def upload_checkpoint_directory(
     commit_message: str | None = None,
     hf_api: Any = None,
     fail_silently: bool = True,
+    write_completion_marker: bool = False,
+    step: int | None = None,
 ) -> bool:
     """Upload a saved checkpoint directory to Hugging Face Hub."""
     src_dir = Path(local_dir).expanduser().resolve()
@@ -114,6 +140,9 @@ def upload_checkpoint_directory(
     repo_subdir = path_in_repo.strip("/") if path_in_repo else src_dir.name
     msg = commit_message or f"Sync checkpoint {src_dir.name}"
     _enable_hf_xet_if_installed()
+
+    if write_completion_marker:
+        _write_hf_completion_marker(src_dir, step=step)
 
     try:
         if hf_api is None:
@@ -175,6 +204,82 @@ def upload_checkpoint_directory(
         raise
 
 
+def prune_old_hf_checkpoints(
+    hf_repo: str,
+    *,
+    hf_prefix: str | None = None,
+    keep_last_n: int = 2,
+    hf_token: str | None = None,
+    hf_api: Any = None,
+    list_files_fn: Callable[..., Any] | None = None,
+) -> list[str]:
+    """Delete older ``checkpoint-<step>`` folders on HF Hub beyond ``keep_last_n``."""
+    keep_n = int(keep_last_n)
+    if keep_n <= 0:
+        return []
+    token = _resolve_hf_token(hf_token)
+    prefix = hf_prefix.strip("/") if hf_prefix else ""
+    api = hf_api
+    if api is None:
+        try:
+            from huggingface_hub import HfApi
+        except ImportError as exc:
+            raise RuntimeError(
+                "Pruning checkpoints on Hugging Face Hub requires 'huggingface-hub'."
+            ) from exc
+        api = HfApi(token=token)
+
+    if list_files_fn is not None:
+        files = list(list_files_fn(repo_id=hf_repo, repo_type="model", token=token))
+    elif callable(getattr(api, "list_repo_files", None)):
+        files = list(api.list_repo_files(repo_id=hf_repo, repo_type="model"))
+    else:
+        from huggingface_hub import list_repo_files
+
+        files = list(list_repo_files(repo_id=hf_repo, repo_type="model", token=token))
+
+    escaped_prefix = f"{re.escape(prefix)}/" if prefix else ""
+    ckpt_pattern = re.compile(rf"^{escaped_prefix}(checkpoint-(\d+))/.+$")
+    step_to_subpath: dict[int, str] = {}
+    subpath_files: dict[str, list[str]] = {}
+    for rel_path in files:
+        rel_str = str(rel_path)
+        match = ckpt_pattern.match(rel_str)
+        if not match:
+            continue
+        ckpt_name = match.group(1)
+        step = int(match.group(2))
+        subpath = f"{prefix}/{ckpt_name}" if prefix else ckpt_name
+        step_to_subpath[step] = subpath
+        subpath_files.setdefault(subpath, []).append(rel_str)
+
+    sorted_steps = sorted(step_to_subpath)
+    if len(sorted_steps) <= keep_n:
+        return []
+
+    deleted: list[str] = []
+    for old_step in sorted_steps[:-keep_n]:
+        subpath = step_to_subpath[old_step]
+        if callable(getattr(api, "delete_folder", None)):
+            api.delete_folder(
+                path_in_repo=subpath,
+                repo_id=hf_repo,
+                repo_type="model",
+                commit_message=f"Prune old checkpoint {subpath} (keep_last_n={keep_n})",
+            )
+            deleted.append(subpath)
+        elif callable(getattr(api, "delete_file", None)):
+            for fpath in subpath_files.get(subpath, []):
+                api.delete_file(
+                    path_in_repo=fpath,
+                    repo_id=hf_repo,
+                    repo_type="model",
+                    commit_message=f"Prune old checkpoint file {fpath} (keep_last_n={keep_n})",
+                )
+            deleted.append(subpath)
+    return deleted
+
+
 def pull_latest_hf_checkpoint(
     hf_repo: str,
     output_dir: str | Path,
@@ -183,8 +288,9 @@ def pull_latest_hf_checkpoint(
     hf_token: str | None = None,
     list_files_fn: Callable[..., Any] | None = None,
     snapshot_fn: Callable[..., Any] | None = None,
+    require_completion_marker: bool = False,
 ) -> Path | None:
-    """Download the newest ``checkpoint-<step>`` from ``hf_repo`` into ``output_dir``."""
+    """Download the newest complete ``checkpoint-<step>`` from ``hf_repo`` into ``output_dir``."""
     token = _resolve_hf_token(hf_token)
     _enable_hf_xet_if_installed()
     prefix = hf_prefix.strip("/") if hf_prefix else ""
@@ -201,16 +307,44 @@ def pull_latest_hf_checkpoint(
         files = list(list_files_fn(repo_id=hf_repo, repo_type="model", token=token))
 
     escaped_prefix = f"{re.escape(prefix)}/" if prefix else ""
-    pattern = re.compile(rf"^{escaped_prefix}checkpoint-(\d+)/(?:trainer_state\.pt|manifest\.json)$")
-    steps: list[int] = []
+    marker_pattern = re.compile(
+        rf"^{escaped_prefix}checkpoint-(\d+)/{re.escape(HF_CHECKPOINT_COMPLETE_MARKER)}$"
+    )
+    fallback_pattern = re.compile(
+        rf"^{escaped_prefix}checkpoint-(\d+)/(?:trainer_state\.pt|manifest\.json)$"
+    )
+    incomplete_pattern = re.compile(
+        rf"^{escaped_prefix}checkpoint-(\d+)/(?:\.incomplete|hf_sync_incomplete)$"
+    )
+
+    incomplete_steps: set[int] = set()
+    complete_marker_steps: set[int] = set()
+    fallback_steps: set[int] = set()
     for rel_path in files:
-        match = pattern.match(str(rel_path))
-        if match:
-            steps.append(int(match.group(1)))
-    if not steps:
+        rel_str = str(rel_path)
+        inc_match = incomplete_pattern.match(rel_str)
+        if inc_match:
+            incomplete_steps.add(int(inc_match.group(1)))
+            continue
+        marker_match = marker_pattern.match(rel_str)
+        if marker_match:
+            complete_marker_steps.add(int(marker_match.group(1)))
+            continue
+        fb_match = fallback_pattern.match(rel_str)
+        if fb_match:
+            fallback_steps.add(int(fb_match.group(1)))
+
+    complete_marker_steps -= incomplete_steps
+    fallback_steps -= incomplete_steps
+    if require_completion_marker or complete_marker_steps:
+        candidate_steps = complete_marker_steps
+    else:
+        candidate_steps = fallback_steps
+
+    if not candidate_steps:
         return None
 
-    latest_step = max(steps)
+    latest_step = max(candidate_steps)
     ckpt_name = f"checkpoint-{latest_step}"
     repo_subpath = f"{prefix}/{ckpt_name}" if prefix else ckpt_name
     out_root = Path(output_dir).expanduser().resolve()
@@ -273,6 +407,8 @@ class HFCheckpointSyncCallback(TrainerCallback):
         hf_api: Any = None,
         fail_silently: bool = True,
         async_upload: bool = False,
+        hf_save_total_limit: int | None = None,
+        write_completion_marker: bool = False,
     ) -> None:
         self.output_dir = Path(output_dir).expanduser().resolve()
         self.hf_repo = hf_repo
@@ -284,10 +420,15 @@ class HFCheckpointSyncCallback(TrainerCallback):
         self.hf_api = hf_api
         self.fail_silently = bool(fail_silently)
         self.async_upload = bool(async_upload)
+        self.hf_save_total_limit = (
+            int(hf_save_total_limit) if hf_save_total_limit is not None else None
+        )
+        self.write_completion_marker = bool(write_completion_marker)
         self._executor: ThreadPoolExecutor | None = None
         self._pending_future: Future[bool] | None = None
         self.synced_steps: list[int] = []
         self.synced_paths: list[Path] = []
+        self.pruned_paths: list[str] = []
 
     def flush(self) -> None:
         """Wait for any in-flight asynchronous checkpoint upload."""
@@ -309,10 +450,28 @@ class HFCheckpointSyncCallback(TrainerCallback):
             commit_message=f"Sync {ckpt_dir.name} at step {step}",
             hf_api=self.hf_api,
             fail_silently=self.fail_silently,
+            write_completion_marker=self.write_completion_marker,
+            step=step,
         )
         if ok:
             self.synced_steps.append(step)
             self.synced_paths.append(ckpt_dir)
+            if self.hf_save_total_limit is not None and self.hf_save_total_limit > 0:
+                try:
+                    pruned = prune_old_hf_checkpoints(
+                        self.hf_repo,
+                        hf_prefix=self.hf_prefix,
+                        keep_last_n=self.hf_save_total_limit,
+                        hf_token=self.hf_token,
+                        hf_api=self.hf_api,
+                    )
+                    self.pruned_paths.extend(pruned)
+                except Exception as exc:
+                    _LOGGER.warning(
+                        "Rolling HF checkpoint prune for %s failed (ignored): %s",
+                        self.hf_repo,
+                        exc,
+                    )
         return ok
 
     def on_save_checkpoint(self, state, control) -> None:
@@ -395,8 +554,10 @@ class NanAbortCallback(TrainerCallback):
 
 __all__ = [
     "HFCheckpointSyncCallback",
+    "HF_CHECKPOINT_COMPLETE_MARKER",
     "NanAbortCallback",
     "is_rank_zero_runtime",
+    "prune_old_hf_checkpoints",
     "pull_latest_hf_checkpoint",
     "send_notify_webhook",
     "upload_checkpoint_directory",

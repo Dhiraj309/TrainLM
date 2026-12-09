@@ -49,6 +49,26 @@ def verify_pulled_asset_dir(asset: str, asset_dir: str | Path) -> dict[str, Any]
     checked_files = 0
     for manifest_path in manifests:
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            data_rel = payload.get("data_path")
+            if isinstance(data_rel, str) and data_rel:
+                target = manifest_path.parent / data_rel
+                if not target.is_file():
+                    raise FileNotFoundError(
+                        f"Manifest {manifest_path.name} references missing 'data_path' file: {target}"
+                    )
+                checked_files += 1
+            for section_key in ("documents", "target_ids", "loss_mask"):
+                section = payload.get(section_key)
+                if isinstance(section, dict):
+                    rel = section.get("path")
+                    if isinstance(rel, str) and rel:
+                        target = manifest_path.parent / rel
+                        if not target.is_file():
+                            raise FileNotFoundError(
+                                f"Manifest {manifest_path.name} references missing '{section_key}.path' file: {target}"
+                            )
+                        checked_files += 1
         file_refs = payload.get("files") if isinstance(payload, dict) else None
         if isinstance(file_refs, dict):
             for key, rel in file_refs.items():
