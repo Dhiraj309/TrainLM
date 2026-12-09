@@ -2694,33 +2694,34 @@ def _iter_local_parquet_rows(
     *,
     split: str = "train",
 ) -> Iterator[Mapping[str, Any]]:
-    data_files = [str(p) for p in sorted(parquet_files)]
-    try:
-        from datasets import load_dataset
-
-        ds = load_dataset("parquet", data_files=data_files, split=split, streaming=True)
-        yield from iter(ds)
-        return
-    except ImportError:
-        pass
-
     try:
         import pyarrow.parquet as pq
+    except ImportError:
+        pq = None
+
+    if pq is not None:
+        for pq_path in sorted(parquet_files):
+            pf = pq.ParquetFile(str(pq_path))
+            for batch in pf.iter_batches():
+                cols = batch.to_pydict()
+                names = list(cols.keys())
+                if not names:
+                    continue
+                num_rows = len(cols[names[0]])
+                for idx in range(num_rows):
+                    yield {name: cols[name][idx] for name in names}
+        return
+
+    try:
+        from datasets import load_dataset
     except ImportError as exc:
         raise RuntimeError(
-            "Reading local '.parquet' datasets requires either the 'datasets' or 'pyarrow' package."
+            "Reading local '.parquet' datasets requires either the 'pyarrow' or 'datasets' package."
         ) from exc
 
-    for pq_path in sorted(parquet_files):
-        pf = pq.ParquetFile(str(pq_path))
-        for batch in pf.iter_batches():
-            cols = batch.to_pydict()
-            names = list(cols.keys())
-            if not names:
-                continue
-            num_rows = len(cols[names[0]])
-            for idx in range(num_rows):
-                yield {name: cols[name][idx] for name in names}
+    data_files = [str(p) for p in sorted(parquet_files)]
+    ds = load_dataset("parquet", data_files=data_files, split=split, streaming=True)
+    yield from iter(ds)
 
 
 def open_custom_dataset_rows(
@@ -2877,6 +2878,11 @@ def iter_custom_sft_trajectories(
         if not isinstance(row, Mapping):
             continue
         raw_turns = row.get("turns") or row.get("messages")
+        if isinstance(raw_turns, str):
+            try:
+                raw_turns = json.loads(raw_turns)
+            except ValueError:
+                continue
         if not isinstance(raw_turns, Sequence) or isinstance(raw_turns, (str, bytes)):
             continue
         turns = _normalize_smoltalk2_turns(raw_turns)
@@ -2925,6 +2931,17 @@ def load_custom_preference_pairs(
         rejected = row.get("rejected")
         if chosen is None or rejected is None:
             continue
+        for field_name in ("chosen", "rejected"):
+            val = chosen if field_name == "chosen" else rejected
+            if isinstance(val, str) and val.lstrip().startswith(("[", "{")):
+                try:
+                    parsed = json.loads(val)
+                    if field_name == "chosen":
+                        chosen = parsed
+                    else:
+                        rejected = parsed
+                except ValueError:
+                    pass
         prompt = row.get("prompt")
         if prompt is None and row.get("messages") is not None:
             prompt = row.get("messages")
