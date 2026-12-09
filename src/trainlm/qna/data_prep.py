@@ -1784,6 +1784,13 @@ def _normalize_smoltalk2_turns(messages: Sequence[Mapping[str, Any]]) -> list[di
     return turns
 
 
+def _is_think_split_name(name: str) -> bool:
+    low = name.lower()
+    if low.endswith("_no_think") or "_no_think" in low:
+        return False
+    return low.endswith("_think") or "_think" in low
+
+
 def _select_smoltalk2_splits(
     split_group: str,
     available: Sequence[str],
@@ -1801,7 +1808,7 @@ def _select_smoltalk2_splits(
         filtered: list[str] = []
         for s in avail_list:
             low = s.lower()
-            if not include_think and (s.endswith("_think") or "_think" in low and "_no_think" not in low):
+            if not include_think and _is_think_split_name(s):
                 continue
             if not include_multilingual and "multilingual" in low:
                 continue
@@ -1815,7 +1822,7 @@ def _select_smoltalk2_splits(
             clean = [
                 s
                 for s in avail_list
-                if not s.endswith("_think")
+                if not _is_think_split_name(s)
                 and not any(tok in s.lower() for tok in SMOLTALK2_MID_EXCLUDED_TOKENS)
             ]
             if clean:
@@ -1823,14 +1830,14 @@ def _select_smoltalk2_splits(
             non_think = [
                 s
                 for s in avail_list
-                if not s.endswith("_think")
+                if not _is_think_split_name(s)
                 and "multilingual" not in s.lower()
                 and "longalign" not in s.lower()
             ]
             return non_think or avail_list
         return avail_list
 
-    non_think = [s for s in avail_list if not s.endswith("_think")]
+    non_think = [s for s in avail_list if not _is_think_split_name(s)]
     return non_think or avail_list
 
 

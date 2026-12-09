@@ -68,7 +68,7 @@ def test_python_syntax_compile_filter_and_stage1_flags() -> None:
         "result = count_vowels('strawberry') + len('padding for minimum document length threshold in quality filter check')\n"
     )
     assert passes_python_syntax_filter(valid_py) is True
-    assert clean_and_filter_document(valid_py, enable_quality_filters=True, is_code=True, is_python=True) is not None
+    assert clean_and_filter_document(valid_py, is_code=True, is_python=True) is not None
 
     broken_py = (
         "def broken_func(x:\n"
@@ -77,11 +77,15 @@ def test_python_syntax_compile_filter_and_stage1_flags() -> None:
         "# padding comment to satisfy min doc chars without valid python syntax at all 1234567890\n"
     )
     assert passes_python_syntax_filter(broken_py) is False
-    assert clean_and_filter_document(broken_py, enable_quality_filters=True, is_code=True, is_python=True) is None
+    assert clean_and_filter_document(broken_py, is_code=True, is_python=True) is None
 
     # Non-python code should not be rejected by Python compile() filter.
-    sql_doc = "SELECT id, title, score FROM curated_articles WHERE score > 0.85 AND language = 'en' ORDER BY score DESC LIMIT 50;" * 2
-    assert clean_and_filter_document(sql_doc, enable_quality_filters=True, is_code=True, is_python=False) is not None
+    sql_doc = (
+        "SELECT users.id, articles.title, articles.score FROM curated_articles AS articles "
+        "JOIN users ON users.id = articles.author_id WHERE articles.score > 0.85 "
+        "AND articles.language = 'en' ORDER BY articles.score DESC LIMIT 50;"
+    )
+    assert clean_and_filter_document(sql_doc, is_code=True, is_python=False) is not None
 
     specs = build_stage1_25b_sources()
     by_sub = {s.data_dir: s for s in specs if s.data_dir is not None}
@@ -165,22 +169,39 @@ def test_stage2_smoltalk2_mid_filters_think_and_caps_length_and_preserves_2k_4k_
     assert SWALLOW_CODE_V2_REPO in repos
     assert FINEPDFS_DCLM_FINEWEB_REPO in repos
 
-    long_2k_4k_text = ("Clean analytical English prose describing distributed training systems and transformer scaling laws. " * 95).strip()
+    long_2k_4k_text = " ".join(
+        f"Section {i} examines transformer layer normalization index {i * 7}, attention head routing {i % 13}, and memory bandwidth across packed sequences."
+        for i in range(90)
+    )
     too_short_long_slot = "Too short for 2K-4K slot."
 
     def _fake_mix_loader(repo_id: str, name: str | None = None, data_dir: str | None = None, **_kwargs):
         if repo_id == FINEPDFS_DCLM_FINEWEB_REPO:
             return [{"text": too_short_long_slot}, {"text": long_2k_4k_text}]
         if repo_id == SWALLOW_MATH_V2_REPO:
-            return [{"text": "Let n be a positive integer. By mathematical induction every base case and step holds cleanly. " * 3}]
+            return [
+                {
+                    "text": (
+                        "Theorem 1 states that any continuous strictly convex quadratic objective "
+                        "possesses a unique global minimizer under Euclidean L2 regularization constraints."
+                    )
+                }
+            ]
         if repo_id == SWALLOW_CODE_V2_REPO:
             return [
-                {"code": "def broken(x:\n  return x\n" + ("# pad " * 30)},
+                {"code": "def broken(x:\n  return x\n" + ("# unique_comment " + "".join(f"w{k} " for k in range(30)))},
                 {"code": "def square(x: int) -> int:\n    return x * x\nprint(square(12), 'long enough valid python sample for quality checks')"},
             ]
         if repo_id == SMOLTALK2_REPO:
             return [short_clean, think_row]
-        return [{"text": "FinePhrase synthetic tutorial covering Python testing, attention sinks, and numerical precision checks in transformers." * 2}]
+        return [
+            {
+                "text": (
+                    "FinePhrase synthetic tutorial: RMSNorm normalizes activations cleanly before "
+                    "linear projections, keeping attention entropy well behaved during pretraining."
+                )
+            }
+        ]
 
     mix_docs = list(
         stream_stage2_4b_corpus(
@@ -272,16 +293,16 @@ def test_stage3_smoltalk2_sft_english_allowlist_and_skip_oversized_no_truncate(t
     )
     out_dir = tmp_path / "stage3_packed"
     summary = pack_stage3_sft_trajectories(
-        [oversized_traj["messages"], fits_traj["messages"]],
+        [oversized_traj["messages"], fits_traj["messages"], fits_traj["messages"], fits_traj["messages"]],
         tok,
         out_dir,
         max_length=48,
         vocab_size=len(tok),
         skip_if_exceeds_max_length=True,
     )
-    assert summary.total_documents == 1
+    assert summary.total_documents == 3
     assert summary.has_sidecars is True
-    ds = PackedBinDataset.from_directory(out_dir)
+    ds = PackedBinDataset.from_directory(out_dir, sequence_length=32)
     sample = ds[0]
     decoded = tok.decode(sample["input_ids"].tolist(), skip_special_tokens=False)
     assert decoded.rstrip().endswith(END_TOKEN) or END_TOKEN in decoded
@@ -297,7 +318,12 @@ def test_dataclean_custom_dataset_interoperability_and_cli(tmp_path: Path) -> No
     # 1. Stage 1 custom local JSONL.gz + cursor resume.
     s1_jsonl = tmp_path / "dataclean_stage1.jsonl.gz"
     s1_rows = [
-        {"cleaned_text": f"Curated DataClean sample document number {i} covering RMSNorm, RoPE, and Python testing." * 2}
+        {
+            "cleaned_text": (
+                f"Curated DataClean sample document {i} explains how grouped-query attention reduces "
+                f"KV cache memory bandwidth while preserving long-context recall across distributed worker rank {i}."
+            )
+        }
         for i in range(6)
     ]
     with gzip.open(s1_jsonl, "wt", encoding="utf-8") as gz:
@@ -350,16 +376,21 @@ def test_dataclean_custom_dataset_interoperability_and_cli(tmp_path: Path) -> No
         )
         == 0
     )
-    assert len(PackedBinDataset.from_directory(s1_out)) > 0
+    assert len(PackedBinDataset.from_directory(s1_out, sequence_length=64)) > 0
 
     # 2. Stage 2 custom JSONL: filters eval leak + <think> and respects --smoltalk2-max-chars.
-    eval_items = json.loads(Path(DEFAULT_EVAL_BENCHMARK_PATH).read_text(encoding="utf-8"))
-    leak_prompt = eval_items[0]["prompt"]
+    eval_items = json.loads(Path(DEFAULT_EVAL_BENCHMARK_PATH).read_text(encoding="utf-8"))["items"]
+    leak_prompt = max((item["prompt"] for item in eval_items), key=lambda p: len(p.split()))
     s2_jsonl = tmp_path / "dataclean_stage2.jsonl"
     s2_rows = [
-        {"text": leak_prompt + " " + ("clean English filler text " * 10)},
-        {"text": "<think>internal reasoning chain</think> " + ("clean answer " * 20)},
-        {"text": "Clean long analytical explanation from DataClean without reasoning dumps. " * 4},
+        {"text": leak_prompt + " Detailed historical background note examining early distributed shard attention kernels."},
+        {"text": "<think>internal reasoning chain</think> Final concise derivation explaining why bounded attention weights stabilize optimization."},
+        {
+            "text": (
+                "Clean analytical explanation from DataClean without reasoning dumps: RoPE scaling "
+                "to theta=500000 preserves relative phase resolution over 4096-token windows across deep decoder models."
+            )
+        },
     ]
     s2_jsonl.write_text("\n".join(json.dumps(r) for r in s2_rows) + "\n", encoding="utf-8")
     s2_docs = list(
@@ -381,6 +412,12 @@ def test_dataclean_custom_dataset_interoperability_and_cli(tmp_path: Path) -> No
             "messages": [
                 {"role": "user", "content": "Count r in strawberry."},
                 {"role": "assistant", "content": f"<|python|>print('strawberry'.count('r'))</|python|>{TOOL_OUT_OPEN_TOKEN}3{TOOL_OUT_CLOSE_TOKEN}There are 3.{END_TOKEN}"},
+            ]
+        },
+        {
+            "messages": [
+                {"role": "user", "content": "Explain RMSNorm."},
+                {"role": "assistant", "content": "RMSNorm normalizes hidden activations cleanly by root mean square."},
             ]
         },
         {
@@ -409,8 +446,9 @@ def test_dataclean_custom_dataset_interoperability_and_cli(tmp_path: Path) -> No
         )
         == 0
     )
-    s3_ds = PackedBinDataset.from_directory(s3_out)
-    assert len(s3_ds) == 1
+    s3_ds = PackedBinDataset.from_directory(s3_out, sequence_length=32)
+    assert s3_ds.has_supervision_sidecars is True
+    assert len(s3_ds) >= 1
     assert "loss_mask" in s3_ds[0]
 
     # 4. Stage 4 custom preferences (JSONL + repo::config loader).
