@@ -239,3 +239,83 @@ def test_qna_preflight_audit_pure_python_contracts() -> None:
     cb = gmod.HFCheckpointSyncCallback(output_dir=REPO_ROOT, hf_repo="org/test", async_upload=True)
     assert cb.async_upload is True
 
+
+def test_qna_smoltalk2_and_code_filter_contracts() -> None:
+    prepare_src = (REPO_ROOT / "scripts" / "qna" / "prepare_data.py").read_text(encoding="utf-8")
+    for flag in (
+        "--stage2-math-source",
+        "--stage2-code-source",
+        "--stage2-long-doc-blend",
+        "--smoltalk2-max-chars",
+        "--smoltalk2-max-tokens",
+        "--smoltalk2-include-think",
+        "--smoltalk2-include-multilingual",
+        "--allow-sft-truncation",
+        "--stage1-custom-dataset",
+        "--stage2-custom-dataset",
+        "--stage3-custom-dataset",
+        "--stage4-preference-jsonl",
+        "--custom-config",
+        "--custom-split",
+        "--custom-text-col",
+    ):
+        assert flag in prepare_src
+
+    posttrain_src = (REPO_ROOT / "scripts" / "qna" / "posttrain_stage.py").read_text(encoding="utf-8")
+    assert "load_custom_preference_pairs" in posttrain_src
+    assert "--custom-config" in posttrain_src
+    assert "--custom-split" in posttrain_src
+
+    data_prep_src = (REPO_ROOT / "src" / "trainlm" / "qna" / "data_prep.py").read_text(encoding="utf-8")
+    for symbol in (
+        "SWALLOW_MATH_V2_REPO",
+        "SWALLOW_CODE_V2_REPO",
+        "SMOLTALK2_SFT_ENGLISH_ALLOWLIST",
+        "SMOLTALK2_MID_EXCLUDED_TOKENS",
+        "passes_python_syntax_filter",
+        "skip_if_exceeds_max_length",
+        "iter_custom_text_dataset",
+        "iter_custom_sft_trajectories",
+        "load_custom_preference_pairs",
+    ):
+        assert symbol in data_prep_src
+    assert "multilingual" in data_prep_src
+    assert "smoltalk-smollm3_everyday-conversations_no_think" in data_prep_src
+    assert "OpenHermes-2.5_no_think" in data_prep_src
+
+    # Verify prepare_data parser accepts new PR #223 CLI flags cleanly without torch.
+    spec = importlib.util.spec_from_file_location(
+        "trainlm_qna_prepare_data_smoltalk2_contract",
+        REPO_ROOT / "scripts" / "qna" / "prepare_data.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    parsed = mod.parse_args(
+        [
+            "--stage",
+            "stage2",
+            "--stage2-source",
+            "4b_mix",
+            "--stage2-math-source",
+            "swallow_math_v2",
+            "--stage2-code-source",
+            "swallow_code_v2",
+            "--smoltalk2-max-chars",
+            "12000",
+            "--smoltalk2-max-tokens",
+            "3600",
+            "--output-dir",
+            "/tmp/out",
+        ]
+    )
+    assert parsed.stage2_math_source == "swallow_math_v2"
+    assert parsed.stage2_code_source == "swallow_code_v2"
+    assert parsed.stage2_long_doc_blend is True
+    assert parsed.smoltalk2_max_chars == 12000
+    assert parsed.smoltalk2_max_tokens == 3600
+    assert parsed.smoltalk2_include_think is False
+    assert parsed.smoltalk2_include_multilingual is False
+    assert parsed.allow_sft_truncation is False
+
+

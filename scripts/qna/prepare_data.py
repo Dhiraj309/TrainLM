@@ -79,20 +79,93 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Stage 2 source: '4b_mix' (35/25/20/20 weighted), 'smoltalk2' (Mid), or 'smoltalk'.",
     )
     parser.add_argument(
+        "--stage2-math-source",
+        default="finemath4",
+        choices=("finemath4", "swallow_math_v2"),
+        help="Stage 2 math source for --stage2-source 4b_mix: 'finemath4' or 'swallow_math_v2' (tokyotech-llm/swallow-math-v2).",
+    )
+    parser.add_argument(
+        "--stage2-code-source",
+        default="starcoderdata",
+        choices=("starcoderdata", "swallow_code_v2"),
+        help="Stage 2 code source for --stage2-source 4b_mix: 'starcoderdata' or 'swallow_code_v2' (tokyotech-llm/swallow-code-v2).",
+    )
+    parser.add_argument(
+        "--stage2-long-doc-blend",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Blend clean 2K-4K FinePDFs-Edu long documents into Stage 2 alongside capped SmolTalk2 Mid.",
+    )
+    parser.add_argument(
         "--smoltalk2-split",
         default=None,
         help="Optional explicit split name under HuggingFaceTB/smoltalk2.",
     )
     parser.add_argument(
+        "--smoltalk2-max-chars",
+        type=int,
+        default=14_000,
+        help="Maximum character count for Stage 2 SmolTalk2 Mid documents (prevents chopped 14K-token <think> dumps).",
+    )
+    parser.add_argument(
+        "--smoltalk2-max-tokens",
+        type=int,
+        default=3_800,
+        help="Maximum token count for Stage 2 SmolTalk2 Mid documents inside a 4K window.",
+    )
+    parser.add_argument(
+        "--smoltalk2-include-think",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Opt-in: allow <think> reasoning dumps / _think splits in SmolTalk2 Stage 2/3.",
+    )
+    parser.add_argument(
+        "--smoltalk2-include-multilingual",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Opt-in: allow non-English / multilingual splits in SmolTalk2 Stage 2/3.",
+    )
+    parser.add_argument(
         "--use-smoltalk2-sft",
         action="store_true",
-        help="Include HuggingFaceTB/smoltalk2 'SFT' trajectories alongside Stage 3 seed trajectories.",
+        help="Include English _no_think HuggingFaceTB/smoltalk2 'SFT' trajectories alongside Stage 3 seed trajectories.",
     )
+    parser.add_argument(
+        "--allow-sft-truncation",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="If set, truncate Stage 3 SFT trajectories longer than --seq-len instead of skipping them cleanly.",
+    )
+    parser.add_argument(
+        "--stage1-custom-dataset",
+        default=None,
+        help="Optional DataClean pre-cleaned HF repo (optional repo::config), local JSONL/Parquet, or directory for Stage 1.",
+    )
+    parser.add_argument(
+        "--stage2-custom-dataset",
+        default=None,
+        help="Optional DataClean pre-cleaned HF repo (optional repo::config), local JSONL/Parquet, or directory for Stage 2.",
+    )
+    parser.add_argument(
+        "--stage3-custom-dataset",
+        default=None,
+        help="Optional DataClean pre-cleaned HF repo (optional repo::config), local JSONL/Parquet, or directory for Stage 3.",
+    )
+    parser.add_argument(
+        "--stage4-preference-jsonl",
+        "--stage4-custom-dataset",
+        dest="stage4_custom_dataset",
+        default=None,
+        help="Optional DataClean pre-cleaned preference JSONL/Parquet or HF dataset repo for Stage 4.",
+    )
+    parser.add_argument("--custom-config", default=None, help="Optional dataset config for --stage*-custom-dataset.")
+    parser.add_argument("--custom-split", default="train", help="Dataset split for --stage*-custom-dataset.")
+    parser.add_argument("--custom-text-col", default=None, help="Preferred text column for --stage1/2-custom-dataset.")
     parser.add_argument(
         "--enable-quality-filters",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enable inline duplicate-line, 5-gram repetition, boilerplate, and code quality filters.",
+        help="Enable inline duplicate-line, 5-gram repetition, boilerplate, code quality, and Python syntax filters.",
     )
     parser.add_argument(
         "--decontaminate-eval",
@@ -187,6 +260,9 @@ def main(argv: list[str] | None = None) -> int:
         deduplicate_and_decontaminate_sft,
         export_grpo_prompts_jsonl,
         format_stage2_conversation,
+        iter_custom_sft_trajectories,
+        iter_custom_text_dataset,
+        load_custom_preference_pairs,
         load_jsonl_trajectories,
         load_pack_cursor,
         pack_stage1_texts_to_shards,
@@ -252,13 +328,22 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
         )
         if not args.dry_run:
-            pairs = pairs + list(
-                stream_smoltalk2_preferences(
-                    split=args.smoltalk2_split,
+            if args.stage4_custom_dataset is not None:
+                pairs = pairs + load_custom_preference_pairs(
+                    args.stage4_custom_dataset,
+                    config_name=args.custom_config,
+                    split=args.custom_split,
                     max_examples=args.max_conversations,
                     hf_token=args.hf_token,
                 )
-            )
+            else:
+                pairs = pairs + list(
+                    stream_smoltalk2_preferences(
+                        split=args.smoltalk2_split,
+                        max_examples=args.max_conversations,
+                        hf_token=args.hf_token,
+                    )
+                )
             pairs = deduplicate_and_decontaminate_preferences(
                 pairs,
                 eval_path=args.eval_benchmark,
@@ -376,6 +461,27 @@ def main(argv: list[str] | None = None) -> int:
                 "Python counts characters reliably inside isolated subprocess sandboxes.",
                 "Packed binary shards preserve EOS document boundaries via uint64 offsets.",
             ] * 16
+        elif args.stage1_custom_dataset is not None:
+            text_cols = (
+                (args.custom_text_col, "text", "content", "code", "phrase")
+                if args.custom_text_col
+                else ("text", "content", "code", "phrase")
+            )
+            texts = _track_committed_progress(
+                iter_custom_text_dataset(
+                    args.stage1_custom_dataset,
+                    config_name=args.custom_config,
+                    split=args.custom_split,
+                    text_columns=text_cols,
+                    max_examples=effective_max_docs,
+                    skip_documents=0 if raw_skip > 0 else skip_docs,
+                    raw_skip_documents=raw_skip,
+                    enable_quality_filters=args.enable_quality_filters,
+                    hf_token=args.hf_token,
+                    on_document_seen=_on_seen,
+                    on_raw_document_consumed=_on_raw,
+                )
+            )
         elif args.corpus_profile == "25b":
             texts = _track_committed_progress(
                 stream_stage1_25b_corpus(
@@ -415,16 +521,45 @@ def main(argv: list[str] | None = None) -> int:
         if cursor_path is not None and not (args.flush_every_shards or args.hf_upload_repo):
             save_pack_cursor(
                 cursor_path,
-                next_shard_index=summary.next_shard_index,
-                total_tokens=prev_tokens + summary.total_tokens,
-                total_documents=int(cursor["total_documents"]) + summary.total_documents,
-                seen_documents=progress["committed_seen"],
-                raw_documents_consumed=progress["committed_raw"],
+                {
+                    "next_shard_index": summary.next_shard_index,
+                    "total_tokens": prev_tokens + summary.total_tokens,
+                    "total_documents": int(cursor["total_documents"]) + summary.total_documents,
+                    "seen_documents": progress["committed_seen"],
+                    "raw_documents_consumed": progress["committed_raw"],
+                },
             )
     elif args.stage == "stage2":
         if args.dry_run:
             traces = build_builtin_stage2_traces() * 8
             docs = [format_stage2_conversation(t, include_eos=True) for t in traces]
+        elif args.stage2_custom_dataset is not None:
+            text_cols = (
+                (args.custom_text_col, "text", "content", "code", "phrase")
+                if args.custom_text_col
+                else ("text", "content", "code", "phrase")
+            )
+            docs = _track_committed_progress(
+                iter_custom_text_dataset(
+                    args.stage2_custom_dataset,
+                    config_name=args.custom_config,
+                    split=args.custom_split,
+                    text_columns=text_cols,
+                    max_examples=(
+                        effective_max_docs if args.max_docs_per_source is not None else args.max_conversations
+                    ),
+                    skip_documents=0 if raw_skip > 0 else skip_docs,
+                    raw_skip_documents=raw_skip,
+                    enable_quality_filters=args.enable_quality_filters,
+                    decontaminate_eval=args.decontaminate_eval,
+                    eval_path=args.eval_benchmark,
+                    max_chars=args.smoltalk2_max_chars,
+                    exclude_think=(not args.smoltalk2_include_think),
+                    hf_token=args.hf_token,
+                    on_document_seen=_on_seen,
+                    on_raw_document_consumed=_on_raw,
+                )
+            )
         elif args.stage2_source == "4b_mix":
             docs = _track_committed_progress(
                 stream_stage2_4b_corpus(
@@ -434,7 +569,14 @@ def main(argv: list[str] | None = None) -> int:
                     skip_documents=0 if raw_skip > 0 else skip_docs,
                     raw_skip_documents=raw_skip,
                     include_starcoder=not args.no_starcoder,
+                    math_source=args.stage2_math_source,
+                    code_source=args.stage2_code_source,
+                    include_long_english_docs=args.stage2_long_doc_blend,
                     smoltalk2_split=args.smoltalk2_split,
+                    smoltalk2_max_chars=args.smoltalk2_max_chars,
+                    smoltalk2_max_tokens=args.smoltalk2_max_tokens,
+                    include_think=args.smoltalk2_include_think,
+                    tokenizer=tokenizer,
                     seed=args.seed,
                     hf_token=args.hf_token,
                     enable_quality_filters=args.enable_quality_filters,
@@ -449,6 +591,12 @@ def main(argv: list[str] | None = None) -> int:
                 split_group="Mid",
                 split=args.smoltalk2_split,
                 max_examples=args.max_conversations,
+                max_chars=args.smoltalk2_max_chars,
+                max_tokens=args.smoltalk2_max_tokens,
+                tokenizer=tokenizer,
+                include_think=args.smoltalk2_include_think,
+                include_multilingual=args.smoltalk2_include_multilingual,
+                blend_long_english_docs=args.stage2_long_doc_blend,
                 hf_token=args.hf_token,
             )
         else:
@@ -469,21 +617,39 @@ def main(argv: list[str] | None = None) -> int:
         if cursor_path is not None and not (args.flush_every_shards or args.hf_upload_repo):
             save_pack_cursor(
                 cursor_path,
-                next_shard_index=summary.next_shard_index,
-                total_tokens=prev_tokens + summary.total_tokens,
-                total_documents=int(cursor["total_documents"]) + summary.total_documents,
-                seen_documents=progress["committed_seen"],
-                raw_documents_consumed=progress["committed_raw"],
+                {
+                    "next_shard_index": summary.next_shard_index,
+                    "total_tokens": prev_tokens + summary.total_tokens,
+                    "total_documents": int(cursor["total_documents"]) + summary.total_documents,
+                    "seen_documents": progress["committed_seen"],
+                    "raw_documents_consumed": progress["committed_raw"],
+                },
             )
     else:
         if args.sft_jsonl is not None:
             trajectories = load_jsonl_trajectories(args.sft_jsonl)
+        elif args.stage3_custom_dataset is not None and not args.dry_run:
+            trajectories = iter_custom_sft_trajectories(
+                args.stage3_custom_dataset,
+                config_name=args.custom_config,
+                split=args.custom_split,
+                max_examples=args.max_conversations,
+                tokenizer=tokenizer,
+                max_length=args.seq_len,
+                exclude_think=(not args.smoltalk2_include_think),
+                include_think=args.smoltalk2_include_think,
+                hf_token=args.hf_token,
+            )
         elif args.use_smoltalk2_sft and not args.dry_run:
             trajectories = stream_smoltalk2_sft_trajectories(
                 split=args.smoltalk2_split,
                 max_examples=args.max_conversations,
                 tool_mix_ratio=args.tool_mix_ratio,
                 eval_path=args.eval_benchmark,
+                tokenizer=tokenizer,
+                max_length=args.seq_len,
+                include_think=args.smoltalk2_include_think,
+                include_multilingual=args.smoltalk2_include_multilingual,
                 hf_token=args.hf_token,
             )
         else:
@@ -503,6 +669,7 @@ def main(argv: list[str] | None = None) -> int:
             max_length=args.seq_len,
             vocab_size=vocab_size,
             shard_tokens=args.shard_tokens,
+            skip_if_exceeds_max_length=(not args.allow_sft_truncation),
         )
         if args.hf_upload_repo and summary.manifest_paths:
             upload_and_prune_shard_batch(
