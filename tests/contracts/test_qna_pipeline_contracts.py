@@ -336,4 +336,50 @@ def test_trainlm_gradient_checkpointing_v5_signature_contract() -> None:
     assert "_gradient_checkpointing_func" in src
 
 
+def test_flex_attention_compile_and_qna_notebooks_contracts() -> None:
+    import re
+
+    attn_src = (REPO_ROOT / "src" / "trainlm" / "model" / "trainlm" / "attention.py").read_text(encoding="utf-8")
+    assert "def _supports_fused_flex_attention" in attn_src
+    assert "def _resolve_compiled_flex_attention" in attn_src
+    assert "_COMPILED_FLEX_ATTENTION_FN" in attn_src
+
+    expected_nbs = (
+        "00_qna_gpu_smoke_test.ipynb",
+        "01_qna_tokenizer_32k.ipynb",
+        "02_qna_sft_stage3_and_stage4_prep.ipynb",
+        "03_qna_stage2_midtrain_4b_prep.ipynb",
+        "04_qna_stage1_pretrain_21b_prep.ipynb",
+    )
+    nb_dir = REPO_ROOT / "notebooks" / "qna"
+    script_texts = {
+        p.name: p.read_text(encoding="utf-8")
+        for p in (REPO_ROOT / "scripts" / "qna").glob("*.py")
+    }
+
+    for nb_name in expected_nbs:
+        nb_path = nb_dir / nb_name
+        assert nb_path.is_file(), f"Missing notebook {nb_path}"
+        payload = json.loads(nb_path.read_text(encoding="utf-8"))
+        assert payload.get("nbformat") == 4
+        assert isinstance(payload.get("cells"), list) and len(payload["cells"]) >= 2
+        full_src = "\n".join("".join(cell.get("source", [])) for cell in payload["cells"])
+        assert "hf_" + "secret" not in full_src.lower()
+        assert "runtime.unassign()" in full_src
+
+        # Verify every CLI flag passed to scripts/qna/<script>.py actually exists in that script.
+        for line in full_src.splitlines():
+            m = re.search(r"scripts/qna/([a-zA-Z0-9_]+\.py)(.*)", line)
+            if not m:
+                continue
+            script_name, tail = m.group(1), m.group(2)
+            assert script_name in script_texts
+            for raw_flag in re.findall(r"--[a-z0-9-]+", tail):
+                base_flag = raw_flag[5:] if raw_flag.startswith("--no-") else raw_flag[2:]
+                assert (f"--{base_flag}" in script_texts[script_name]) or (raw_flag in script_texts[script_name]), (
+                    f"Unknown flag {raw_flag} for {script_name} in {nb_name}"
+                )
+
+
+
 
