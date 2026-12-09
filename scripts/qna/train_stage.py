@@ -93,7 +93,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--resume",
         dest="resume_from_checkpoint",
         default=None,
-        help="Full-state resume checkpoint directory or 'latest' (restores model, optimizer, scheduler).",
+        help="Full-state resume checkpoint directory, 'latest', or 'auto' (pulls from HF if missing; starts fresh if none exists).",
     )
     parser.add_argument("--output-dir", default=None)
     parser.add_argument(
@@ -102,6 +102,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional HF model repo ID to sync saved checkpoints and final_model on rank 0.",
     )
     parser.add_argument("--hf-checkpoint-prefix", default=None)
+    parser.add_argument(
+        "--hf-save-total-limit",
+        type=int,
+        default=None,
+        help="Rolling intermediate checkpoint retention count on HF Hub (defaults to --save-total-limit; 0 disables).",
+    )
+    parser.add_argument(
+        "--hf-sync-strict",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Propagate background HF checkpoint upload errors on flush/exit (use --no-hf-sync-strict for best-effort).",
+    )
     parser.add_argument("--hf-private", action="store_true")
     parser.add_argument("--hf-token", default=None)
     parser.add_argument(
@@ -324,10 +336,14 @@ def main(argv: list[str] | None = None) -> int:
         else cfg.get("pack_doc_boundary_mask", True)
     )
 
-    if args.init_checkpoint is not None and args.resume_from_checkpoint is not None:
+    if (
+        args.init_checkpoint is not None
+        and args.resume_from_checkpoint is not None
+        and args.resume_from_checkpoint not in {"auto", "latest"}
+    ):
         raise ValueError(
             "Pass either --init-from-checkpoint (weights-only next stage) "
-            "or --resume-from-checkpoint (full-state resume), not both."
+            "or an explicit --resume-from-checkpoint path, not both."
         )
 
     if not args.dry_run:
@@ -401,33 +417,50 @@ def main(argv: list[str] | None = None) -> int:
     output_dir = args.output_dir or f"runs/qna_{args.stage}_{arch_preset}"
     out_root = Path(output_dir)
 
-    if (
-        args.resume_from_checkpoint == "latest"
-        and args.hf_checkpoint_repo is not None
-        and not any(
+    def _has_local_ckpt(root: Path) -> bool:
+        return any(
             (p / "trainer_state.pt").is_file() or (p / "manifest.json").is_file()
-            for p in out_root.glob("checkpoint-*")
+            for p in root.glob("checkpoint-*")
             if p.is_dir() and not p.is_symlink()
         )
-    ):
-        pull_latest_hf_checkpoint(
-            args.hf_checkpoint_repo,
-            out_root,
-            hf_prefix=args.hf_checkpoint_prefix,
-            hf_token=args.hf_token,
-        )
+
+    effective_resume: str | None = args.resume_from_checkpoint
+    if args.resume_from_checkpoint in {"latest", "auto"}:
+        if not _has_local_ckpt(out_root) and args.hf_checkpoint_repo is not None:
+            pulled_ckpt = pull_latest_hf_checkpoint(
+                args.hf_checkpoint_repo,
+                out_root,
+                hf_prefix=args.hf_checkpoint_prefix,
+                hf_token=args.hf_token,
+            )
+            if pulled_ckpt is not None:
+                print(
+                    f"[qna-train:{args.stage}] Pulled remote checkpoint {pulled_ckpt.name} "
+                    f"from {args.hf_checkpoint_repo}; resuming.",
+                    flush=True,
+                )
+        if _has_local_ckpt(out_root):
+            effective_resume = "latest"
+        elif args.resume_from_checkpoint == "auto" or args.hf_checkpoint_repo is not None:
+            effective_resume = None
+            print(
+                f"[qna-train:{args.stage}] No local or remote checkpoint found under {out_root}; "
+                "starting fresh (step=0).",
+                flush=True,
+            )
 
     model_max_pos: int | None
     if args.max_seq_len is not None:
         model_max_pos = int(args.max_seq_len)
-    elif args.init_checkpoint is not None and args.stage == "stage3":
+    elif args.init_checkpoint is not None and effective_resume is None and args.stage == "stage3":
         model_max_pos = None
     else:
         model_max_pos = seq_len
 
+    effective_init_ckpt = args.init_checkpoint if effective_resume is None else None
     model = build_qna_model(
         arch_preset,
-        init_checkpoint=args.init_checkpoint,
+        init_checkpoint=effective_init_ckpt,
         vocab_size=vocab_size,
         max_position_embeddings=model_max_pos,
         rope_theta=rope_theta,
@@ -483,6 +516,11 @@ def main(argv: list[str] | None = None) -> int:
         nan_callback = NanAbortCallback(int(args.abort_on_nan_steps))
         callbacks.append(nan_callback)
     if args.hf_checkpoint_repo is not None:
+        hf_limit = (
+            int(args.hf_save_total_limit)
+            if args.hf_save_total_limit is not None
+            else getattr(t_args, "save_total_limit", None)
+        )
         callbacks.append(
             HFCheckpointSyncCallback(
                 output_dir=out_root,
@@ -491,6 +529,9 @@ def main(argv: list[str] | None = None) -> int:
                 private=args.hf_private,
                 hf_token=args.hf_token,
                 async_upload=True,
+                fail_silently=(not args.hf_sync_strict),
+                hf_save_total_limit=hf_limit,
+                write_completion_marker=True,
                 flush_fn=lambda: (
                     trainer_holder["trainer"].engine.flush_checkpoints()
                     if trainer_holder.get("trainer") is not None
@@ -514,7 +555,7 @@ def main(argv: list[str] | None = None) -> int:
     rank_zero = is_rank_zero_runtime(getattr(trainer, "runtime", None))
 
     try:
-        state = trainer.train(resume_from_checkpoint=args.resume_from_checkpoint)
+        state = trainer.train(resume_from_checkpoint=effective_resume)
     except BaseException as exc:
         if rank_zero:
             send_notify_webhook(
