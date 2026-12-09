@@ -48,6 +48,31 @@ FINEPHRASE_REPO = "HuggingFaceFW/finephrase"
 STARCODERDATA_REPO = "bigcode/starcoderdata"
 FINEMATH_REPO = "HuggingFaceTB/finemath"
 SMOLTALK2_REPO = "HuggingFaceTB/smoltalk2"
+SWALLOW_MATH_V2_REPO = "tokyotech-llm/swallow-math-v2"
+SWALLOW_CODE_V2_REPO = "tokyotech-llm/swallow-code-v2"
+
+DEFAULT_SMOLTALK2_MAX_CHARS = 14_000
+DEFAULT_SMOLTALK2_MAX_TOKENS = 3_800
+SMOLTALK2_SFT_ENGLISH_ALLOWLIST: tuple[str, ...] = (
+    "smoltalk-smollm3_everyday-conversations_no_think",
+    "smoltalk-smollm3_systemchats-30k_no_think",
+    "tulu-3-sft-personas-instruction-following_no_think",
+    "hermes-function-calling-v1_no_think",
+    "xlam-traces_no_think",
+    "smoltalk-smollm3_smol-magpie-ultra_no_think",
+    "table-gpt_no_think",
+    "Mixture-of-Thoughts_science_no_think",
+    "OpenThoughts3-1.2M_no_think",
+    "OpenHermes-2.5_no_think",
+    "smoltalk-smollm3_smol-rewrite_no_think",
+    "smoltalk-smollm3_smol-summarize_no_think",
+)
+SMOLTALK2_MID_EXCLUDED_TOKENS: tuple[str, ...] = (
+    "reasoning_r1",
+    "openthoughts3",
+    "multilingual",
+    "longalign",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +87,11 @@ class CorpusSourceSpec:
     text_columns: tuple[str, ...] = ("text", "content")
     gated: bool = False
     is_code: bool = False
+    is_python: bool = False
     format_messages: bool = False
+    min_chars: int | None = None
+    max_chars: int | None = None
+    exclude_think: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,6 +296,7 @@ def encode_sft_trajectory(
     *,
     max_length: int = 2048,
     include_document_eos: bool = True,
+    skip_if_exceeds_max_length: bool = True,
 ) -> dict[str, list[int]] | None:
     """Encode a multi-turn Stage 3 SFT trajectory with strict TokenSidecar masking.
 
@@ -277,6 +307,8 @@ def encode_sft_trajectory(
     - Assistant tool calls, assistant answers, and assistant ``<|end|>`` receive
       ``loss_mask=1`` and ``target_id=token_id``.
     - Trailing document ``<|eos|>`` boundary receives ``loss_mask=0``, ``target_id=-100``.
+    - By default (``skip_if_exceeds_max_length=True``), trajectories longer than
+      ``max_length`` return ``None`` rather than being truncated mid-turn.
     """
     user_id = _special_token_id(tokenizer, USER_TOKEN)
     assistant_id = _special_token_id(tokenizer, ASSISTANT_TOKEN)
@@ -341,9 +373,12 @@ def encode_sft_trajectory(
 
     if max_length < 2:
         raise ValueError("max_length must be >= 2.")
-    input_ids = input_ids[:max_length]
-    target_ids = target_ids[:max_length]
-    loss_mask = loss_mask[:max_length]
+    if len(input_ids) > max_length:
+        if skip_if_exceeds_max_length:
+            return None
+        input_ids = input_ids[:max_length]
+        target_ids = target_ids[:max_length]
+        loss_mask = loss_mask[:max_length]
 
     if not input_ids or sum(loss_mask[1:]) == 0:
         return None
@@ -362,6 +397,7 @@ def pack_stage3_sft_trajectories(
     max_length: int = 2048,
     vocab_size: int | None = None,
     shard_tokens: int = 10_000_000,
+    skip_if_exceeds_max_length: bool = True,
 ) -> PackedShardSummary:
     """Pack Stage 3 multi-turn tool-use trajectories into TokenSidecar shards."""
     resolved_vocab = int(vocab_size if vocab_size is not None else len(tokenizer))
@@ -370,7 +406,12 @@ def pack_stage3_sft_trajectories(
     encoded_masks: list[list[int]] = []
 
     for turns in trajectories:
-        item = encode_sft_trajectory(turns, tokenizer, max_length=max_length)
+        item = encode_sft_trajectory(
+            turns,
+            tokenizer,
+            max_length=max_length,
+            skip_if_exceeds_max_length=skip_if_exceeds_max_length,
+        )
         if item is None:
             continue
         encoded_inputs.append(item["input_ids"])
@@ -746,13 +787,28 @@ def repeated_ngram_ratio(text: str, *, n: int = 5) -> float:
     return 1.0 - (len(grams) / total)
 
 
+def passes_python_syntax_filter(text: str) -> bool:
+    """Return True when ``text`` parses/compiles cleanly as Python source."""
+    src = str(text)
+    if not src.strip():
+        return False
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            compile(src, "<trainlm-py-filter>", "exec")
+        return True
+    except (SyntaxError, ValueError, TypeError, RecursionError):
+        return False
+
+
 def passes_code_quality_filter(
     text: str,
     *,
     max_line_len: int = 500,
     min_alnum_ratio: float = 0.20,
+    check_python_syntax: bool = False,
 ) -> bool:
-    """Reject minified/binary-like code blobs and punctuation-heavy artifacts."""
+    """Reject minified/binary-like code blobs, punctuation artifacts, and broken Python."""
     lines = str(text).splitlines()
     if any(len(line) > max_line_len for line in lines):
         return False
@@ -760,13 +816,18 @@ def passes_code_quality_filter(
     if not non_ws:
         return False
     alnum = sum(1 for ch in non_ws if ch.isalnum())
-    return (alnum / len(non_ws)) >= float(min_alnum_ratio)
+    if (alnum / len(non_ws)) < float(min_alnum_ratio):
+        return False
+    if check_python_syntax and not passes_python_syntax_filter(text):
+        return False
+    return True
 
 
 def clean_and_filter_document(
     text: str,
     *,
     is_code: bool = False,
+    is_python: bool = False,
     min_chars: int = 150,
     max_chars: int = 200_000,
     max_dup_line_ratio: float = 0.5,
@@ -788,6 +849,7 @@ def clean_and_filter_document(
         cleaned,
         max_line_len=max_code_line_len,
         min_alnum_ratio=min_code_alnum_ratio,
+        check_python_syntax=bool(is_python),
     ):
         return None
     return cleaned
@@ -1010,6 +1072,7 @@ def build_stage1_25b_sources(
                     text_columns=("content", "text"),
                     gated=True,
                     is_code=True,
+                    is_python=(str(data_dir).lower() == "python"),
                 )
             )
     if finemath_subsets:
@@ -1039,30 +1102,88 @@ def build_stage2_4b_sources(
     include_starcoder: bool = True,
     starcoder_dirs: Sequence[str] = ("python", "markdown"),
     smoltalk2_split: str | None = None,
+    math_source: str = "finemath4",
+    code_source: str = "starcoderdata",
+    include_long_english_docs: bool = False,
+    smoltalk2_max_chars: int = DEFAULT_SMOLTALK2_MAX_CHARS,
+    long_doc_min_chars: int = 6_000,
+    long_doc_max_chars: int = 16_000,
+    exclude_think: bool = True,
 ) -> tuple[CorpusSourceSpec, ...]:
     """Build 35/25/20/20 weighted sources for Stage 2 4B-token 4k mid-training."""
+    if math_source not in {"finemath4", "swallow_math_v2"}:
+        raise ValueError(
+            f"Unsupported math_source {math_source!r}; expected 'finemath4' or 'swallow_math_v2'."
+        )
+    if code_source not in {"starcoderdata", "swallow_code_v2"}:
+        raise ValueError(
+            f"Unsupported code_source {code_source!r}; expected 'starcoderdata' or 'swallow_code_v2'."
+        )
+
     sources: list[CorpusSourceSpec] = [
         CorpusSourceSpec(
             repo_id=FINEPHRASE_REPO,
             weight=0.35,
             text_columns=("text", "phrase", "content"),
         ),
-        CorpusSourceSpec(
-            repo_id=FINEMATH_REPO,
-            config_name="finemath-4plus",
-            weight=0.25,
-            text_columns=("text", "content"),
-        ),
+    ]
+    if math_source == "swallow_math_v2":
+        sources.append(
+            CorpusSourceSpec(
+                repo_id=SWALLOW_MATH_V2_REPO,
+                weight=0.25,
+                text_columns=("text", "content", "problem", "solution"),
+            )
+        )
+    else:
+        sources.append(
+            CorpusSourceSpec(
+                repo_id=FINEMATH_REPO,
+                config_name="finemath-4plus",
+                weight=0.25,
+                text_columns=("text", "content"),
+            )
+        )
+
+    if include_long_english_docs:
+        sources.append(
+            CorpusSourceSpec(
+                repo_id=FINEPDFS_DCLM_FINEWEB_REPO,
+                weight=0.10,
+                text_columns=("text", "content"),
+                min_chars=int(long_doc_min_chars),
+                max_chars=int(long_doc_max_chars),
+            )
+        )
+        smoltalk2_weight = 0.10
+    else:
+        smoltalk2_weight = 0.20
+
+    sources.append(
         CorpusSourceSpec(
             repo_id=SMOLTALK2_REPO,
             config_name="Mid",
             split=smoltalk2_split or "train",
-            weight=0.20,
+            weight=smoltalk2_weight,
             text_columns=("messages", "text"),
             format_messages=True,
-        ),
-    ]
-    if include_starcoder and starcoder_dirs:
+            max_chars=int(smoltalk2_max_chars),
+            exclude_think=bool(exclude_think),
+        )
+    )
+
+    if code_source == "swallow_code_v2":
+        sources.append(
+            CorpusSourceSpec(
+                repo_id=SWALLOW_CODE_V2_REPO,
+                weight=0.20,
+                text_columns=("text", "content", "code"),
+                gated=False,
+                is_code=True,
+                is_python=True,
+            )
+        )
+    elif include_starcoder and starcoder_dirs:
         code_weight = 0.20 / len(starcoder_dirs)
         for data_dir in starcoder_dirs:
             sources.append(
@@ -1073,9 +1194,15 @@ def build_stage2_4b_sources(
                     text_columns=("content", "text"),
                     gated=True,
                     is_code=True,
+                    is_python=(str(data_dir).lower() == "python"),
                 )
             )
     return tuple(sources)
+
+
+def _contains_think_tag(text: str) -> bool:
+    lower = text.lower()
+    return "<think>" in lower or "</think>" in lower
 
 
 def stream_weighted_corpus(
@@ -1092,6 +1219,10 @@ def stream_weighted_corpus(
     eval_path: str | Path | None = DEFAULT_EVAL_BENCHMARK_PATH,
     on_document_seen: Callable[[int], None] | None = None,
     on_raw_document_consumed: Callable[[int], None] | None = None,
+    tokenizer: Any = None,
+    smoltalk2_max_tokens: int | None = None,
+    include_think: bool = False,
+    include_multilingual: bool = False,
 ) -> Iterator[str]:
     """Deterministically mix documents across weighted streaming HF sources."""
     active: list[tuple[CorpusSourceSpec, Iterator[Mapping[str, Any]], int]] = []
@@ -1107,6 +1238,8 @@ def stream_weighted_corpus(
                 spec.config_name,
                 split=None if spec.split == "train" else spec.split,
                 hf_token=hf_token,
+                include_think=include_think or (not spec.exclude_think),
+                include_multilingual=include_multilingual,
             )
             active.append((spec, ds_iter, 0))
         else:
@@ -1162,10 +1295,27 @@ def stream_weighted_corpus(
         text = _extract_row_text(row, spec)
         if not text:
             continue
+        if spec.exclude_think and _contains_think_tag(text):
+            continue
+        if spec.min_chars is not None and len(text) < int(spec.min_chars):
+            continue
+        if spec.max_chars is not None and len(text) > int(spec.max_chars):
+            continue
         if enable_quality_filters and not spec.format_messages:
-            text = clean_and_filter_document(text, is_code=spec.is_code)
+            text = clean_and_filter_document(
+                text,
+                is_code=spec.is_code,
+                is_python=spec.is_python,
+            )
             if not text:
                 continue
+        if (
+            spec.repo_id == SMOLTALK2_REPO
+            and tokenizer is not None
+            and smoltalk2_max_tokens is not None
+            and len(_encode_text_no_special(tokenizer, text)) > int(smoltalk2_max_tokens)
+        ):
+            continue
         if decontaminate_eval and has_ngram_overlap(
             text, eval_ngrams, exact_prompts=exact_prompts
         ):
@@ -1229,6 +1379,15 @@ def stream_stage2_4b_corpus(
     include_starcoder: bool = True,
     starcoder_dirs: Sequence[str] = ("python", "markdown"),
     smoltalk2_split: str | None = None,
+    math_source: str = "finemath4",
+    code_source: str = "starcoderdata",
+    include_long_english_docs: bool = True,
+    smoltalk2_max_chars: int = DEFAULT_SMOLTALK2_MAX_CHARS,
+    smoltalk2_max_tokens: int = DEFAULT_SMOLTALK2_MAX_TOKENS,
+    long_doc_min_chars: int = 6_000,
+    long_doc_max_chars: int = 16_000,
+    include_think: bool = False,
+    tokenizer: Any = None,
     include_builtin_traces: bool = True,
     seed: int = 42,
     hf_token: str | None = None,
@@ -1247,6 +1406,13 @@ def stream_stage2_4b_corpus(
         include_starcoder=include_starcoder,
         starcoder_dirs=starcoder_dirs,
         smoltalk2_split=smoltalk2_split,
+        math_source=math_source,
+        code_source=code_source,
+        include_long_english_docs=include_long_english_docs,
+        smoltalk2_max_chars=smoltalk2_max_chars,
+        long_doc_min_chars=long_doc_min_chars,
+        long_doc_max_chars=long_doc_max_chars,
+        exclude_think=not include_think,
     )
     yield from stream_weighted_corpus(
         sources,
@@ -1261,6 +1427,9 @@ def stream_stage2_4b_corpus(
         eval_path=eval_path,
         on_document_seen=on_document_seen,
         on_raw_document_consumed=on_raw_document_consumed,
+        tokenizer=tokenizer,
+        smoltalk2_max_tokens=smoltalk2_max_tokens,
+        include_think=include_think,
     )
 
 
@@ -1615,12 +1784,64 @@ def _normalize_smoltalk2_turns(messages: Sequence[Mapping[str, Any]]) -> list[di
     return turns
 
 
+def _select_smoltalk2_splits(
+    split_group: str,
+    available: Sequence[str],
+    *,
+    include_think: bool = False,
+    include_multilingual: bool = False,
+) -> list[str]:
+    """Choose English, bounded-length SmolTalk2 splits unless opt-ins request otherwise."""
+    avail_list = list(available)
+    if split_group == "SFT":
+        if not include_think and not include_multilingual:
+            allowlisted = [s for s in SMOLTALK2_SFT_ENGLISH_ALLOWLIST if s in avail_list]
+            if allowlisted:
+                return allowlisted
+        filtered: list[str] = []
+        for s in avail_list:
+            low = s.lower()
+            if not include_think and (s.endswith("_think") or "_think" in low and "_no_think" not in low):
+                continue
+            if not include_multilingual and "multilingual" in low:
+                continue
+            if not include_think and "longalign" in low:
+                continue
+            filtered.append(s)
+        return filtered or avail_list
+
+    if split_group == "Mid":
+        if not include_think:
+            clean = [
+                s
+                for s in avail_list
+                if not s.endswith("_think")
+                and not any(tok in s.lower() for tok in SMOLTALK2_MID_EXCLUDED_TOKENS)
+            ]
+            if clean:
+                return clean
+            non_think = [
+                s
+                for s in avail_list
+                if not s.endswith("_think")
+                and "multilingual" not in s.lower()
+                and "longalign" not in s.lower()
+            ]
+            return non_think or avail_list
+        return avail_list
+
+    non_think = [s for s in avail_list if not s.endswith("_think")]
+    return non_think or avail_list
+
+
 def _open_smoltalk2_rows(
     split_group: str,
     *,
     split: str | None = None,
     hf_token: str | None = None,
     loader_fn: Callable[..., Any] | None = None,
+    include_think: bool = False,
+    include_multilingual: bool = False,
 ) -> Iterator[Mapping[str, Any]]:
     if split_group not in {"Mid", "SFT", "Preference"}:
         raise ValueError(
@@ -1648,15 +1869,39 @@ def _open_smoltalk2_rows(
         split_names = (split,)
     else:
         available = get_dataset_split_names(SMOLTALK2_REPO, split_group, token=token)
-        non_think = [s for s in available if not s.endswith("_think")]
-        split_names = non_think or available
+        split_names = _select_smoltalk2_splits(
+            split_group,
+            available,
+            include_think=include_think,
+            include_multilingual=include_multilingual,
+        )
 
+    if len(split_names) <= 1:
+        for split_name in split_names:
+            kwargs: dict[str, Any] = {"split": split_name, "streaming": True}
+            if token is not None:
+                kwargs["token"] = token
+            ds = load_dataset(SMOLTALK2_REPO, split_group, **kwargs)
+            yield from iter(ds)
+        return
+
+    active_iters: list[Iterator[Mapping[str, Any]]] = []
     for split_name in split_names:
-        kwargs: dict[str, Any] = {"split": split_name, "streaming": True}
+        kwargs = {"split": split_name, "streaming": True}
         if token is not None:
             kwargs["token"] = token
         ds = load_dataset(SMOLTALK2_REPO, split_group, **kwargs)
-        yield from iter(ds)
+        active_iters.append(iter(ds))
+
+    while active_iters:
+        next_round: list[Iterator[Mapping[str, Any]]] = []
+        for it in active_iters:
+            try:
+                yield next(it)
+                next_round.append(it)
+            except StopIteration:
+                continue
+        active_iters = next_round
 
 
 def stream_smoltalk2_documents(
@@ -1664,19 +1909,54 @@ def stream_smoltalk2_documents(
     split_group: str = "Mid",
     split: str | None = None,
     max_examples: int = 50_000,
+    max_chars: int | None = DEFAULT_SMOLTALK2_MAX_CHARS,
+    max_tokens: int | None = DEFAULT_SMOLTALK2_MAX_TOKENS,
+    tokenizer: Any = None,
+    exclude_think: bool = True,
+    include_think: bool = False,
+    include_multilingual: bool = False,
+    blend_long_english_docs: bool = False,
+    long_doc_min_chars: int = 6_000,
+    long_doc_max_chars: int = 16_000,
     include_builtin_traces: bool = True,
     hf_token: str | None = None,
     loader_fn: Callable[..., Any] | None = None,
 ) -> Iterator[str]:
-    """Stream formatted Stage 2 documents from ``HuggingFaceTB/smoltalk2`` ('Mid'/'SFT')."""
+    """Stream capped Stage 2 docs from ``smoltalk2`` with optional 2K-4K English long-doc blend."""
     if include_builtin_traces:
         for trace in build_builtin_stage2_traces():
             yield format_stage2_conversation(trace, include_eos=True)
 
+    long_doc_iter: Iterator[str] | None = None
+    if blend_long_english_docs:
+        long_spec = (
+            CorpusSourceSpec(
+                repo_id=FINEPDFS_DCLM_FINEWEB_REPO,
+                weight=1.0,
+                text_columns=("text", "content"),
+                min_chars=int(long_doc_min_chars),
+                max_chars=int(long_doc_max_chars),
+            ),
+        )
+        long_doc_iter = stream_weighted_corpus(
+            long_spec,
+            max_total_documents=max_examples,
+            hf_token=hf_token,
+            loader_fn=loader_fn,
+            enable_quality_filters=True,
+            decontaminate_eval=True,
+        )
+
     emitted = 0
     missing_col_count = 0
+    effective_exclude_think = bool(exclude_think and not include_think)
     for row in _open_smoltalk2_rows(
-        split_group, split=split, hf_token=hf_token, loader_fn=loader_fn
+        split_group,
+        split=split,
+        hf_token=hf_token,
+        loader_fn=loader_fn,
+        include_think=include_think,
+        include_multilingual=include_multilingual,
     ):
         if not isinstance(row, Mapping):
             continue
@@ -1694,12 +1974,31 @@ def stream_smoltalk2_documents(
                     f"observed keys: {sorted(row.keys())}."
                 )
             continue
-        if formatted:
-            missing_col_count = 0
-            yield formatted
-            emitted += 1
-            if emitted >= max_examples:
-                break
+        if not formatted:
+            continue
+        missing_col_count = 0
+        if effective_exclude_think and _contains_think_tag(formatted):
+            continue
+        if max_chars is not None and len(formatted) > int(max_chars):
+            continue
+        if (
+            tokenizer is not None
+            and max_tokens is not None
+            and len(_encode_text_no_special(tokenizer, formatted)) > int(max_tokens)
+        ):
+            continue
+        yield formatted
+        emitted += 1
+        if emitted >= max_examples:
+            break
+        if long_doc_iter is not None:
+            try:
+                yield next(long_doc_iter)
+                emitted += 1
+                if emitted >= max_examples:
+                    break
+            except StopIteration:
+                long_doc_iter = None
 
 
 def build_stage3_tool_and_abstention_trajectories(
@@ -1881,6 +2180,12 @@ def stream_smoltalk2_sft_trajectories(
     include_builtin_seed: bool = True,
     tool_mix_ratio: float = 0.15,
     eval_path: str | Path | None = DEFAULT_EVAL_BENCHMARK_PATH,
+    tokenizer: Any = None,
+    max_length: int = 4096,
+    max_chars: int | None = None,
+    exclude_think: bool = True,
+    include_think: bool = False,
+    include_multilingual: bool = False,
     hf_token: str | None = None,
     loader_fn: Callable[..., Any] | None = None,
 ) -> Iterator[list[dict[str, str]]]:
@@ -1907,8 +2212,15 @@ def stream_smoltalk2_sft_trajectories(
 
     emitted = 0
     missing_col_count = 0
+    effective_exclude_think = bool(exclude_think and not include_think)
+    char_cap = int(max_chars) if max_chars is not None else int(max_length) * 6
     for row in _open_smoltalk2_rows(
-        "SFT", split=split, hf_token=hf_token, loader_fn=loader_fn
+        "SFT",
+        split=split,
+        hf_token=hf_token,
+        loader_fn=loader_fn,
+        include_think=include_think,
+        include_multilingual=include_multilingual,
     ):
         if not isinstance(row, Mapping):
             continue
@@ -1923,6 +2235,21 @@ def stream_smoltalk2_sft_trajectories(
             continue
         turns = _normalize_smoltalk2_turns(messages)
         if not any(t["role"] == "assistant" for t in turns):
+            continue
+        if effective_exclude_think and any(_contains_think_tag(t["content"]) for t in turns):
+            continue
+        if char_cap > 0 and sum(len(t["content"]) for t in turns) > char_cap:
+            continue
+        if (
+            tokenizer is not None
+            and encode_sft_trajectory(
+                turns,
+                tokenizer,
+                max_length=max_length,
+                skip_if_exceeds_max_length=True,
+            )
+            is None
+        ):
             continue
         missing_col_count = 0
         yield turns
@@ -2300,6 +2627,295 @@ def stream_smoltalk2_preferences(
             break
 
 
+def _parse_custom_repo_spec(
+    source: str,
+    config_name: str | None = None,
+) -> tuple[str, str | None]:
+    if config_name is None and "::" in source:
+        repo_part, cfg_part = source.split("::", 1)
+        return repo_part.strip(), (cfg_part.strip() or None)
+    return source.strip(), config_name
+
+
+def _iter_local_jsonl_rows(paths: Sequence[Path]) -> Iterator[Mapping[str, Any]]:
+    for file_path in sorted(paths):
+        if file_path.suffix.lower() == ".json":
+            payload = json.loads(file_path.read_text(encoding="utf-8"))
+            rows = payload.get("items") if isinstance(payload, dict) else payload
+            if not isinstance(rows, list):
+                raise ValueError(
+                    f"JSON file {file_path} must contain a list of objects or an {{'items': [...]}} object."
+                )
+            for row in rows:
+                if isinstance(row, Mapping):
+                    yield row
+            continue
+
+        opener = gzip.open if file_path.suffix.lower() == ".gz" else Path.open
+        with opener(file_path, "rt", encoding="utf-8") as handle:
+            for line_num, raw in enumerate(handle, start=1):
+                stripped = raw.strip()
+                if not stripped:
+                    continue
+                row = json.loads(stripped)
+                if not isinstance(row, Mapping):
+                    raise ValueError(
+                        f"Line {line_num} in {file_path} must be a JSON object."
+                    )
+                yield row
+
+
+def _iter_local_parquet_rows(
+    parquet_files: Sequence[Path],
+    *,
+    split: str = "train",
+) -> Iterator[Mapping[str, Any]]:
+    data_files = [str(p) for p in sorted(parquet_files)]
+    try:
+        from datasets import load_dataset
+
+        ds = load_dataset("parquet", data_files=data_files, split=split, streaming=True)
+        yield from iter(ds)
+        return
+    except ImportError:
+        pass
+
+    try:
+        import pyarrow.parquet as pq
+    except ImportError as exc:
+        raise RuntimeError(
+            "Reading local '.parquet' datasets requires either the 'datasets' or 'pyarrow' package."
+        ) from exc
+
+    for pq_path in sorted(parquet_files):
+        pf = pq.ParquetFile(str(pq_path))
+        for batch in pf.iter_batches():
+            cols = batch.to_pydict()
+            names = list(cols.keys())
+            if not names:
+                continue
+            num_rows = len(cols[names[0]])
+            for idx in range(num_rows):
+                yield {name: cols[name][idx] for name in names}
+
+
+def open_custom_dataset_rows(
+    source: str | Path,
+    *,
+    config_name: str | None = None,
+    split: str = "train",
+    hf_token: str | None = None,
+    loader_fn: Callable[..., Any] | None = None,
+) -> Iterator[Mapping[str, Any]]:
+    """Open rows from a DataClean local JSONL/Parquet file, directory, or HF Hub repo."""
+    raw_source = str(source).strip()
+    local_candidate = Path(raw_source).expanduser()
+    if local_candidate.exists():
+        resolved = local_candidate.resolve()
+        if resolved.is_file():
+            suffix = resolved.suffix.lower()
+            if suffix == ".parquet":
+                yield from _iter_local_parquet_rows([resolved], split=split)
+                return
+            yield from _iter_local_jsonl_rows([resolved])
+            return
+
+        pq_files = sorted(resolved.rglob("*.parquet"))
+        if pq_files:
+            yield from _iter_local_parquet_rows(pq_files, split=split)
+            return
+        jsonl_files = sorted(
+            [
+                *resolved.rglob("*.jsonl"),
+                *resolved.rglob("*.jsonl.gz"),
+                *resolved.rglob("*.json"),
+            ]
+        )
+        if not jsonl_files:
+            raise FileNotFoundError(
+                f"Custom dataset directory {resolved} contains no .parquet, .jsonl, .jsonl.gz, or .json files."
+            )
+        yield from _iter_local_jsonl_rows(jsonl_files)
+        return
+
+    repo_id, parsed_config = _parse_custom_repo_spec(raw_source, config_name)
+    spec = CorpusSourceSpec(
+        repo_id=repo_id,
+        config_name=parsed_config,
+        split=split or "train",
+    )
+    ds = _open_streaming_dataset(spec, hf_token=hf_token, loader_fn=loader_fn)
+    yield from iter(ds)
+
+
+def iter_custom_text_dataset(
+    source: str | Path,
+    *,
+    config_name: str | None = None,
+    split: str = "train",
+    text_columns: Sequence[str] = ("text", "content", "code", "phrase"),
+    max_examples: int | None = None,
+    skip_documents: int = 0,
+    raw_skip_documents: int = 0,
+    enable_quality_filters: bool = False,
+    is_code: bool = False,
+    is_python: bool = False,
+    decontaminate_eval: bool = False,
+    eval_path: str | Path | None = DEFAULT_EVAL_BENCHMARK_PATH,
+    max_chars: int | None = None,
+    exclude_think: bool = False,
+    hf_token: str | None = None,
+    loader_fn: Callable[..., Any] | None = None,
+    on_document_seen: Callable[[int], None] | None = None,
+    on_raw_document_consumed: Callable[[int], None] | None = None,
+) -> Iterator[str]:
+    """Stream text documents from a pre-cleaned DataClean JSONL/Parquet/HF source."""
+    eval_ngrams: set[tuple[str, ...]] = set()
+    exact_prompts: set[str] = set()
+    if decontaminate_eval:
+        eval_ngrams, exact_prompts = build_eval_13gram_index(eval_path)
+
+    spec = CorpusSourceSpec(
+        repo_id=str(source),
+        text_columns=tuple(text_columns),
+        format_messages=True,
+    )
+    emitted = 0
+    seen_total = 0
+    raw_consumed = 0
+    for row in open_custom_dataset_rows(
+        source,
+        config_name=config_name,
+        split=split,
+        hf_token=hf_token,
+        loader_fn=loader_fn,
+    ):
+        raw_consumed += 1
+        if on_raw_document_consumed is not None:
+            on_raw_document_consumed(raw_consumed)
+        if raw_consumed <= int(raw_skip_documents):
+            continue
+        if not isinstance(row, Mapping):
+            continue
+        text = _extract_row_text(row, spec)
+        if not text:
+            continue
+        if exclude_think and _contains_think_tag(text):
+            continue
+        if max_chars is not None and len(text) > int(max_chars):
+            continue
+        if enable_quality_filters and "messages" not in row and "turns" not in row:
+            text = clean_and_filter_document(
+                text,
+                is_code=is_code,
+                is_python=is_python,
+            )
+            if not text:
+                continue
+        if decontaminate_eval and has_ngram_overlap(
+            text, eval_ngrams, exact_prompts=exact_prompts
+        ):
+            continue
+        seen_total += 1
+        if on_document_seen is not None:
+            on_document_seen(seen_total)
+        if int(raw_skip_documents) == 0 and seen_total <= int(skip_documents):
+            continue
+        yield text
+        emitted += 1
+        if max_examples is not None and emitted >= int(max_examples):
+            break
+
+
+def iter_custom_sft_trajectories(
+    source: str | Path,
+    *,
+    config_name: str | None = None,
+    split: str = "train",
+    max_examples: int | None = None,
+    tokenizer: Any = None,
+    max_length: int = 4096,
+    exclude_think: bool = True,
+    include_think: bool = False,
+    hf_token: str | None = None,
+    loader_fn: Callable[..., Any] | None = None,
+) -> Iterator[list[dict[str, str]]]:
+    """Stream Stage 3 multi-turn SFT trajectories from DataClean JSONL/Parquet/HF sources."""
+    effective_exclude_think = bool(exclude_think and not include_think)
+    emitted = 0
+    for row in open_custom_dataset_rows(
+        source,
+        config_name=config_name,
+        split=split,
+        hf_token=hf_token,
+        loader_fn=loader_fn,
+    ):
+        if not isinstance(row, Mapping):
+            continue
+        raw_turns = row.get("turns") or row.get("messages")
+        if not isinstance(raw_turns, Sequence) or isinstance(raw_turns, (str, bytes)):
+            continue
+        turns = _normalize_smoltalk2_turns(raw_turns)
+        if not any(t["role"] == "assistant" for t in turns):
+            continue
+        if effective_exclude_think and any(_contains_think_tag(t["content"]) for t in turns):
+            continue
+        if (
+            tokenizer is not None
+            and encode_sft_trajectory(
+                turns,
+                tokenizer,
+                max_length=max_length,
+                skip_if_exceeds_max_length=True,
+            )
+            is None
+        ):
+            continue
+        yield turns
+        emitted += 1
+        if max_examples is not None and emitted >= int(max_examples):
+            break
+
+
+def load_custom_preference_pairs(
+    source: str | Path,
+    *,
+    config_name: str | None = None,
+    split: str = "train",
+    max_examples: int | None = None,
+    hf_token: str | None = None,
+    loader_fn: Callable[..., Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Load Stage 4 preference pairs ({'prompt', 'chosen', 'rejected'}) from JSONL/Parquet/HF."""
+    pairs: list[dict[str, Any]] = []
+    for row in open_custom_dataset_rows(
+        source,
+        config_name=config_name,
+        split=split,
+        hf_token=hf_token,
+        loader_fn=loader_fn,
+    ):
+        if not isinstance(row, Mapping):
+            continue
+        chosen = row.get("chosen")
+        rejected = row.get("rejected")
+        if chosen is None or rejected is None:
+            continue
+        prompt = row.get("prompt")
+        if prompt is None and row.get("messages") is not None:
+            prompt = row.get("messages")
+        pairs.append(
+            {
+                "prompt": prompt if prompt is not None else "",
+                "chosen": chosen,
+                "rejected": rejected,
+            }
+        )
+        if max_examples is not None and len(pairs) >= int(max_examples):
+            break
+    return pairs
+
+
 def load_jsonl_trajectories(path: str | Path) -> list[list[dict[str, Any]]]:
     """Load Stage 3 multi-turn trajectories from a JSONL file."""
     file_path = Path(path).expanduser().resolve()
@@ -2322,17 +2938,23 @@ def load_jsonl_trajectories(path: str | Path) -> list[list[dict[str, Any]]]:
 __all__ = [
     "CorpusSourceSpec",
     "DEFAULT_EVAL_BENCHMARK_PATH",
+    "DEFAULT_SMOLTALK2_MAX_CHARS",
+    "DEFAULT_SMOLTALK2_MAX_TOKENS",
     "FINEMATH_REPO",
     "FINEPDFS_DCLM_FINEWEB_REPO",
     "FINEPHRASE_REPO",
     "NEMOTRON_CLIMBMIX_REPO",
     "PackedShardSummary",
+    "SMOLTALK2_MID_EXCLUDED_TOKENS",
     "SMOLTALK2_REPO",
+    "SMOLTALK2_SFT_ENGLISH_ALLOWLIST",
     "SMOLLM_PYTHON_EDU_SUBSET",
     "SOFTWARE_HERITAGE_S3_BASE",
     "STAGE1_SMOLLM_SUBSETS",
     "STAGE1_STARCODER_DEFAULT_WEIGHTS",
     "STARCODERDATA_REPO",
+    "SWALLOW_CODE_V2_REPO",
+    "SWALLOW_MATH_V2_REPO",
     "build_builtin_stage2_traces",
     "build_builtin_stage3_trajectories",
     "build_disjoint_grpo_prompts",
@@ -2352,15 +2974,20 @@ __all__ = [
     "fetch_software_heritage_blob",
     "format_stage2_conversation",
     "has_ngram_overlap",
+    "iter_custom_sft_trajectories",
+    "iter_custom_text_dataset",
+    "load_custom_preference_pairs",
     "load_grpo_prompts_jsonl",
     "load_jsonl_trajectories",
     "load_pack_cursor",
     "normalize_decontam_tokens",
     "normalize_prompt_key",
+    "open_custom_dataset_rows",
     "pack_stage1_texts_to_shards",
     "pack_stage3_sft_trajectories",
     "pack_token_documents_to_shards",
     "passes_code_quality_filter",
+    "passes_python_syntax_filter",
     "pull_and_decompress_shards",
     "repeated_ngram_ratio",
     "save_pack_cursor",
