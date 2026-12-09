@@ -293,3 +293,75 @@ def test_output_gate_kv_cache_parity_and_compile_safe_cu_seqlens(monkeypatch, tm
     assert t_args_toks.max_tokens == 100_000
     assert t_args_toks.save_total_limit == 2
 
+
+def test_trainlm_gradient_checkpointing_transformers_v5_and_backward() -> None:
+    import functools
+
+    from trainlm.api import _enable_model_gradient_checkpointing
+    from trainlm.config import TrainLMConfig
+    from trainlm.model.trainlm import TrainLMForCausalLM
+    from trainlm.qna.presets import prepare_qna_model_for_device
+
+    cfg = TrainLMConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_hidden_layers=4,
+        max_position_embeddings=64,
+        use_qk_norm=True,
+        use_value_residual=True,
+        use_attn_output_gate=True,
+    )
+    model = TrainLMForCausalLM(cfg)
+    model.train()
+
+    # 1. Transformers 4.x/5.x gradient_checkpointing_enable() via api.py and presets.py.
+    _enable_model_gradient_checkpointing(model)
+    assert model.config.use_cache is False
+    assert model.is_gradient_checkpointing is True
+
+    input_ids = torch.randint(0, 256, (2, 16))
+    out = model(input_ids=input_ids, labels=input_ids)
+    out.loss.backward()
+    assert model.model.embed_tokens.weight.grad is not None
+    model.zero_grad()
+
+    # 2. Direct transformers 5.x _set_gradient_checkpointing(enable=True, gradient_checkpointing_func=..., every_n_layers=2).
+    ckpt_calls: list[int] = []
+
+    def _recording_ckpt(fn, *args, **kwargs):
+        ckpt_calls.append(len(args))
+        return torch.utils.checkpoint.checkpoint(fn, *args, use_reentrant=False, **kwargs)
+
+    model._set_gradient_checkpointing(
+        enable=True,
+        gradient_checkpointing_func=_recording_ckpt,
+        every_n_layers=2,
+    )
+    assert model.model.layers[0].gradient_checkpointing is True
+    assert model.model.layers[1].gradient_checkpointing is False
+    assert model.model.layers[2].gradient_checkpointing is True
+    assert model.model.layers[3].gradient_checkpointing is False
+
+    out2 = model(input_ids=input_ids, labels=input_ids)
+    out2.loss.backward()
+    assert len(ckpt_calls) == 2
+    model.zero_grad()
+
+    # 3. prepare_qna_model_for_device(..., gradient_checkpointing=True) disables use_cache and runs backward.
+    model2 = TrainLMForCausalLM(cfg)
+    model2, _, _ = prepare_qna_model_for_device(model2, device="cpu", dtype="fp32", gradient_checkpointing=True)
+    assert model2.config.use_cache is False
+    assert model2.is_gradient_checkpointing is True
+    model2.train()
+    model2(input_ids=input_ids, labels=input_ids).loss.backward()
+    assert model2.model.layers[0].self_attn.q_proj.weight.grad is not None
+
+    # 4. Legacy (module, enable) positional signature still works cleanly.
+    model2._set_gradient_checkpointing(model2.model, False)
+    assert model2.model.gradient_checkpointing is False
+    _ = functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=False)
+
+

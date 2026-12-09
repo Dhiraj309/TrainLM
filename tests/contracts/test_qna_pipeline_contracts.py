@@ -319,3 +319,21 @@ def test_qna_smoltalk2_and_code_filter_contracts() -> None:
     assert parsed.allow_sft_truncation is False
 
 
+def test_trainlm_gradient_checkpointing_v5_signature_contract() -> None:
+    modeling_path = REPO_ROOT / "src" / "trainlm" / "model" / "trainlm" / "modeling_trainlm.py"
+    src = modeling_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(modeling_path))
+    found = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "_set_gradient_checkpointing":
+            arg_names = [a.arg for a in node.args.args] + [a.arg for a in node.args.kwonlyargs]
+            assert "enable" in arg_names
+            assert "gradient_checkpointing_func" in arg_names
+            assert "every_n_layers" in arg_names
+            assert node.args.kwarg is not None
+            found = True
+    assert found
+    assert "_gradient_checkpointing_func" in src
+
+
+
