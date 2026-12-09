@@ -63,6 +63,7 @@ def _probe_flex_attention() -> tuple[Any | None, Any | None, bool]:
 _SDPA_SUPPORTS_ENABLE_GQA: bool = _probe_sdpa_enable_gqa()
 _FLASH_ATTN_VARLEN_FUNC: Any | None = _probe_flash_attn_varlen_func()
 _FLEX_ATTENTION_FN, _FLEX_CREATE_BLOCK_MASK, _FLEX_SUPPORTS_ENABLE_GQA = _probe_flex_attention()
+_COMPILED_FLEX_ATTENTION_FN: Any | None = None
 
 
 def _sdpa_supports_enable_gqa() -> bool:
@@ -75,6 +76,40 @@ def _resolve_flash_attn_varlen_func() -> Any | None:
 
 def _resolve_flex_attention() -> tuple[Any | None, Any | None]:
     return _FLEX_ATTENTION_FN, _FLEX_CREATE_BLOCK_MASK
+
+
+def _supports_fused_flex_attention(device: torch.device) -> bool:
+    """Return True when CUDA SM >= 8.0 / ROCm (or mocked CPU unit tests) supports fused flex_attention."""
+    if getattr(device, "type", "cpu") != "cuda":
+        return False
+    if getattr(getattr(torch, "version", None), "hip", None):
+        return True
+    if not torch.cuda.is_available():
+        return True
+    try:
+        major, _minor = torch.cuda.get_device_capability(device)
+        return int(major) >= 8
+    except Exception:
+        return False
+
+
+def _resolve_compiled_flex_attention(flex_fn: Any, *, device: torch.device) -> Any:
+    """Return a compiled flex_attention callable when not already inside outer torch.compile."""
+    global _COMPILED_FLEX_ATTENTION_FN
+    if _is_torch_compiling() or not _supports_fused_flex_attention(device):
+        return flex_fn
+    if flex_fn is not _FLEX_ATTENTION_FN or _FLEX_ATTENTION_FN is None:
+        return flex_fn
+    if _COMPILED_FLEX_ATTENTION_FN is not None:
+        return _COMPILED_FLEX_ATTENTION_FN
+    compile_fn = getattr(torch, "compile", None)
+    if callable(compile_fn):
+        try:
+            _COMPILED_FLEX_ATTENTION_FN = compile_fn(_FLEX_ATTENTION_FN, dynamic=False)
+            return _COMPILED_FLEX_ATTENTION_FN
+        except Exception:
+            pass
+    return flex_fn
 
 
 def _is_torch_compiling() -> bool:
@@ -127,6 +162,7 @@ def build_gpu_doc_mask(
         if not (
             callable(flex_fn)
             and callable(create_mask_fn)
+            and (flex_fn is not _FLEX_ATTENTION_FN or _supports_fused_flex_attention(segment_ids.device))
             and dropout_p == 0.0
             and seq_len % 128 == 0
             and head_dim in {64, 128, 256}
@@ -725,7 +761,11 @@ class TrainLMAttention(nn.Module):
                         flex_kwargs: dict[str, Any] = {"block_mask": mask_payload}
                         if supports_flex_gqa:
                             flex_kwargs["enable_gqa"] = is_gqa
-                        flex_out = flex_fn(query_states, flex_k, flex_v, **flex_kwargs)
+                        exec_flex_fn = _resolve_compiled_flex_attention(
+                            flex_fn,
+                            device=query_states.device,
+                        )
+                        flex_out = exec_flex_fn(query_states, flex_k, flex_v, **flex_kwargs)
                         _assert_finite(flex_out, "attention.flex")
                         dispatched_attn_output = flex_out.transpose(1, 2)
 
