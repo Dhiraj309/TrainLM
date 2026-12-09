@@ -12,7 +12,8 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("tokenizers")
 pytest.importorskip("transformers")
 
-from trainlm import PackedBinDataset, write_packed_binary_shard
+from trainlm import PackedBinDataset
+from trainlm.data.writer import write_packed_binary_shard
 from trainlm.qna.guards import (
     HF_CHECKPOINT_COMPLETE_MARKER,
     HFCheckpointSyncCallback,
