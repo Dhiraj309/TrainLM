@@ -54,11 +54,12 @@ def test_qna_scripts_parse_and_do_not_expose_tpu_internals() -> None:
     expected = {
         "__init__.py",
         "build_tokenizer.py",
-        "prepare_data.py",
-        "train_stage.py",
-        "posttrain_stage.py",
-        "run_tool_loop.py",
         "eval_qna.py",
+        "posttrain_stage.py",
+        "prepare_data.py",
+        "pull_assets.py",
+        "run_tool_loop.py",
+        "train_stage.py",
     }
     actual = {p.name for p in scripts_dir.glob("*.py")}
     assert expected.issubset(actual)
@@ -344,14 +345,17 @@ def test_flex_attention_compile_and_qna_notebooks_contracts() -> None:
     assert "def _resolve_compiled_flex_attention" in attn_src
     assert "_COMPILED_FLEX_ATTENTION_FN" in attn_src
 
-    expected_nbs = (
-        "00_qna_gpu_smoke_test.ipynb",
+    removed_nbs = (
         "01_qna_tokenizer_32k.ipynb",
         "02_qna_sft_stage3_and_stage4_prep.ipynb",
         "03_qna_stage2_midtrain_4b_prep.ipynb",
         "04_qna_stage1_pretrain_21b_prep.ipynb",
     )
     nb_dir = REPO_ROOT / "notebooks" / "qna"
+    for removed in removed_nbs:
+        assert not (nb_dir / removed).exists(), f"Data-prep notebook should live in DataClean, not {removed}"
+
+    expected_nbs = ("00_qna_gpu_smoke_test.ipynb",)
     script_texts = {
         p.name: p.read_text(encoding="utf-8")
         for p in (REPO_ROOT / "scripts" / "qna").glob("*.py")
@@ -381,6 +385,66 @@ def test_flex_attention_compile_and_qna_notebooks_contracts() -> None:
                 assert (f"--{base_flag}" in script_texts[script_name]) or (raw_flag in script_texts[script_name]), (
                     f"Unknown flag {raw_flag} for {script_name} in {nb_name}"
                 )
+
+
+def test_pull_assets_cli_and_explicit_v1_contracts(tmp_path: Path) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "trainlm_qna_pull_assets_contract",
+        REPO_ROOT / "scripts" / "qna" / "pull_assets.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    args = mod.parse_args(
+        [
+            "--repo",
+            "owner/trainlm-qna-shards",
+            "--asset",
+            "all",
+            "--output-dir",
+            str(tmp_path / "assets"),
+        ]
+    )
+    assert args.repo == "owner/trainlm-qna-shards"
+    assert args.asset == "all"
+    assert args.verify_manifests is True
+
+    # Verify explicit_v1 shard + sidecar files check passes when complete and fails if missing a sidecar.
+    s3_dir = tmp_path / "s3"
+    s3_dir.mkdir(parents=True)
+    for fname in (
+        "stage3_sft_00000.bin",
+        "stage3_sft_00000.documents.u64",
+        "stage3_sft_00000.target_ids.i64",
+        "stage3_sft_00000.loss_mask.u8",
+    ):
+        (s3_dir / fname).write_bytes(b"\x00")
+    manifest = {
+        "payload_format": "explicit_v1",
+        "files": {
+            "tokens": "stage3_sft_00000.bin",
+            "documents": "stage3_sft_00000.documents.u64",
+            "target_ids": "stage3_sft_00000.target_ids.i64",
+            "loss_mask": "stage3_sft_00000.loss_mask.u8",
+        },
+    }
+    (s3_dir / "stage3_sft_00000.manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    res = mod.verify_pulled_asset_dir("stage3", s3_dir)
+    assert res["manifest_count"] == 1
+    assert res["verified_files"] == 4
+
+    (s3_dir / "stage3_sft_00000.loss_mask.u8").unlink()
+    try:
+        mod.verify_pulled_asset_dir("stage3", s3_dir)
+        raise AssertionError("Expected FileNotFoundError for missing sidecar")
+    except FileNotFoundError:
+        pass
+
+    # Verify legacy scripts carry DataClean deprecation notices.
+    for script_name in ("build_tokenizer.py", "prepare_data.py"):
+        assert "Dhiraj309/DataClean" in (REPO_ROOT / "scripts" / "qna" / script_name).read_text(encoding="utf-8")
+
 
 
 

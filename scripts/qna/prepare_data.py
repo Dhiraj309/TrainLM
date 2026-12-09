@@ -1,4 +1,4 @@
-"""Prepare Stage 1-3 packed binary shards (with TokenSidecar loss_mask for Stage 3)."""
+"""[DEPRECATED / LEGACY: active data prep moved to Dhiraj309/DataClean; use scripts/qna/pull_assets.py for pulling shards] Prepare Stage 1-3 packed binary shards (with TokenSidecar loss_mask for Stage 3)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,11 @@ if str(REPO_ROOT) not in sys.path:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Pack Stage 1-3 shards or export decontaminated Stage 4 preference / GRPO datasets."
+        description=(
+            "[DEPRECATED / LEGACY: active data prep moved to Dhiraj309/DataClean; "
+            "use scripts/qna/pull_assets.py to pull pre-packed shards] "
+            "Pack Stage 1-3 shards or export decontaminated Stage 4 preference / GRPO datasets."
+        )
     )
     parser.add_argument(
         "--stage",
