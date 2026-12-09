@@ -446,6 +446,55 @@ def test_pull_assets_cli_and_explicit_v1_contracts(tmp_path: Path) -> None:
         assert "Dhiraj309/DataClean" in (REPO_ROOT / "scripts" / "qna" / script_name).read_text(encoding="utf-8")
 
 
+def test_ephemeral_hf_checkpoint_resume_and_retention_contracts(tmp_path: Path) -> None:
+    guards_src = (REPO_ROOT / "src" / "trainlm" / "qna" / "guards.py").read_text(encoding="utf-8")
+    for symbol in (
+        "HF_CHECKPOINT_COMPLETE_MARKER",
+        "prune_old_hf_checkpoints",
+        "hf_save_total_limit",
+        "write_completion_marker",
+        "require_completion_marker",
+    ):
+        assert symbol in guards_src
 
+    train_src = (REPO_ROOT / "scripts" / "qna" / "train_stage.py").read_text(encoding="utf-8")
+    for token in (
+        "--hf-save-total-limit",
+        "--hf-sync-strict",
+        "effective_resume",
+        '"auto"',
+        "write_completion_marker=True",
+    ):
+        assert token in train_src
 
+    posttrain_src = (REPO_ROOT / "scripts" / "qna" / "posttrain_stage.py").read_text(encoding="utf-8")
+    for token in ("--hf-checkpoint-repo", "--hf-checkpoint-prefix", "--hf-private"):
+        assert token in posttrain_src
 
+    data_prep_src = (REPO_ROOT / "src" / "trainlm" / "qna" / "data_prep.py").read_text(encoding="utf-8")
+    assert "_state" in data_prep_src
+    assert "ignore_patterns" in data_prep_src
+
+    spec = importlib.util.spec_from_file_location(
+        "trainlm_qna_pull_assets_uint16_contract",
+        REPO_ROOT / "scripts" / "qna" / "pull_assets.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    s1_dir = tmp_path / "s1_uint16"
+    s1_dir.mkdir(parents=True)
+    (s1_dir / "stage1_00000.bin").write_bytes(b"\x00\x00")
+    (s1_dir / "stage1_00000.documents.u64").write_bytes(b"\x00" * 8)
+    manifest = {
+        "schema_version": 1,
+        "compatibility_profile": "explicit_v1",
+        "token_dtype": "uint16",
+        "data_path": "stage1_00000.bin",
+        "documents": {"path": "stage1_00000.documents.u64"},
+    }
+    (s1_dir / "stage1_00000.manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    res = mod.verify_pulled_asset_dir("stage1", s1_dir)
+    assert res["manifest_count"] == 1
+    assert res["verified_files"] == 2
