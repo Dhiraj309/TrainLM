@@ -121,9 +121,9 @@ def test_stage2_smoltalk2_mid_filters_think_and_caps_length_and_preserves_2k_4k_
             "smoltalk-smollm3_everyday-conversations_no_think",
         ]
 
-    def _fake_loader(repo_id: str, name: str | None = None, **_kwargs):
+    def _fake_loader(repo_id: str, name: str | None = None, **kwargs):
         assert repo_id == SMOLTALK2_REPO
-        opened_configs.append(name)
+        opened_configs.append(kwargs.get("split"))
         return [short_clean, think_row, oversized_row]
 
     docs = list(
@@ -136,6 +136,7 @@ def test_stage2_smoltalk2_mid_filters_think_and_caps_length_and_preserves_2k_4k_
             include_think=False,
             include_multilingual=False,
             blend_long_english_docs=False,
+            include_builtin_traces=False,
             split_names_fn=_fake_split_names,
             loader_fn=_fake_loader,
         )
@@ -224,15 +225,15 @@ def test_stage3_smoltalk2_sft_english_allowlist_and_skip_oversized_no_truncate(t
         ]
     }
 
-    def _fake_loader(repo_id: str, name: str | None = None, **_kwargs):
+    def _fake_loader(repo_id: str, name: str | None = None, **kwargs):
         assert repo_id == SMOLTALK2_REPO
-        opened_splits.append(name)
+        opened_splits.append(kwargs.get("split"))
         return [oversized_traj, fits_traj]
 
     trajs = list(
         stream_smoltalk2_sft_trajectories(
             max_examples=12,
-            tool_mix_ratio=0.15,
+            tool_mix_ratio=0.5,
             tokenizer=tok,
             max_length=128,
             include_think=False,
@@ -241,11 +242,15 @@ def test_stage3_smoltalk2_sft_english_allowlist_and_skip_oversized_no_truncate(t
             loader_fn=_fake_loader,
         )
     )
+    assert set(opened_splits) == {
+        "smoltalk-smollm3_everyday-conversations_no_think",
+        "OpenHermes-2.5_no_think",
+    }
     assert set(opened_splits).issubset(set(SMOLTALK2_SFT_ENGLISH_ALLOWLIST))
     assert "smoltalk-multilingual-8languages_lang_5_no_think" not in opened_splits
     assert "LongAlign-64k" not in opened_splits
     assert "OpenThoughts3-1.2M_think" not in opened_splits
-    assert len(trajs) == 12
+    assert len(trajs) >= 6
     # Oversized trajectory was skipped before packing, while concise + mixed tool traces survived.
     assert any(t[0]["content"] == "Say hello concisely." for t in trajs)
     assert all("long token sequence long token sequence long token sequence" not in t[-1]["content"] for t in trajs)

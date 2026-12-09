@@ -1840,6 +1840,7 @@ def _open_smoltalk2_rows(
     split: str | None = None,
     hf_token: str | None = None,
     loader_fn: Callable[..., Any] | None = None,
+    split_names_fn: Callable[..., Sequence[str]] | None = None,
     include_think: bool = False,
     include_multilingual: bool = False,
 ) -> Iterator[Mapping[str, Any]]:
@@ -1848,7 +1849,7 @@ def _open_smoltalk2_rows(
             f"Unsupported smoltalk2 split_group {split_group!r}; expected 'Mid', 'SFT', or 'Preference'."
         )
     token = _resolve_hf_token(hf_token)
-    if loader_fn is not None:
+    if loader_fn is not None and split_names_fn is None:
         spec = CorpusSourceSpec(
             repo_id=SMOLTALK2_REPO,
             config_name=split_group,
@@ -1857,18 +1858,20 @@ def _open_smoltalk2_rows(
         yield from iter(_open_streaming_dataset(spec, hf_token=token, loader_fn=loader_fn))
         return
 
-    try:
-        from datasets import get_dataset_split_names, load_dataset
-    except ImportError as exc:
-        raise RuntimeError(
-            "Streaming HuggingFaceTB/smoltalk2 requires the 'datasets' package."
-        ) from exc
-
     split_names: Sequence[str]
     if split is not None:
         split_names = (split,)
     else:
-        available = get_dataset_split_names(SMOLTALK2_REPO, split_group, token=token)
+        if split_names_fn is not None:
+            available = split_names_fn(SMOLTALK2_REPO, split_group, token=token)
+        else:
+            try:
+                from datasets import get_dataset_split_names
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Streaming HuggingFaceTB/smoltalk2 requires the 'datasets' package."
+                ) from exc
+            available = get_dataset_split_names(SMOLTALK2_REPO, split_group, token=token)
         split_names = _select_smoltalk2_splits(
             split_group,
             available,
@@ -1878,19 +1881,23 @@ def _open_smoltalk2_rows(
 
     if len(split_names) <= 1:
         for split_name in split_names:
-            kwargs: dict[str, Any] = {"split": split_name, "streaming": True}
-            if token is not None:
-                kwargs["token"] = token
-            ds = load_dataset(SMOLTALK2_REPO, split_group, **kwargs)
+            spec = CorpusSourceSpec(
+                repo_id=SMOLTALK2_REPO,
+                config_name=split_group,
+                split=split_name,
+            )
+            ds = _open_streaming_dataset(spec, hf_token=token, loader_fn=loader_fn)
             yield from iter(ds)
         return
 
     active_iters: list[Iterator[Mapping[str, Any]]] = []
     for split_name in split_names:
-        kwargs = {"split": split_name, "streaming": True}
-        if token is not None:
-            kwargs["token"] = token
-        ds = load_dataset(SMOLTALK2_REPO, split_group, **kwargs)
+        spec = CorpusSourceSpec(
+            repo_id=SMOLTALK2_REPO,
+            config_name=split_group,
+            split=split_name,
+        )
+        ds = _open_streaming_dataset(spec, hf_token=token, loader_fn=loader_fn)
         active_iters.append(iter(ds))
 
     while active_iters:
@@ -1921,6 +1928,7 @@ def stream_smoltalk2_documents(
     include_builtin_traces: bool = True,
     hf_token: str | None = None,
     loader_fn: Callable[..., Any] | None = None,
+    split_names_fn: Callable[..., Sequence[str]] | None = None,
 ) -> Iterator[str]:
     """Stream capped Stage 2 docs from ``smoltalk2`` with optional 2K-4K English long-doc blend."""
     if include_builtin_traces:
@@ -1955,6 +1963,7 @@ def stream_smoltalk2_documents(
         split=split,
         hf_token=hf_token,
         loader_fn=loader_fn,
+        split_names_fn=split_names_fn,
         include_think=include_think,
         include_multilingual=include_multilingual,
     ):
@@ -2188,6 +2197,7 @@ def stream_smoltalk2_sft_trajectories(
     include_multilingual: bool = False,
     hf_token: str | None = None,
     loader_fn: Callable[..., Any] | None = None,
+    split_names_fn: Callable[..., Sequence[str]] | None = None,
 ) -> Iterator[list[dict[str, str]]]:
     """Stream Stage 3 trajectories from ``smoltalk2`` interleaved with 4-behavior tool traces."""
     tool_pool = (
@@ -2219,6 +2229,7 @@ def stream_smoltalk2_sft_trajectories(
         split=split,
         hf_token=hf_token,
         loader_fn=loader_fn,
+        split_names_fn=split_names_fn,
         include_think=include_think,
         include_multilingual=include_multilingual,
     ):
