@@ -549,7 +549,7 @@ def test_pull_assets_explicit_v1_and_packed_bin_dataset(tmp_path: Path) -> None:
         * 4,
         tok,
         src_s3,
-        max_length=64,
+        max_length=256,
         vocab_size=len(tok),
     )
 
