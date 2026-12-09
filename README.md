@@ -60,6 +60,11 @@ For multi-chip `v5e-8` / `v6e-8` launches, single-region `gs://` dataset/cache s
 
 Next milestone ([ROADMAP.md](docs/ROADMAP.md)): building a standalone high-reasoning ~0.6B Python coding model in TrainLM by wrapping `Qwen/Qwen3-0.6B-Base` with **`LoopRes`** (`7/14/7` Prelude/Core/Coda partition, static-shape last-loop KV caching, `chunked_linear` loss), followed by verified assistant-masked coding SFT (`PackedBinDataset` sidecars), sandboxed unit-test GRPO, and validation-gated `LoOPSD` self-distillation targeting `TPU v6e-1` / `v5e` research slices.
 
+## 25B Q&A Pipeline Split (`DataClean` vs. `TrainLM`)
+
+- **`Dhiraj309/DataClean` (`qna-dataclean-v2`):** Owns raw dataset streaming, quality scrubbing, Python `compile()` filtering, 13-gram decontamination, `32k` BPE tokenizer training (`tokenizer_32k/`), and `explicit_v1` `zstd`-compressed shard packing (`stage1_21b/`, `stage2_4b/`, `stage3_sft/`, `stage4_data/`).
+- **`Dhiraj309/TrainLM` (`qna-25b-ready-v4`):** Owns model architectures, `scripts/qna/pull_assets.py` (HF `hf_xet` + `zstd` pull & manifest verification), `scripts/qna/train_stage.py` (Stages 1–3), `scripts/qna/posttrain_stage.py` (SimPO / DPO / APO-zero / GRPO / OPD), `scripts/qna/eval_qna.py`, and `notebooks/qna/00_qna_gpu_smoke_test.ipynb`. Legacy `scripts/qna/build_tokenizer.py` and `scripts/qna/prepare_data.py` remain only for offline `--dry-run` smoke tests and backward compatibility.
+
 ## License, Citation & Acknowledgments
 
 - **License:** [Apache License 2.0](LICENSE) (matches [`pyproject.toml`](pyproject.toml)).
