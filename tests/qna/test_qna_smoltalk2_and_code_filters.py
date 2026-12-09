@@ -523,3 +523,54 @@ def test_dataclean_custom_dataset_interoperability_and_cli(tmp_path: Path) -> No
     pq_trajs = list(iter_custom_sft_trajectories(pq_path, tokenizer=tok, max_length=128))
     assert len(pq_trajs) == 1
     assert pq_trajs[0][0]["content"] == "Explain RMSNorm."
+
+
+def test_pull_assets_explicit_v1_and_packed_bin_dataset(tmp_path: Path) -> None:
+    import shutil
+
+    from scripts.qna import pull_assets
+
+    tok = _tiny_qna_tokenizer(tmp_path)
+    src_s3 = tmp_path / "src_repo" / "stage3_sft"
+    src_s3.mkdir(parents=True)
+    pack_stage3_sft_trajectories(
+        [
+            [
+                {"role": "user", "content": "Count r in strawberry."},
+                {
+                    "role": "assistant",
+                    "content": (
+                        f"<|python|>print('strawberry'.count('r'))</|python|>"
+                        f"{TOOL_OUT_OPEN_TOKEN}3{TOOL_OUT_CLOSE_TOKEN}There are 3.{END_TOKEN}"
+                    ),
+                },
+            ]
+        ]
+        * 4,
+        tok,
+        src_s3,
+        max_length=64,
+        vocab_size=len(tok),
+    )
+
+    def _fake_snapshot(*, repo_id: str, local_dir: str, allow_patterns=None, token=None):
+        del repo_id, allow_patterns, token
+        dest = Path(local_dir) / "stage3_sft"
+        dest.mkdir(parents=True, exist_ok=True)
+        for item in src_s3.iterdir():
+            if item.is_file():
+                shutil.copy2(item, dest / item.name)
+
+    pulled_dir = tmp_path / "pulled_s3"
+    res = pull_assets.pull_asset(
+        "owner/trainlm-qna-shards",
+        asset="stage3",
+        output_dir=pulled_dir,
+        snapshot_fn=_fake_snapshot,
+    )
+    assert res["verification"]["manifest_count"] == 1
+    ds = PackedBinDataset.from_directory(pulled_dir, sequence_length=32)
+    assert ds.has_supervision_sidecars is True
+    samples = list(ds)
+    assert len(samples) >= 1 and "loss_mask" in samples[0]
+
