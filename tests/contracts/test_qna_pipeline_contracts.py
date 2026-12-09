@@ -364,6 +364,8 @@ def test_flex_attention_compile_and_qna_notebooks_contracts() -> None:
         assert payload.get("nbformat") == 4
         assert isinstance(payload.get("cells"), list) and len(payload["cells"]) >= 2
         full_src = "\n".join("".join(cell.get("source", [])) for cell in payload["cells"])
+        assert f"https://colab.research.google.com/github/Dhiraj309/TrainLM/blob/main/notebooks/qna/{nb_name}" in full_src
+        assert "colab-badge.svg" in full_src
         assert "hf_" + "secret" not in full_src.lower()
         assert "runtime.unassign()" in full_src
 
