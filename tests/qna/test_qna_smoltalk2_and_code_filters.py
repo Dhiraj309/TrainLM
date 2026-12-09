@@ -156,7 +156,7 @@ def test_stage2_smoltalk2_mid_filters_think_and_caps_length_and_preserves_2k_4k_
     # while include_long_english_docs + Swallow options work when enabled.
     default_specs = build_stage2_4b_sources()
     assert abs(sum(s.weight for s in default_specs) - 1.0) < 1e-6
-    assert len(default_specs) == 4
+    assert len(default_specs) == 5
 
     swallow_specs = build_stage2_4b_sources(
         math_source="swallow_math_v2",
