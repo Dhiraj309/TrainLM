@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
 import hashlib
 import inspect
 import json
@@ -504,6 +505,8 @@ class TrainLMTrainingArguments:
     output_dir: str | Path = Path("runs")
     max_steps: int | None = 1000
     max_tokens: int | None = None
+    stop_at_tokens: int | None = None
+    write_console_metrics_jsonl: bool = False
     num_train_epochs: float | None = None
     per_device_train_batch_size: int = 1
     per_device_eval_batch_size: int = 1
@@ -770,6 +773,7 @@ class TrainLMTrainingArguments:
         for name in (
             "max_steps",
             "max_tokens",
+            "stop_at_tokens",
             "save_steps",
             "save_total_limit",
             "eval_steps",
@@ -1120,6 +1124,140 @@ def _query_vram_gb() -> tuple[float, float] | None:
     return None
 
 
+def build_console_step_record(
+    *,
+    step: int,
+    metrics: Mapping[str, float],
+    total_steps: int | None = None,
+    total_tokens: int | None = None,
+    elapsed_seconds: float | None = None,
+    start_step: int = 0,
+    vram_gb: tuple[float, float] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Build both the single-line summary string and structured metrics.jsonl record."""
+    step_label = f"step {step}/{total_steps}" if total_steps and total_steps > 0 else f"step {step}"
+    parts: list[str] = [step_label]
+
+    tokens_seen_raw = metrics.get("tokens_seen")
+    tokens_seen_int = int(round(float(tokens_seen_raw))) if tokens_seen_raw is not None else None
+    if tokens_seen_raw is not None:
+        if total_tokens is not None and total_tokens > 0:
+            pct = min(100.0, 100.0 * float(tokens_seen_raw) / float(total_tokens))
+            parts.append(
+                f"tok={_format_compact_tokens(tokens_seen_raw)}/{_format_compact_tokens(total_tokens)} ({pct:.1f}%)"
+            )
+        elif float(tokens_seen_raw) > 0:
+            parts.append(f"tok={_format_compact_tokens(tokens_seen_raw)}")
+
+    loss = float(metrics["loss"])
+    parts.append(f"loss={loss:.4f}")
+
+    ppl_val: float | None = None
+    if math.isfinite(loss):
+        ppl_val = math.exp(min(loss, 20.0))
+        if ppl_val < 1000.0:
+            parts.append(f"ppl={ppl_val:.1f}")
+        elif ppl_val < 1_000_000.0:
+            parts.append(f"ppl={ppl_val:.0f}")
+        else:
+            parts.append(f"ppl={ppl_val:.2e}")
+
+    grad_norm_raw = metrics.get("grad_norm")
+    grad_norm_val = (
+        float(grad_norm_raw)
+        if grad_norm_raw is not None and math.isfinite(float(grad_norm_raw))
+        else None
+    )
+    if grad_norm_val is not None:
+        parts.append(f"gnorm={grad_norm_val:.2f}")
+
+    lr_raw = metrics.get("learning_rate")
+    lr_val = (
+        float(lr_raw)
+        if lr_raw is not None and math.isfinite(float(lr_raw))
+        else None
+    )
+    if lr_val is not None:
+        parts.append(f"lr={_format_lr(lr_val)}")
+
+    tps_raw = (
+        metrics.get("global_tokens_per_second")
+        if metrics.get("global_tokens_per_second") is not None
+        else metrics.get("train_tokens_per_second", metrics.get("tokens_per_second"))
+    )
+    tps_val = float(tps_raw) if tps_raw is not None and float(tps_raw) > 0 else None
+    if tps_val is not None:
+        parts.append(_format_throughput(tps_val))
+
+    mfu_raw = metrics.get("non_embedding_mfu")
+    mfu_val = (
+        float(mfu_raw)
+        if mfu_raw is not None and math.isfinite(float(mfu_raw))
+        else None
+    )
+    if mfu_val is not None:
+        parts.append(f"mfu={mfu_val * 100.0:.1f}%")
+
+    resolved_vram = vram_gb if vram_gb is not None else _query_vram_gb()
+    vram_used_gb = (
+        round(float(resolved_vram[0]), 3)
+        if resolved_vram is not None and resolved_vram[1] > 0
+        else None
+    )
+    if resolved_vram is not None and resolved_vram[1] > 0:
+        parts.append(f"vram={resolved_vram[0]:.1f}/{resolved_vram[1]:.1f}G")
+
+    wait_raw = metrics.get("dataloader_wait_fraction")
+    wait_pct = (
+        round(float(wait_raw) * 100.0, 2)
+        if wait_raw is not None and math.isfinite(float(wait_raw))
+        else None
+    )
+    if wait_raw is not None and math.isfinite(float(wait_raw)):
+        parts.append(f"wait={float(wait_raw) * 100.0:.1f}%")
+
+    eta_seconds: float | None = None
+    if (
+        total_tokens is not None
+        and total_tokens > 0
+        and tokens_seen_raw is not None
+        and tps_val is not None
+        and tps_val > 0
+    ):
+        remaining_tokens = max(0.0, float(total_tokens) - float(tokens_seen_raw))
+        eta_seconds = remaining_tokens / tps_val
+    elif (
+        total_steps is not None
+        and total_steps > step
+        and elapsed_seconds is not None
+        and elapsed_seconds > 0
+        and step > start_step
+    ):
+        steps_done = step - start_step
+        eta_seconds = float(total_steps - step) * (float(elapsed_seconds) / float(steps_done))
+    eta_val: float | None = None
+    if eta_seconds is not None and math.isfinite(eta_seconds):
+        eta_val = round(float(eta_seconds), 1)
+        parts.append(f"eta={_format_eta(eta_seconds)}")
+
+    record: dict[str, Any] = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "step": int(step),
+        "tokens": tokens_seen_int,
+        "max_tokens": int(total_tokens) if total_tokens is not None else None,
+        "loss": loss if math.isfinite(loss) else None,
+        "ppl": round(ppl_val, 3) if ppl_val is not None else None,
+        "gnorm": round(grad_norm_val, 4) if grad_norm_val is not None else None,
+        "lr": lr_val,
+        "tok_per_sec": round(tps_val, 2) if tps_val is not None else None,
+        "mfu": round(mfu_val * 100.0, 2) if mfu_val is not None else None,
+        "vram_used_gb": vram_used_gb,
+        "wait_pct": wait_pct,
+        "eta_seconds": eta_val,
+    }
+    return " | ".join(parts), record
+
+
 def format_console_step_metrics(
     *,
     step: int,
@@ -1131,95 +1269,33 @@ def format_console_step_metrics(
     vram_gb: tuple[float, float] | None = None,
 ) -> str:
     """Format a single-line frontier-lab-style training metrics summary."""
-    step_label = f"step {step}/{total_steps}" if total_steps and total_steps > 0 else f"step {step}"
-    parts: list[str] = [step_label]
-
-    tokens_seen = metrics.get("tokens_seen")
-    if tokens_seen is not None:
-        if total_tokens is not None and total_tokens > 0:
-            pct = min(100.0, 100.0 * float(tokens_seen) / float(total_tokens))
-            parts.append(
-                f"tok={_format_compact_tokens(tokens_seen)}/{_format_compact_tokens(total_tokens)} ({pct:.1f}%)"
-            )
-        elif float(tokens_seen) > 0:
-            parts.append(f"tok={_format_compact_tokens(tokens_seen)}")
-
-    loss = float(metrics["loss"])
-    parts.append(f"loss={loss:.4f}")
-
-    if math.isfinite(loss):
-        ppl = math.exp(min(loss, 20.0))
-        if ppl < 1000.0:
-            parts.append(f"ppl={ppl:.1f}")
-        elif ppl < 1_000_000.0:
-            parts.append(f"ppl={ppl:.0f}")
-        else:
-            parts.append(f"ppl={ppl:.2e}")
-
-    grad_norm = metrics.get("grad_norm")
-    if grad_norm is not None and math.isfinite(float(grad_norm)):
-        parts.append(f"gnorm={float(grad_norm):.2f}")
-
-    lr = metrics.get("learning_rate")
-    if lr is not None and math.isfinite(float(lr)):
-        parts.append(f"lr={_format_lr(float(lr))}")
-
-    tps = (
-        metrics.get("global_tokens_per_second")
-        if metrics.get("global_tokens_per_second") is not None
-        else metrics.get("train_tokens_per_second", metrics.get("tokens_per_second"))
+    line, _ = build_console_step_record(
+        step=step,
+        metrics=metrics,
+        total_steps=total_steps,
+        total_tokens=total_tokens,
+        elapsed_seconds=elapsed_seconds,
+        start_step=start_step,
+        vram_gb=vram_gb,
     )
-    if tps is not None and float(tps) > 0:
-        parts.append(_format_throughput(float(tps)))
-
-    mfu = metrics.get("non_embedding_mfu")
-    if mfu is not None and math.isfinite(float(mfu)):
-        parts.append(f"mfu={float(mfu) * 100.0:.1f}%")
-
-    resolved_vram = vram_gb if vram_gb is not None else _query_vram_gb()
-    if resolved_vram is not None and resolved_vram[1] > 0:
-        parts.append(f"vram={resolved_vram[0]:.1f}/{resolved_vram[1]:.1f}G")
-
-    wait = metrics.get("dataloader_wait_fraction")
-    if wait is not None and math.isfinite(float(wait)):
-        parts.append(f"wait={float(wait) * 100.0:.1f}%")
-
-    eta_seconds: float | None = None
-    if (
-        total_tokens is not None
-        and total_tokens > 0
-        and tokens_seen is not None
-        and tps is not None
-        and float(tps) > 0
-    ):
-        remaining_tokens = max(0.0, float(total_tokens) - float(tokens_seen))
-        eta_seconds = remaining_tokens / float(tps)
-    elif (
-        total_steps is not None
-        and total_steps > step
-        and elapsed_seconds is not None
-        and elapsed_seconds > 0
-        and step > start_step
-    ):
-        steps_done = step - start_step
-        eta_seconds = float(total_steps - step) * (float(elapsed_seconds) / float(steps_done))
-    if eta_seconds is not None and math.isfinite(eta_seconds):
-        parts.append(f"eta={_format_eta(eta_seconds)}")
-
-    return " | ".join(parts)
+    return line
 
 
 class _ConsoleLoggingCallback(TrainerCallback):
-    """Print sparse single-line frontier-lab metrics when verbosity != 'quiet'."""
+    """Print sparse single-line frontier-lab metrics and append metrics.jsonl on rank 0."""
 
     def __init__(
         self,
         *,
         total_steps: int | None,
         total_tokens: int | None = None,
+        output_dir: str | Path | None = None,
     ) -> None:
         self._total_steps = total_steps
         self._total_tokens = total_tokens
+        self._metrics_jsonl_path = (
+            Path(output_dir) / "metrics.jsonl" if output_dir is not None else None
+        )
         self._last_logged_step: int | None = None
         self._start_time: float | None = None
         self._start_step: int | None = None
@@ -1244,7 +1320,7 @@ class _ConsoleLoggingCallback(TrainerCallback):
             self._start_time = now
             self._start_step = max(0, step - 1)
         self._last_logged_step = step
-        line = format_console_step_metrics(
+        line, record = build_console_step_record(
             step=step,
             metrics=metrics,
             total_steps=self._total_steps,
@@ -1253,6 +1329,11 @@ class _ConsoleLoggingCallback(TrainerCallback):
             start_step=self._start_step or 0,
         )
         print(line, flush=True)
+        if self._metrics_jsonl_path is not None:
+            self._metrics_jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._metrics_jsonl_path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(record, sort_keys=True) + "\n")
+                stream.flush()
 
 
 class _BestModelSelectionCallback(TrainerCallback):
@@ -1979,6 +2060,11 @@ class TrainLMTrainer:
                 + ((_ConsoleLoggingCallback(
                     total_steps=self._effective_max_steps,
                     total_tokens=self.args.max_tokens,
+                    output_dir=(
+                        self.args.output_dir
+                        if self.args.write_console_metrics_jsonl and self.args.report_to == "none"
+                        else None
+                    ),
                 ),)
                    if self.args.logging_verbosity != "quiet"
                    and _is_rank_zero_runtime(self.runtime)
@@ -2504,6 +2590,7 @@ class TrainLMTrainer:
             trainer=TrainerConfig(
                 max_steps=self._effective_max_steps,
                 max_tokens=self.args.max_tokens,
+                stop_at_tokens=self.args.stop_at_tokens,
                 max_train_batches=self._max_train_batches,
                 stop_at_epoch_end=self._uses_epoch_schedules,
                 gradient_accumulation_steps=self.args.gradient_accumulation_steps,

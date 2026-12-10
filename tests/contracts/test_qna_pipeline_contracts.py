@@ -498,3 +498,17 @@ def test_ephemeral_hf_checkpoint_resume_and_retention_contracts(tmp_path: Path) 
     res = mod.verify_pulled_asset_dir("stage1", s1_dir)
     assert res["manifest_count"] == 1
     assert res["verified_files"] == 2
+
+    trainer_cfg_src = (REPO_ROOT / "src" / "trainlm" / "config" / "trainer.py").read_text(encoding="utf-8")
+    assert "stop_at_tokens" in trainer_cfg_src
+    engine_src = (REPO_ROOT / "src" / "trainlm" / "training" / "trainer.py").read_text(encoding="utf-8")
+    assert "_active_token_budget" in engine_src
+    assert "_reached_milestone_stop" in engine_src
+    api_src = (REPO_ROOT / "src" / "trainlm" / "api.py").read_text(encoding="utf-8")
+    assert "build_console_step_record" in api_src
+    assert "metrics.jsonl" in api_src
+    train_stage_src = (REPO_ROOT / "scripts" / "qna" / "train_stage.py").read_text(encoding="utf-8")
+    assert "--stop-at-tokens" in train_stage_src
+    guards_src = (REPO_ROOT / "src" / "trainlm" / "qna" / "guards.py").read_text(encoding="utf-8")
+    assert "metrics.jsonl" in guards_src
+

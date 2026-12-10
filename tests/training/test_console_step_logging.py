@@ -96,3 +96,83 @@ def test_trainer_prints_step_logs_by_default_and_respects_quiet(tmp_path, capsys
         "step 160 | tok=15.7M/250M (6.3%) | loss=6.2902 | ppl=539.3 | gnorm=0.84 | "
         "lr=3.00e-4 | 94.0k tok/s | mfu=44.4% | vram=14.2/32.0G | wait=0.0% | eta=42m"
     )
+
+
+def test_metrics_jsonl_written_and_stop_at_tokens_preserves_lr_horizon(tmp_path) -> None:
+    import json
+
+    out_dir = tmp_path / "milestone_run"
+    trainer = TrainLMTrainer(
+        model=_TinyModel(),
+        train_dataset=_TinyDataset(),
+        args=TrainLMTrainingArguments(
+            output_dir=str(out_dir),
+            max_steps=None,
+            max_tokens=48,
+            stop_at_tokens=12,
+            write_console_metrics_jsonl=True,
+            logging_steps=1,
+            save_steps=100,
+            sequence_length=4,
+            per_device_train_batch_size=2,
+            lr_scheduler_type="cosine",
+            learning_rate=1e-3,
+            accelerator="cpu",
+            logging_verbosity="normal",
+        ),
+    )
+    # LR scheduler horizon stays at max_tokens=48, even though stop_at_tokens=12 stops at step 2 (6 supervised tok/step).
+    assert trainer.args.max_tokens == 48
+    state = trainer.train()
+    assert state.step == 2
+    assert state.tokens_seen == 12
+    assert (out_dir / "checkpoint-2").is_dir()
+
+    metrics_path = out_dir / "metrics.jsonl"
+    assert metrics_path.is_file()
+    rows = [json.loads(line) for line in metrics_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [row["step"] for row in rows] == [1, 2]
+    required_keys = {
+        "timestamp",
+        "step",
+        "tokens",
+        "max_tokens",
+        "loss",
+        "ppl",
+        "gnorm",
+        "lr",
+        "tok_per_sec",
+        "mfu",
+        "vram_used_gb",
+        "wait_pct",
+        "eta_seconds",
+    }
+    assert required_keys.issubset(rows[0].keys())
+    assert rows[0]["max_tokens"] == 48
+    assert rows[1]["tokens"] == 12
+
+    # Resume to next milestone (stop_at_tokens=24) and verify metrics.jsonl appends continuously.
+    resumed = TrainLMTrainer(
+        model=_TinyModel(),
+        train_dataset=_TinyDataset(),
+        args=TrainLMTrainingArguments(
+            output_dir=str(out_dir),
+            max_steps=None,
+            max_tokens=48,
+            stop_at_tokens=24,
+            write_console_metrics_jsonl=True,
+            logging_steps=1,
+            save_steps=100,
+            sequence_length=4,
+            per_device_train_batch_size=2,
+            lr_scheduler_type="cosine",
+            learning_rate=1e-3,
+            accelerator="cpu",
+            logging_verbosity="normal",
+        ),
+    )
+    state2 = resumed.train(resume_from_checkpoint="latest")
+    assert state2.step == 4
+    assert state2.tokens_seen == 24
+    rows2 = [json.loads(line) for line in metrics_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [row["step"] for row in rows2] == [1, 2, 3, 4]
