@@ -620,6 +620,8 @@ class Trainer:
             "dataloader_wait_seconds": data_wait,
             "dataloader_wait_fraction": data_wait / wall_seconds,
         }
+        if self.runtime.world_size > 1:
+            self._last_performance_window["global_tokens_per_second"] = global_throughput
         from .performance import build_performance_summary
 
         window_measurements: dict[str, object] = {
@@ -665,6 +667,8 @@ class Trainer:
             }
             if self.state.loss is not None:
                 metrics["loss"] = self.state.loss
+            if self.state.grad_norm is not None:
+                metrics["grad_norm"] = self.state.grad_norm
             self.callback_handler.on_metrics(self.state, self.control, metrics)
 
     def request_stop(self) -> None:

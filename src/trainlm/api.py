@@ -1063,12 +1063,165 @@ class _MetricsReporterCallback(TrainerCallback):
             self.wandb_run.finish()
 
 
-class _ConsoleLoggingCallback(TrainerCallback):
-    """Print sparse step loss, throughput, and MFU when verbosity != 'quiet'."""
+def _format_compact_tokens(count: float) -> str:
+    value = float(count)
+    if value >= 1_000_000_000.0:
+        scaled = value / 1_000_000_000.0
+        return f"{scaled:.1f}B" if scaled >= 100.0 else f"{scaled:.2f}B"
+    if value >= 1_000_000.0:
+        scaled = value / 1_000_000.0
+        return f"{scaled:.0f}M" if scaled >= 100.0 else f"{scaled:.1f}M"
+    if value >= 1_000.0:
+        scaled = value / 1_000.0
+        return f"{scaled:.0f}k" if scaled >= 100.0 else f"{scaled:.1f}k"
+    return f"{int(round(value))}"
 
-    def __init__(self, *, total_steps: int | None) -> None:
+
+def _format_throughput(tps: float) -> str:
+    value = float(tps)
+    if value >= 1_000_000.0:
+        return f"{value / 1_000_000.0:.2f}M tok/s"
+    if value >= 1_000.0:
+        return f"{value / 1_000.0:.1f}k tok/s"
+    return f"{value:.1f} tok/s"
+
+
+def _format_lr(lr: float) -> str:
+    formatted = f"{float(lr):.2e}"
+    return formatted.replace("e-0", "e-").replace("e+0", "e+")
+
+
+def _format_eta(seconds: float) -> str:
+    secs = max(0.0, float(seconds))
+    if secs < 60.0:
+        return f"{int(round(secs))}s"
+    if secs < 3600.0:
+        return f"{int(round(secs / 60.0))}m"
+    if secs < 86400.0:
+        hours = int(secs // 3600.0)
+        mins = int((secs % 3600.0) // 60.0)
+        return f"{hours}h{mins:02d}m"
+    days = int(secs // 86400.0)
+    hours = int((secs % 86400.0) // 3600.0)
+    return f"{days}d{hours:02d}h"
+
+
+def _query_vram_gb() -> tuple[float, float] | None:
+    try:
+        if torch.cuda.is_available():
+            dev = torch.cuda.current_device()
+            used_gb = float(torch.cuda.max_memory_allocated(dev)) / (1024.0 ** 3)
+            total_gb = float(torch.cuda.get_device_properties(dev).total_memory) / (1024.0 ** 3)
+            if total_gb > 0:
+                return used_gb, total_gb
+    except Exception:
+        return None
+    return None
+
+
+def format_console_step_metrics(
+    *,
+    step: int,
+    metrics: Mapping[str, float],
+    total_steps: int | None = None,
+    total_tokens: int | None = None,
+    elapsed_seconds: float | None = None,
+    start_step: int = 0,
+    vram_gb: tuple[float, float] | None = None,
+) -> str:
+    """Format a single-line frontier-lab-style training metrics summary."""
+    step_label = f"step {step}/{total_steps}" if total_steps and total_steps > 0 else f"step {step}"
+    parts: list[str] = [step_label]
+
+    tokens_seen = metrics.get("tokens_seen")
+    if tokens_seen is not None:
+        if total_tokens is not None and total_tokens > 0:
+            pct = min(100.0, 100.0 * float(tokens_seen) / float(total_tokens))
+            parts.append(
+                f"tok={_format_compact_tokens(tokens_seen)}/{_format_compact_tokens(total_tokens)} ({pct:.1f}%)"
+            )
+        elif float(tokens_seen) > 0:
+            parts.append(f"tok={_format_compact_tokens(tokens_seen)}")
+
+    loss = float(metrics["loss"])
+    parts.append(f"loss={loss:.4f}")
+
+    if math.isfinite(loss):
+        ppl = math.exp(min(loss, 20.0))
+        if ppl < 1000.0:
+            parts.append(f"ppl={ppl:.1f}")
+        elif ppl < 1_000_000.0:
+            parts.append(f"ppl={ppl:.0f}")
+        else:
+            parts.append(f"ppl={ppl:.2e}")
+
+    grad_norm = metrics.get("grad_norm")
+    if grad_norm is not None and math.isfinite(float(grad_norm)):
+        parts.append(f"gnorm={float(grad_norm):.2f}")
+
+    lr = metrics.get("learning_rate")
+    if lr is not None and math.isfinite(float(lr)):
+        parts.append(f"lr={_format_lr(float(lr))}")
+
+    tps = (
+        metrics.get("global_tokens_per_second")
+        if metrics.get("global_tokens_per_second") is not None
+        else metrics.get("train_tokens_per_second", metrics.get("tokens_per_second"))
+    )
+    if tps is not None and float(tps) > 0:
+        parts.append(_format_throughput(float(tps)))
+
+    mfu = metrics.get("non_embedding_mfu")
+    if mfu is not None and math.isfinite(float(mfu)):
+        parts.append(f"mfu={float(mfu) * 100.0:.1f}%")
+
+    resolved_vram = vram_gb if vram_gb is not None else _query_vram_gb()
+    if resolved_vram is not None and resolved_vram[1] > 0:
+        parts.append(f"vram={resolved_vram[0]:.1f}/{resolved_vram[1]:.1f}G")
+
+    wait = metrics.get("dataloader_wait_fraction")
+    if wait is not None and math.isfinite(float(wait)):
+        parts.append(f"wait={float(wait) * 100.0:.1f}%")
+
+    eta_seconds: float | None = None
+    if (
+        total_tokens is not None
+        and total_tokens > 0
+        and tokens_seen is not None
+        and tps is not None
+        and float(tps) > 0
+    ):
+        remaining_tokens = max(0.0, float(total_tokens) - float(tokens_seen))
+        eta_seconds = remaining_tokens / float(tps)
+    elif (
+        total_steps is not None
+        and total_steps > step
+        and elapsed_seconds is not None
+        and elapsed_seconds > 0
+        and step > start_step
+    ):
+        steps_done = step - start_step
+        eta_seconds = float(total_steps - step) * (float(elapsed_seconds) / float(steps_done))
+    if eta_seconds is not None and math.isfinite(eta_seconds):
+        parts.append(f"eta={_format_eta(eta_seconds)}")
+
+    return " | ".join(parts)
+
+
+class _ConsoleLoggingCallback(TrainerCallback):
+    """Print sparse single-line frontier-lab metrics when verbosity != 'quiet'."""
+
+    def __init__(
+        self,
+        *,
+        total_steps: int | None,
+        total_tokens: int | None = None,
+    ) -> None:
         self._total_steps = total_steps
+        self._total_tokens = total_tokens
         self._last_logged_step: int | None = None
+        self._start_time: float | None = None
+        self._start_step: int | None = None
 
     def on_metrics(self, state, control, metrics: Mapping[str, float]) -> None:
         del control
@@ -1085,19 +1238,20 @@ class _ConsoleLoggingCallback(TrainerCallback):
         step = int(state.step)
         if step == self._last_logged_step:
             return
+        now = time.monotonic()
+        if self._start_time is None:
+            self._start_time = now
+            self._start_step = max(0, step - 1)
         self._last_logged_step = step
-        step_label = f"step {step}/{self._total_steps}" if self._total_steps else f"step {step}"
-        parts = [step_label, f"loss={metrics['loss']:.4f}"]
-        tps = metrics.get("train_tokens_per_second")
-        if tps is not None:
-            parts.append(f"{tps:,.1f} tok/s")
-        mfu = metrics.get("non_embedding_mfu")
-        if mfu is not None:
-            parts.append(f"MFU {mfu:.2%}")
-        wait = metrics.get("dataloader_wait_fraction")
-        if wait is not None:
-            parts.append(f"wait {wait:.1%}")
-        print(" | ".join(parts), flush=True)
+        line = format_console_step_metrics(
+            step=step,
+            metrics=metrics,
+            total_steps=self._total_steps,
+            total_tokens=self._total_tokens,
+            elapsed_seconds=now - self._start_time,
+            start_step=self._start_step or 0,
+        )
+        print(line, flush=True)
 
 
 class _BestModelSelectionCallback(TrainerCallback):
@@ -1821,7 +1975,10 @@ class TrainLMTrainer:
             eval_dataloader=eval_loader,
             callbacks=(
                 self.callbacks
-                + ((_ConsoleLoggingCallback(total_steps=self._effective_max_steps),)
+                + ((_ConsoleLoggingCallback(
+                    total_steps=self._effective_max_steps,
+                    total_tokens=self.args.max_tokens,
+                ),)
                    if self.args.logging_verbosity != "quiet"
                    and _is_rank_zero_runtime(self.runtime)
                    else ())
