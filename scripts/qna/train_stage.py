@@ -277,6 +277,7 @@ def build_stage_training_arguments(
         max_steps=resolved_max_steps,
         max_tokens=resolved_max_tokens,
         stop_at_tokens=stop_at_tokens_override,
+        write_console_metrics_jsonl=True,
         num_train_epochs=resolved_epochs,
         optim=str(optim_override or cfg.get("optim", "muon")),
         learning_rate=resolved_lr,

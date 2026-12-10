@@ -506,6 +506,7 @@ class TrainLMTrainingArguments:
     max_steps: int | None = 1000
     max_tokens: int | None = None
     stop_at_tokens: int | None = None
+    write_console_metrics_jsonl: bool = False
     num_train_epochs: float | None = None
     per_device_train_batch_size: int = 1
     per_device_eval_batch_size: int = 1
@@ -2059,7 +2060,11 @@ class TrainLMTrainer:
                 + ((_ConsoleLoggingCallback(
                     total_steps=self._effective_max_steps,
                     total_tokens=self.args.max_tokens,
-                    output_dir=self.args.output_dir,
+                    output_dir=(
+                        self.args.output_dir
+                        if self.args.write_console_metrics_jsonl and self.args.report_to == "none"
+                        else None
+                    ),
                 ),)
                    if self.args.logging_verbosity != "quiet"
                    and _is_rank_zero_runtime(self.runtime)

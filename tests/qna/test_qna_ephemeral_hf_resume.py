@@ -455,7 +455,7 @@ def test_train_stage_stop_at_tokens_and_metrics_jsonl_hf_resume_continuity(
 
     monkeypatch.setattr(huggingface_hub, "snapshot_download", _fake_snapshot)
 
-    # VM1: max_tokens=64 (full LR horizon), stop_at_tokens=32 (milestone stop at step 2 with batch_size=1, seq_len=16).
+    # VM1: max_tokens=60 (full LR horizon), stop_at_tokens=30 (milestone stop at step 2 with batch_size=1, seq_len=16 -> 15 supervised tok/step).
     out_vm1 = tmp_path / "vm1_milestone"
     rc1 = train_stage.main(
         [
@@ -474,9 +474,9 @@ def test_train_stage_stop_at_tokens_and_metrics_jsonl_hf_resume_continuity(
             "--output-dir",
             str(out_vm1),
             "--max-tokens",
-            "64",
+            "60",
             "--stop-at-tokens",
-            "32",
+            "30",
             "--save-steps",
             "100",
             "--save-total-limit",
@@ -504,7 +504,7 @@ def test_train_stage_stop_at_tokens_and_metrics_jsonl_hf_resume_continuity(
     assert f"milestone_s1/checkpoint-2/metrics.jsonl" in repo_files
     assert f"milestone_s1/final_model/metrics.jsonl" in repo_files
 
-    # VM2: fresh empty output dir, auto-resumes from HF checkpoint-2 + metrics.jsonl, runs to 64 tokens.
+    # VM2: fresh empty output dir, auto-resumes from HF checkpoint-2 + metrics.jsonl, runs to 60 tokens.
     out_vm2 = tmp_path / "vm2_milestone"
     rc2 = train_stage.main(
         [
@@ -523,9 +523,9 @@ def test_train_stage_stop_at_tokens_and_metrics_jsonl_hf_resume_continuity(
             "--output-dir",
             str(out_vm2),
             "--max-tokens",
-            "64",
+            "60",
             "--stop-at-tokens",
-            "64",
+            "60",
             "--save-steps",
             "100",
             "--save-total-limit",
@@ -553,5 +553,5 @@ def test_train_stage_stop_at_tokens_and_metrics_jsonl_hf_resume_continuity(
     assert vm2_metrics.is_file()
     rows = [json.loads(line) for line in vm2_metrics.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert [row["step"] for row in rows] == [1, 2, 3, 4]
-    assert rows[-1]["tokens"] == 64
+    assert rows[-1]["tokens"] == 60
 

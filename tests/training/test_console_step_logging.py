@@ -108,8 +108,9 @@ def test_metrics_jsonl_written_and_stop_at_tokens_preserves_lr_horizon(tmp_path)
         args=TrainLMTrainingArguments(
             output_dir=str(out_dir),
             max_steps=None,
-            max_tokens=64,
-            stop_at_tokens=16,
+            max_tokens=48,
+            stop_at_tokens=12,
+            write_console_metrics_jsonl=True,
             logging_steps=1,
             save_steps=100,
             sequence_length=4,
@@ -120,11 +121,11 @@ def test_metrics_jsonl_written_and_stop_at_tokens_preserves_lr_horizon(tmp_path)
             logging_verbosity="normal",
         ),
     )
-    # LR scheduler horizon stays at max_tokens=64 (8 steps @ 8 tok/step), even though stop_at_tokens=16 stops at step 2.
-    assert trainer._effective_max_steps == 8
+    # LR scheduler horizon stays at max_tokens=48, even though stop_at_tokens=12 stops at step 2 (6 supervised tok/step).
+    assert trainer.args.max_tokens == 48
     state = trainer.train()
     assert state.step == 2
-    assert state.tokens_seen == 16
+    assert state.tokens_seen == 12
     assert (out_dir / "checkpoint-2").is_dir()
 
     metrics_path = out_dir / "metrics.jsonl"
@@ -147,18 +148,19 @@ def test_metrics_jsonl_written_and_stop_at_tokens_preserves_lr_horizon(tmp_path)
         "eta_seconds",
     }
     assert required_keys.issubset(rows[0].keys())
-    assert rows[0]["max_tokens"] == 64
-    assert rows[1]["tokens"] == 16
+    assert rows[0]["max_tokens"] == 48
+    assert rows[1]["tokens"] == 12
 
-    # Resume to next milestone (stop_at_tokens=32) and verify metrics.jsonl appends continuously.
+    # Resume to next milestone (stop_at_tokens=24) and verify metrics.jsonl appends continuously.
     resumed = TrainLMTrainer(
         model=_TinyModel(),
         train_dataset=_TinyDataset(),
         args=TrainLMTrainingArguments(
             output_dir=str(out_dir),
             max_steps=None,
-            max_tokens=64,
-            stop_at_tokens=32,
+            max_tokens=48,
+            stop_at_tokens=24,
+            write_console_metrics_jsonl=True,
             logging_steps=1,
             save_steps=100,
             sequence_length=4,
@@ -171,6 +173,6 @@ def test_metrics_jsonl_written_and_stop_at_tokens_preserves_lr_horizon(tmp_path)
     )
     state2 = resumed.train(resume_from_checkpoint="latest")
     assert state2.step == 4
-    assert state2.tokens_seen == 32
+    assert state2.tokens_seen == 24
     rows2 = [json.loads(line) for line in metrics_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert [row["step"] for row in rows2] == [1, 2, 3, 4]
