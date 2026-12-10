@@ -390,3 +390,168 @@ def test_pull_assets_excludes_state_dir_and_loads_uint16_explicit_v1(tmp_path: P
     samples = list(ds)
     assert len(samples) >= 1
     assert samples[0]["input_ids"].dtype == torch.int64
+
+
+def test_train_stage_stop_at_tokens_and_metrics_jsonl_hf_resume_continuity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from scripts.qna import train_stage
+
+    tok = _tiny_tok(tmp_path)
+    tok_dir = tmp_path / "tok_milestone"
+    save_qna_tokenizer(tok, tok_dir)
+
+    data_dir = tmp_path / "shards_milestone"
+    data_dir.mkdir()
+    write_packed_binary_shard(
+        [[1, 2, 3, 4, 5, 6, 7, 8] * 4] * 4,
+        data_dir,
+        shard_id="stage1_00000",
+        vocab_size=len(tok),
+    )
+
+    repo_files: dict[str, bytes] = {}
+
+    class _FakeHfApi:
+        def __init__(self, token=None):
+            del token
+
+        def create_repo(self, **kwargs):
+            del kwargs
+
+        def upload_folder(self, *, folder_path: str, path_in_repo: str, **kwargs):
+            del kwargs
+            for f in Path(folder_path).rglob("*"):
+                if f.is_file():
+                    rel = f.relative_to(folder_path).as_posix()
+                    repo_files[f"{path_in_repo}/{rel}"] = f.read_bytes()
+
+        def list_repo_files(self, **kwargs):
+            del kwargs
+            return list(repo_files.keys())
+
+        def delete_folder(self, **kwargs):
+            del kwargs
+
+    import huggingface_hub
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", _FakeHfApi)
+    monkeypatch.setattr(
+        huggingface_hub,
+        "list_repo_files",
+        lambda **kwargs: list(repo_files.keys()),
+    )
+
+    def _fake_snapshot(*, repo_id: str, repo_type: str, local_dir: str, allow_patterns, **kwargs):
+        del repo_id, repo_type, kwargs
+        prefix = allow_patterns[0].rstrip("*")
+        for rel, data in repo_files.items():
+            if rel.startswith(prefix):
+                dst = Path(local_dir) / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(data)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", _fake_snapshot)
+
+    # VM1: max_tokens=64 (full LR horizon), stop_at_tokens=32 (milestone stop at step 2 with batch_size=1, seq_len=16).
+    out_vm1 = tmp_path / "vm1_milestone"
+    rc1 = train_stage.main(
+        [
+            "--stage",
+            "stage1",
+            "--arch-preset",
+            "trainlm_qna_85m",
+            "--vocab-size",
+            str(len(tok)),
+            "--max-seq-len",
+            "16",
+            "--data-dir",
+            str(data_dir),
+            "--tokenizer-dir",
+            str(tok_dir),
+            "--output-dir",
+            str(out_vm1),
+            "--max-tokens",
+            "64",
+            "--stop-at-tokens",
+            "32",
+            "--save-steps",
+            "100",
+            "--save-total-limit",
+            "2",
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "1",
+            "--logging-steps",
+            "1",
+            "--optim",
+            "adamw_torch",
+            "--no-compile",
+            "--no-bf16",
+            "--resume-from-checkpoint",
+            "auto",
+            "--hf-checkpoint-repo",
+            "user/qna-ckpts",
+            "--hf-checkpoint-prefix",
+            "milestone_s1",
+        ]
+    )
+    assert rc1 == 0
+    assert (out_vm1 / "checkpoint-2").is_dir()
+    assert f"milestone_s1/checkpoint-2/metrics.jsonl" in repo_files
+    assert f"milestone_s1/final_model/metrics.jsonl" in repo_files
+
+    # VM2: fresh empty output dir, auto-resumes from HF checkpoint-2 + metrics.jsonl, runs to 64 tokens.
+    out_vm2 = tmp_path / "vm2_milestone"
+    rc2 = train_stage.main(
+        [
+            "--stage",
+            "stage1",
+            "--arch-preset",
+            "trainlm_qna_85m",
+            "--vocab-size",
+            str(len(tok)),
+            "--max-seq-len",
+            "16",
+            "--data-dir",
+            str(data_dir),
+            "--tokenizer-dir",
+            str(tok_dir),
+            "--output-dir",
+            str(out_vm2),
+            "--max-tokens",
+            "64",
+            "--stop-at-tokens",
+            "64",
+            "--save-steps",
+            "100",
+            "--save-total-limit",
+            "2",
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "1",
+            "--logging-steps",
+            "1",
+            "--optim",
+            "adamw_torch",
+            "--no-compile",
+            "--no-bf16",
+            "--resume-from-checkpoint",
+            "auto",
+            "--hf-checkpoint-repo",
+            "user/qna-ckpts",
+            "--hf-checkpoint-prefix",
+            "milestone_s1",
+        ]
+    )
+    assert rc2 == 0
+    vm2_metrics = out_vm2 / "metrics.jsonl"
+    assert vm2_metrics.is_file()
+    rows = [json.loads(line) for line in vm2_metrics.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [row["step"] for row in rows] == [1, 2, 3, 4]
+    assert rows[-1]["tokens"] == 64
+
