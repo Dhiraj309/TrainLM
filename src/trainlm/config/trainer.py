@@ -26,6 +26,10 @@ class TrainerConfig:
 
     max_tokens: int | None = None
 
+    # Optional milestone token threshold: stops cleanly and saves checkpoint
+    # without altering max_tokens LR schedule horizon.
+    stop_at_tokens: int | None = None
+
     # Maximum number of training batches to consume. Public epoch budgets are
     # resolved to this finite cursor before the engine starts.
     max_train_batches: int | None = None
@@ -65,6 +69,12 @@ class TrainerConfig:
             or self.gradient_accumulation_steps < 1
         ):
             raise ValueError("gradient_accumulation_steps must be positive.")
+        if self.stop_at_tokens is not None and (
+            isinstance(self.stop_at_tokens, bool)
+            or not isinstance(self.stop_at_tokens, int)
+            or self.stop_at_tokens < 1
+        ):
+            raise ValueError("stop_at_tokens must be positive when configured.")
         if self.max_train_batches is not None and (
             isinstance(self.max_train_batches, bool)
             or not isinstance(self.max_train_batches, int)

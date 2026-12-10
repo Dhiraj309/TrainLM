@@ -384,6 +384,10 @@ def pull_latest_hf_checkpoint(
         if target_dir.exists():
             shutil.rmtree(target_dir)
         shutil.move(str(downloaded_ckpt), str(target_dir))
+        ckpt_metrics = target_dir / "metrics.jsonl"
+        root_metrics = out_root / "metrics.jsonl"
+        if ckpt_metrics.is_file() and not root_metrics.is_file():
+            shutil.copy2(ckpt_metrics, root_metrics)
     finally:
         if staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
@@ -438,6 +442,9 @@ class HFCheckpointSyncCallback(TrainerCallback):
             fut.result()
 
     def _upload_step(self, ckpt_dir: Path, step: int) -> bool:
+        metrics_src = self.output_dir / "metrics.jsonl"
+        if metrics_src.is_file():
+            shutil.copy2(metrics_src, ckpt_dir / "metrics.jsonl")
         path_in_repo = (
             f"{self.hf_prefix}/{ckpt_dir.name}" if self.hf_prefix else ckpt_dir.name
         )

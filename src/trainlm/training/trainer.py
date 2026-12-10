@@ -407,15 +407,45 @@ class Trainer:
                         if self.state.phase == TrainerPhase.STOPPING:
                             self.state.transition(TrainerPhase.FINALIZED)
 
+    def _active_token_budget(self) -> int | None:
+        """Return the effective stopping token threshold (min of max_tokens and stop_at_tokens)."""
+        trainer = self.config.trainer
+        max_tok = getattr(trainer, "max_tokens", None)
+        stop_tok = getattr(trainer, "stop_at_tokens", None)
+        if max_tok is not None and stop_tok is not None:
+            return min(int(max_tok), int(stop_tok))
+        if max_tok is not None:
+            return int(max_tok)
+        if stop_tok is not None:
+            return int(stop_tok)
+        return None
+
+    def _reached_milestone_stop(self) -> bool:
+        stop_tok = getattr(self.config.trainer, "stop_at_tokens", None)
+        if stop_tok is None:
+            return False
+        seen = (
+            self._global_tokens_seen
+            if self._global_tokens_seen is not None
+            else self.state.tokens_seen
+        )
+        return seen >= int(stop_tok)
+
     def _save_final_training_checkpoint(self) -> None:
         """Save a terminal or SIGTERM emergency step checkpoint when needed."""
         checkpoint = getattr(self.config, "checkpoint", None)
         save_interval = getattr(checkpoint, "save_training_every_steps", None)
         save_at_epoch_end = getattr(checkpoint, "save_training_at_epoch_end", False)
         preempted = self._sigterm_event.is_set()
+        milestone_stopped = self._reached_milestone_stop()
         if (
             self.state.phase == TrainerPhase.FAILED
-            or (not preempted and save_interval is None and not save_at_epoch_end)
+            or (
+                not preempted
+                and not milestone_stopped
+                and save_interval is None
+                and not save_at_epoch_end
+            )
             or self._checkpoint_saver is None
             or self.state.step < 1
             or self._last_checkpoint_step == self.state.step
@@ -439,14 +469,15 @@ class Trainer:
             and self.state.micro_step >= max_train_batches
         ):
             return True
+        token_budget = self._active_token_budget()
         if (
-            trainer.max_tokens is not None
+            token_budget is not None
             and (
                 self._global_tokens_seen
                 if self._global_tokens_seen is not None
                 else self.state.tokens_seen
             )
-            >= trainer.max_tokens
+            >= token_budget
         ):
             return True
         return False
@@ -454,7 +485,7 @@ class Trainer:
     def _initialize_global_token_budget(self) -> None:
         """Restore the global token counter from per-rank checkpoint state."""
 
-        if self.config.trainer.max_tokens is None:
+        if self._active_token_budget() is None:
             self._global_tokens_seen = None
             return
         self._global_tokens_seen = self._sum_tokens(self.state.tokens_seen)
@@ -962,7 +993,7 @@ class Trainer:
                         micro_steps += 1
                         token_count = counts.supervised_tokens
                         stop_after_microbatch = False
-                        max_tokens = self.config.trainer.max_tokens
+                        max_tokens = self._active_token_budget()
                         if max_tokens is not None:
                             global_microbatch_tokens = self._global_microbatch_tokens(
                                 local_tokens=token_count,
@@ -1025,7 +1056,7 @@ class Trainer:
             micro_steps += 1
             token_count = result.tokens.supervised_tokens
             stop_after_microbatch = False
-            max_tokens = self.config.trainer.max_tokens
+            max_tokens = self._active_token_budget()
             if max_tokens is not None:
                 global_microbatch_tokens = self._global_microbatch_tokens(
                     local_tokens=token_count,

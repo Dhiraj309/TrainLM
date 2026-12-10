@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 from typing import Any
@@ -130,6 +131,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--max-tokens", type=int, default=None)
     parser.add_argument(
+        "--stop-at-tokens",
+        type=int,
+        default=None,
+        help="Optional milestone token threshold to save, sync to HF, and exit 0 without altering --max-tokens LR schedule.",
+    )
+    parser.add_argument(
         "--per-device-train-batch-size",
         "--batch-size",
         dest="per_device_train_batch_size",
@@ -174,6 +181,7 @@ def build_stage_training_arguments(
     no_compile: bool = False,
     max_steps_override: int | None = None,
     max_tokens_override: int | None = None,
+    stop_at_tokens_override: int | None = None,
     seq_len_override: int | None = None,
     distributed_strategy_override: str | None = None,
     batch_size_override: int | None = None,
@@ -268,6 +276,7 @@ def build_stage_training_arguments(
         sequence_length=seq_len,
         max_steps=resolved_max_steps,
         max_tokens=resolved_max_tokens,
+        stop_at_tokens=stop_at_tokens_override,
         num_train_epochs=resolved_epochs,
         optim=str(optim_override or cfg.get("optim", "muon")),
         learning_rate=resolved_lr,
@@ -484,6 +493,7 @@ def main(argv: list[str] | None = None) -> int:
         no_compile=args.no_compile,
         max_steps_override=args.max_steps,
         max_tokens_override=args.max_tokens,
+        stop_at_tokens_override=args.stop_at_tokens,
         seq_len_override=effective_seq_len,
         distributed_strategy_override=args.distributed_strategy,
         batch_size_override=args.per_device_train_batch_size,
@@ -591,6 +601,9 @@ def main(argv: list[str] | None = None) -> int:
             trainer.model, tokenizer, final_dir
         )
         if args.hf_checkpoint_repo is not None:
+            metrics_src = out_root / "metrics.jsonl"
+            if metrics_src.is_file():
+                shutil.copy2(metrics_src, final_dir / "metrics.jsonl")
             prefix = args.hf_checkpoint_prefix.strip("/") if args.hf_checkpoint_prefix else ""
             upload_checkpoint_directory(
                 final_dir,
