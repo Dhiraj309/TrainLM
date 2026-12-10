@@ -48,11 +48,18 @@ def test_trainer_prints_step_logs_by_default_and_respects_quiet(tmp_path, capsys
             logging_verbosity="normal",
         ),
     )
+    from trainlm.api import format_console_step_metrics
+
     trainer.train()
     out = capsys.readouterr().out
-    assert "step 2/4 | loss=" in out
-    assert "step 4/4 | loss=" in out
+    assert "step 2/4 | " in out
+    assert "step 4/4 | " in out
+    assert " | tok=" in out
+    assert " | loss=" in out
+    assert " | ppl=" in out
+    assert " | lr=" in out
     assert "tok/s" in out
+    assert " | wait=" in out
 
     quiet_trainer = TrainLMTrainer(
         model=_TinyModel(),
@@ -70,3 +77,22 @@ def test_trainer_prints_step_logs_by_default_and_respects_quiet(tmp_path, capsys
     quiet_trainer.train()
     quiet_out = capsys.readouterr().out
     assert quiet_out == ""
+
+    exact_line = format_console_step_metrics(
+        step=160,
+        total_tokens=250_000_000,
+        metrics={
+            "tokens_seen": 15_700_000.0,
+            "loss": 6.2902,
+            "grad_norm": 0.84,
+            "learning_rate": 3.0e-4,
+            "train_tokens_per_second": 94_000.0,
+            "non_embedding_mfu": 0.444,
+            "dataloader_wait_fraction": 0.0,
+        },
+        vram_gb=(14.2, 32.0),
+    )
+    assert exact_line == (
+        "step 160 | tok=15.7M/250M (6.3%) | loss=6.2902 | ppl=539.3 | gnorm=0.84 | "
+        "lr=3.00e-4 | 94.0k tok/s | mfu=44.4% | vram=14.2/32.0G | wait=0.0% | eta=42m"
+    )
