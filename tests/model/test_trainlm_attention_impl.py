@@ -76,7 +76,7 @@ def test_attn_impl_sdpa_bypasses_flex_attention(monkeypatch: pytest.MonkeyPatch)
     attn = attention_mod.TrainLMAttention(cfg, is_first_layer=True)
     hidden = torch.randn(1, 16, 128)
     pos_ids = torch.arange(16).unsqueeze(0)
-    out, _ = attn(
+    out = attn(
         hidden,
         position_ids=pos_ids,
         gpu_doc_mask=("flex_attention", object()),
