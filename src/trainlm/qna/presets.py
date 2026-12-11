@@ -284,6 +284,12 @@ def load_weights_only_checkpoint(
 
     if pack_doc_boundary_mask is not None:
         model.config.pack_doc_boundary_mask = bool(pack_doc_boundary_mask)
+    if "attn_impl" in overrides and overrides["attn_impl"] is not None:
+        resolved_attn_impl = str(overrides["attn_impl"]).lower()
+        model.config.attn_impl = resolved_attn_impl
+        for module in model.modules():
+            if hasattr(module, "attn_impl"):
+                module.attn_impl = resolved_attn_impl
     if isinstance(model.config, LaughLMLoopConfig):
         model.config.use_pallas_recurrent_norm = bool(use_pallas_recurrent_norm)
     apply_context_extension_overrides(

@@ -80,6 +80,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Enable/disable EOS doc-boundary masking on packed sequences.",
     )
+    parser.add_argument(
+        "--attn-impl",
+        choices=("auto", "flex", "sdpa"),
+        default="auto",
+        help="Attention backend: auto (default), flex (require compiled flex_attention), or sdpa (force native SDPA).",
+    )
     parser.add_argument("--data-dir", default=None, help="Packed binary shard directory.")
     parser.add_argument("--tokenizer-dir", default=None, help="Tokenizer directory.")
     parser.add_argument(
@@ -477,6 +483,7 @@ def main(argv: list[str] | None = None) -> int:
         pack_doc_boundary_mask=pack_doc_boundary,
         use_attn_output_gate=args.use_attn_output_gate,
         use_pallas_recurrent_norm=(not args.no_pallas_recurrent_norm) and accel_kind == "tpu",
+        attn_impl=args.attn_impl,
     )
     effective_seq_len = (
         int(args.max_seq_len)

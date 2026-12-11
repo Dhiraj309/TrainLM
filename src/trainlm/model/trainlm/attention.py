@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 from typing import Any, Tuple
 
 import torch
@@ -78,8 +79,18 @@ def _resolve_flex_attention() -> tuple[Any | None, Any | None]:
     return _FLEX_ATTENTION_FN, _FLEX_CREATE_BLOCK_MASK
 
 
+def _is_torch_compile_disabled() -> bool:
+    if os.environ.get("TORCH_COMPILE_DISABLE") == "1":
+        return True
+    dynamo = getattr(torch, "_dynamo", None)
+    dynamo_config = getattr(dynamo, "config", None)
+    return bool(getattr(dynamo_config, "disable", False))
+
+
 def _supports_fused_flex_attention(device: torch.device) -> bool:
     """Return True when CUDA SM >= 8.0 / ROCm (or mocked CPU unit tests) supports fused flex_attention."""
+    if _is_torch_compile_disabled():
+        return False
     if getattr(device, "type", "cpu") != "cuda":
         return False
     if getattr(getattr(torch, "version", None), "hip", None):
@@ -147,8 +158,19 @@ def build_gpu_doc_mask(
     *,
     head_dim: int,
     dropout_p: float = 0.0,
+    attn_impl: str = "auto",
 ) -> tuple[str, Any] | None:
     """Build a reusable CUDA/ROCm varlen or flex_attention BlockMask from packed ``segment_ids``."""
+    resolved_impl = str(attn_impl or "auto").lower()
+    if resolved_impl not in {"auto", "flex", "sdpa"}:
+        raise ValueError(f"Unsupported attn_impl {attn_impl!r}; expected 'auto', 'flex', or 'sdpa'.")
+    if resolved_impl == "flex" and _is_torch_compile_disabled():
+        raise RuntimeError(
+            "attn_impl='flex' requires torch.compile, but torch.compile is disabled "
+            "(TORCH_COMPILE_DISABLE=1 or torch._dynamo.config.disable=True)."
+        )
+    if resolved_impl == "sdpa":
+        return None
     if segment_ids is None or not _is_cuda_device(segment_ids):
         return None
     batch_size, seq_len = segment_ids.shape
@@ -202,6 +224,9 @@ def build_gpu_doc_mask(
             return ("flex_attention", block_mask)
         except (RuntimeError, ValueError, TypeError, NotImplementedError):
             return None
+
+    if resolved_impl == "flex":
+        return _try_flex_block_mask()
 
     if compiling:
         flex_result = _try_flex_block_mask()
@@ -385,6 +410,7 @@ class TrainLMAttention(nn.Module):
         self.head_dim = config.head_dim
         self.num_key_value_groups = config.num_key_value_groups
         self.attention_dropout = config.attention_dropout
+        self.attn_impl = str(getattr(config, "attn_impl", "auto") or "auto").lower()
 
         q_proj_size = (
             self.num_attention_heads
@@ -675,9 +701,19 @@ class TrainLMAttention(nn.Module):
         else:
             dropout_p = self.attention_dropout if self.training else 0.0
             is_gqa = self.num_key_value_heads != self.num_attention_heads
-            resolved_doc_mask = gpu_doc_mask if past_key_values is None else None
+            if self.attn_impl == "flex" and _is_torch_compile_disabled():
+                raise RuntimeError(
+                    "attn_impl='flex' requires torch.compile, but torch.compile is disabled "
+                    "(TORCH_COMPILE_DISABLE=1 or torch._dynamo.config.disable=True)."
+                )
+            resolved_doc_mask = (
+                None
+                if (past_key_values is not None or self.attn_impl == "sdpa")
+                else gpu_doc_mask
+            )
             if (
                 past_key_values is None
+                and self.attn_impl != "sdpa"
                 and resolved_doc_mask is None
                 and attention_mask is None
                 and segment_ids is not None
@@ -687,6 +723,7 @@ class TrainLMAttention(nn.Module):
                     segment_ids,
                     head_dim=self.head_dim,
                     dropout_p=dropout_p,
+                    attn_impl=self.attn_impl,
                 )
 
             dispatched_attn_output: torch.Tensor | None = None

@@ -72,6 +72,7 @@ class TrainLMConfig(PretrainedConfig):
         deep_init_scale: bool = False,
         mtp_num_heads: int = 0,
         mtp_loss_weight: float = 0.2,
+        attn_impl: str = "auto",
         use_cache: bool = True,
         **kwargs,
     ) -> None:
@@ -143,6 +144,7 @@ class TrainLMConfig(PretrainedConfig):
         self.deep_init_scale = deep_init_scale
         self.mtp_num_heads = int(mtp_num_heads)
         self.mtp_loss_weight = float(mtp_loss_weight)
+        self.attn_impl = str(attn_impl or "auto").lower()
 
         self._validate()
 
@@ -246,6 +248,9 @@ class TrainLMConfig(PretrainedConfig):
             raise ValueError("'mtp_num_heads' must be 0 or 1.")
         if self.mtp_loss_weight < 0.0:
             raise ValueError("'mtp_loss_weight' must be >= 0.0.")
+
+        if self.attn_impl not in {"auto", "flex", "sdpa"}:
+            raise ValueError("'attn_impl' must be one of 'auto', 'flex', or 'sdpa'.")
 
         if self.doc_boundary_eos_token_id is not None:
             if isinstance(self.doc_boundary_eos_token_id, bool) or not isinstance(
