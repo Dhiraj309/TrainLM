@@ -21,20 +21,20 @@ def test_supports_fused_flex_attention_respects_torch_compile_disable_env(
     fake_device = SimpleNamespace(type="cuda")
 
     monkeypatch.delenv("TORCH_COMPILE_DISABLE", raising=False)
-    monkeypatch.setattr(attention_mod.torch._dynamo.config, "disable", False)
+    monkeypatch.setattr(attention_mod.torch._dynamo, "config", SimpleNamespace(disable=False))
     assert attention_mod._supports_fused_flex_attention(fake_device) is True
 
     monkeypatch.setenv("TORCH_COMPILE_DISABLE", "1")
     assert attention_mod._supports_fused_flex_attention(fake_device) is False
 
     monkeypatch.delenv("TORCH_COMPILE_DISABLE", raising=False)
-    monkeypatch.setattr(attention_mod.torch._dynamo.config, "disable", True)
+    monkeypatch.setattr(attention_mod.torch._dynamo, "config", SimpleNamespace(disable=True))
     assert attention_mod._supports_fused_flex_attention(fake_device) is False
 
 
 def test_attn_impl_sdpa_bypasses_flex_attention(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TORCH_COMPILE_DISABLE", raising=False)
-    monkeypatch.setattr(attention_mod.torch._dynamo.config, "disable", False)
+    monkeypatch.setattr(attention_mod.torch._dynamo, "config", SimpleNamespace(disable=False))
     monkeypatch.setattr(attention_mod.torch.cuda, "is_available", lambda: False)
 
     flex_called = False
