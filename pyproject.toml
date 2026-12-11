@@ -42,7 +42,6 @@ classifiers = [
 dependencies = [
     "huggingface-hub>=1.5,<2",
     "PyYAML>=6,<7",
-    "torch>=2.9,<2.15",
     "transformers>=5.15,<6",
 ]
 
@@ -50,6 +49,16 @@ dependencies = [
 trainlm = "trainlm.cli:main"
 
 [project.optional-dependencies]
+cuda = [
+    "torch>=2.5.0",
+]
+rocm = [
+    "torch>=2.5.0",
+]
+tpu = [
+    "torch>=2.5.0",
+    "torch_xla[tpu]>=2.5.0",
+]
 pretraining = [
     "datasets>=3,<5",
     "tokenizers>=0.21,<1",
@@ -70,24 +79,36 @@ tpu-pallas = [
 profiling = [
     "tensorboard>=2.18,<3",
 ]
-rocm = [
-    "accelerate>=1,<2",
-    "datasets>=3,<5",
-    "huggingface-hub>=1.5,<2",
-    "protobuf>=4",
-    "PyYAML>=6,<7",
-    "safetensors>=0.4",
-    "sentencepiece>=0.2",
-    "tokenizers>=0.21,<1",
-    "tqdm>=4.66",
-    "transformers>=5.15,<6",
-]
 dev = [
     "jsonschema>=4.23,<5",
     "pytest>=8,<10",
     "pytest-cov>=6,<8",
     "tomli>=2.2,<3; python_version < '3.11'",
 ]
+
+[tool.uv]
+conflicts = [
+    [
+        { extra = "cuda" },
+        { extra = "rocm" },
+    ],
+]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu126", extra = "cuda" },
+    { index = "pytorch-rocm72", extra = "rocm" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-rocm72"
+url = "https://download.pytorch.org/whl/rocm7.2"
+explicit = true
 
 [tool.setuptools]
 package-dir = { "" = "src" }

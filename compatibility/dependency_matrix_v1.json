@@ -6,9 +6,8 @@
   "core_contract": {
     "python": ">=3.10",
     "huggingface-hub": ">=1.5,<2",
-    "torch": ">=2.9,<2.15",
     "transformers": ">=5.15,<6",
-    "policy": "CPU compatibility CI covers the minimum and current profiles. TPU certification uses exact backend profiles."
+    "policy": "CPU compatibility CI covers the minimum and current profiles. Backend PyTorch wheels are installed via optional extras (cuda, rocm, tpu) or pre-built containers."
   },
   "profiles": {
     "core-minimum": {
