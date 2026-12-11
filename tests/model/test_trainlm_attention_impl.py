@@ -9,11 +9,6 @@ from trainlm.config import TrainLMConfig
 from trainlm.model.trainlm import attention as attention_mod
 
 
-def _fake_cuda_tensor(shape: tuple[int, ...], *, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
-    tensor = torch.zeros(shape, dtype=dtype)
-    return tensor
-
-
 def test_supports_fused_flex_attention_respects_torch_compile_disable_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
