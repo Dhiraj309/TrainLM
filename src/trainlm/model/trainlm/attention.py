@@ -38,6 +38,15 @@ def _probe_flash_attn_varlen_func() -> Any | None:
         return None
 
 
+def _resolve_torch_varlen_attn() -> Any | None:
+    try:
+        from torch.nn.attention.varlen import varlen_attn  # type: ignore[import-not-found]
+
+        return varlen_attn if callable(varlen_attn) else None
+    except Exception:
+        return None
+
+
 def _probe_flex_enable_gqa(flex_fn: Any | None) -> bool:
     if not callable(flex_fn):
         return False
@@ -150,6 +159,29 @@ def compute_segment_cu_seqlens(segment_ids: torch.Tensor) -> tuple[torch.Tensor,
     return cu_seqlens, max_seqlen
 
 
+def compute_segment_cu_seqlens_static(segment_ids: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """Compute ``int32`` ``cu_seqlens`` with static ``max_seqlen = seq_len`` and zero ``.item()`` calls."""
+    if segment_ids.ndim != 2:
+        raise ValueError("segment_ids must have shape (batch_size, sequence_length).")
+    batch_size, seq_len = segment_ids.shape
+    if seq_len == 0:
+        return segment_ids.new_zeros((batch_size + 1,), dtype=torch.int32), 0
+    is_start = torch.zeros_like(segment_ids, dtype=torch.bool)
+    is_start[:, 0] = True
+    if seq_len > 1:
+        is_start[:, 1:] = segment_ids[:, 1:] != segment_ids[:, :-1]
+    starts = torch.nonzero(is_start.reshape(-1), as_tuple=False).reshape(-1).to(torch.int32)
+    total_tokens = segment_ids.new_tensor([batch_size * seq_len], dtype=torch.int32)
+    cu_seqlens = torch.cat([starts, total_tokens], dim=0)
+    mark_dyn = getattr(getattr(torch, "_dynamo", None), "mark_dynamic", None)
+    if callable(mark_dyn) and not _is_torch_compiling():
+        try:
+            mark_dyn(cu_seqlens, 0)
+        except Exception:
+            pass
+    return cu_seqlens, int(seq_len)
+
+
 def _is_cuda_device(tensor: torch.Tensor) -> bool:
     return getattr(tensor.device, "type", "cpu") == "cuda"
 
@@ -163,8 +195,10 @@ def build_gpu_doc_mask(
 ) -> tuple[str, Any] | None:
     """Build a reusable CUDA/ROCm varlen or flex_attention BlockMask from packed ``segment_ids``."""
     resolved_impl = str(attn_impl or "auto").lower()
-    if resolved_impl not in {"auto", "flex", "sdpa"}:
-        raise ValueError(f"Unsupported attn_impl {attn_impl!r}; expected 'auto', 'flex', or 'sdpa'.")
+    if resolved_impl not in {"auto", "flex", "sdpa", "varlen"}:
+        raise ValueError(
+            f"Unsupported attn_impl {attn_impl!r}; expected 'auto', 'flex', 'sdpa', or 'varlen'."
+        )
     if resolved_impl == "flex" and _is_torch_compile_disabled():
         raise RuntimeError(
             "attn_impl='flex' requires torch.compile, but torch.compile is disabled "
@@ -177,6 +211,12 @@ def build_gpu_doc_mask(
     batch_size, seq_len = segment_ids.shape
     if seq_len <= 0:
         return None
+
+    if resolved_impl == "varlen":
+        torch_varlen_fn = _resolve_torch_varlen_attn()
+        if callable(torch_varlen_fn):
+            cu_seqlens, max_seqlen = compute_segment_cu_seqlens_static(segment_ids)
+            return ("torch_varlen", (cu_seqlens, max_seqlen))
 
     compiling = _is_torch_compiling()
     flex_fn, create_mask_fn = _resolve_flex_attention()
@@ -740,6 +780,23 @@ class TrainLMAttention(nn.Module):
                     attn_impl=self.attn_impl,
                 )
 
+            if (
+                past_key_values is None
+                and self.attn_impl == "varlen"
+                and resolved_doc_mask is None
+                and attention_mask is None
+                and _is_cuda_device(query_states)
+                and callable(_resolve_torch_varlen_attn())
+            ):
+                uniform_cu = torch.arange(
+                    0,
+                    (batch_size + 1) * sequence_length,
+                    sequence_length,
+                    device=query_states.device,
+                    dtype=torch.int32,
+                )
+                resolved_doc_mask = ("torch_varlen", (uniform_cu, int(sequence_length)))
+
             dispatched_attn_output: torch.Tensor | None = None
             if (
                 resolved_doc_mask is not None
@@ -747,7 +804,80 @@ class TrainLMAttention(nn.Module):
                 and _is_cuda_device(query_states)
             ):
                 mask_kind, mask_payload = resolved_doc_mask
-                if mask_kind == "flash_varlen":
+                if mask_kind == "torch_varlen":
+                    torch_varlen_fn = _resolve_torch_varlen_attn()
+                    if callable(torch_varlen_fn):
+                        cu_seqlens, max_seqlen = mask_payload
+                        q_flat = (
+                            query_states.transpose(1, 2)
+                            .reshape(
+                                batch_size * sequence_length,
+                                self.num_attention_heads,
+                                self.head_dim,
+                            )
+                            .contiguous()
+                        )
+                        k_src = key_states
+                        v_src = value_states
+                        supports_gqa = _probe_flex_enable_gqa(torch_varlen_fn)
+                        if is_gqa and not supports_gqa:
+                            k_src = _repeat_kv(k_src, self.num_key_value_groups)
+                            v_src = _repeat_kv(v_src, self.num_key_value_groups)
+                        k_flat = (
+                            k_src.transpose(1, 2)
+                            .reshape(
+                                batch_size * sequence_length,
+                                k_src.shape[1],
+                                self.head_dim,
+                            )
+                            .contiguous()
+                        )
+                        v_flat = (
+                            v_src.transpose(1, 2)
+                            .reshape(
+                                batch_size * sequence_length,
+                                v_src.shape[1],
+                                self.head_dim,
+                            )
+                            .contiguous()
+                        )
+                        varlen_kwargs: dict[str, Any] = {
+                            "is_causal": True,
+                            "window_size": (-1, 0),
+                        }
+                        if supports_gqa:
+                            varlen_kwargs["enable_gqa"] = is_gqa
+                        try:
+                            varlen_out = torch_varlen_fn(
+                                q_flat,
+                                k_flat,
+                                v_flat,
+                                cu_seqlens,
+                                cu_seqlens,
+                                int(max_seqlen),
+                                int(max_seqlen),
+                                **varlen_kwargs,
+                            )
+                        except TypeError:
+                            varlen_kwargs.pop("window_size", None)
+                            varlen_out = torch_varlen_fn(
+                                q_flat,
+                                k_flat,
+                                v_flat,
+                                cu_seqlens,
+                                cu_seqlens,
+                                int(max_seqlen),
+                                int(max_seqlen),
+                                **varlen_kwargs,
+                            )
+                        _assert_finite(varlen_out, "attention.torch_varlen")
+                        dispatched_attn_output = varlen_out.reshape(
+                            batch_size,
+                            sequence_length,
+                            self.num_attention_heads,
+                            self.head_dim,
+                        )
+                elif mask_kind == "flash_varlen":
                     varlen_fn = _resolve_flash_attn_varlen_func()
                     if callable(varlen_fn):
                         cu_seqlens, max_seqlen = mask_payload

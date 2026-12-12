@@ -516,7 +516,7 @@ def test_ephemeral_hf_checkpoint_resume_and_retention_contracts(tmp_path: Path) 
 def test_rocm_multi_backend_and_attn_impl_contracts() -> None:
     train_stage_src = (REPO_ROOT / "scripts" / "qna" / "train_stage.py").read_text(encoding="utf-8")
     assert "--attn-impl" in train_stage_src
-    assert '"auto", "flex", "sdpa"' in train_stage_src
+    assert '"auto", "flex", "sdpa", "varlen"' in train_stage_src
 
     docker_script = REPO_ROOT / "scripts" / "rocm" / "run_docker.sh"
     assert docker_script.is_file()

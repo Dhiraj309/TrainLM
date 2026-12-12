@@ -247,3 +247,131 @@ def test_document_count_manifest_fallback(tmp_path: Path) -> None:
     arr = array("Q", [0, 10, 25, 40, 100])
     doc_file.write_bytes(arr.tobytes())
     assert infer_document_count_from_offsets(doc_file) == 4
+
+
+def test_no_lru_cache_and_opt_in_liger_default() -> None:
+    src_dir = Path(__file__).resolve().parents[2] / "src" / "trainlm"
+    fused_src = (src_dir / "model" / "trainlm" / "fused_ops.py").read_text(encoding="utf-8")
+    chunked_src = (src_dir / "tasks" / "chunked_loss.py").read_text(encoding="utf-8")
+    assert "@lru_cache" not in fused_src
+    assert "@lru_cache" not in chunked_src
+    assert fused_ops.is_liger_kernels_enabled() is False
+
+
+def test_rtx_5090_mfu_lookup_and_calculation() -> None:
+    from trainlm.benchmark.mfu import calculate_mfu
+    from trainlm.training.performance import _resolve_hardware_peak
+
+    peak_bf16, _ = _resolve_hardware_peak(
+        device_type="cuda",
+        device_name="NVIDIA GeForce RTX 5090",
+        precision="bf16",
+    )
+    assert peak_bf16 == 209_500_000_000_000.0
+    peak_fp8, _ = _resolve_hardware_peak(
+        device_type="cuda",
+        device_name="NVIDIA GeForce RTX 5090",
+        precision="fp8",
+    )
+    assert peak_fp8 == 419_000_000_000_000.0
+
+    mfu = calculate_mfu(
+        tokens_per_second=103_300.0,
+        flops_per_token=1.247e9,
+        peak_flops_per_device=peak_bf16,
+        device_count=1,
+    )
+    assert mfu == pytest.approx(0.615, abs=0.005)
+
+
+def test_selective_op_and_selective_layer_checkpointing_cpu() -> None:
+    from trainlm.model.trainlm.modeling_trainlm import (
+        _build_selective_op_save_set,
+        configure_activation_checkpointing,
+    )
+
+    save_ops = _build_selective_op_save_set()
+    assert len(save_ops) > 0
+
+    cfg = TrainLMConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        intermediate_size=128,
+        max_position_embeddings=32,
+    )
+    model_ref = TrainLMForCausalLM(cfg)
+    model_ref.train()
+    input_ids = torch.randint(0, 128, (2, 16))
+    labels = input_ids.clone()
+    loss_ref = model_ref(input_ids=input_ids, labels=labels).loss
+    loss_ref.backward()
+
+    model_op = TrainLMForCausalLM(cfg)
+    model_op.load_state_dict(model_ref.state_dict())
+    model_op.train()
+    configure_activation_checkpointing(model_op, mode="selective_op")
+    assert model_op.model.layers[0].gradient_checkpointing is True
+    loss_op = model_op(input_ids=input_ids, labels=labels).loss
+    loss_op.backward()
+    assert torch.allclose(loss_op, loss_ref, atol=1e-5)
+
+    model_layer = TrainLMForCausalLM(cfg)
+    model_layer.load_state_dict(model_ref.state_dict())
+    model_layer.train()
+    configure_activation_checkpointing(model_layer, mode="selective_layer", every_n_layers=2)
+    assert [layer.gradient_checkpointing for layer in model_layer.model.layers] == [True, False, True, False]
+    loss_layer = model_layer(input_ids=input_ids, labels=labels).loss
+    loss_layer.backward()
+    assert torch.allclose(loss_layer, loss_ref, atol=1e-5)
+
+
+def test_varlen_cu_seqlens_static_no_item(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _forbid_item(self, *args, **kwargs):
+        raise AssertionError("Unexpected Tensor.item() host sync in compute_segment_cu_seqlens_static")
+
+    monkeypatch.setattr(torch.Tensor, "item", _forbid_item)
+    segment_ids = torch.tensor([[0, 0, 1, 1, 1, 2], [0, 1, 1, 2, 2, 2]], dtype=torch.int32)
+    cu_seqlens, max_seqlen = attention_mod.compute_segment_cu_seqlens_static(segment_ids)
+    assert max_seqlen == 6
+    assert cu_seqlens.dtype == torch.int32
+    assert cu_seqlens.tolist() == [0, 2, 5, 6, 7, 9, 12]
+
+
+def test_train_stage_pr_a_cli_flags() -> None:
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "qna" / "train_stage.py"
+    spec = importlib.util.spec_from_file_location("train_stage_cli_test", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    args = mod.parse_args(
+        [
+            "--stage",
+            "stage1",
+            "--arch",
+            "trainlm_small_165m",
+            "--use-liger-kernels",
+            "--loss-implementation",
+            "chunked_linear",
+            "--activation-checkpointing",
+            "selective_op",
+            "--checkpoint-every-n-layers",
+            "2",
+            "--attn-impl",
+            "varlen",
+            "--compile-mode",
+            "regional",
+        ]
+    )
+    assert args.use_liger_kernels is True
+    assert args.loss_implementation == "chunked_linear"
+    assert args.activation_checkpointing == "selective_op"
+    assert args.checkpoint_every_n_layers == 2
+    assert args.attn_impl == "varlen"
+    assert args.compile_mode == "regional"
+
