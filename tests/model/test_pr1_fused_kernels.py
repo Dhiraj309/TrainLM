@@ -185,6 +185,17 @@ def test_liger_flce_z_loss_parity_and_fallback(monkeypatch: pytest.MonkeyPatch) 
     liger_loss = flce(weight, shifted_h, shifted_l)
     assert torch.allclose(liger_loss, ref_loss, atol=1e-5)
 
+    autocast_states: list[bool] = []
+
+    def _capture_autocast(w, h, tgt):
+        autocast_states.append(torch.is_autocast_enabled(h.device.type))
+        return flce(w, h, tgt)
+
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        out_ac = chunked_loss._call_liger_flce(_capture_autocast, weight, shifted_h, shifted_l)
+    assert autocast_states == [False]
+    assert torch.allclose(out_ac, ref_loss, atol=1e-5)
+
     # Fallback when Liger lacks lse_square_scale for z_loss > 0
     class LegacyLigerFLCE:
         def __init__(self, *, ignore_index=-100, reduction="mean"):

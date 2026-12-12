@@ -76,6 +76,23 @@ def _build_liger_flce_loss(
         return None
 
 
+_compiler_disable = getattr(getattr(torch, "compiler", None), "disable", None)
+if not callable(_compiler_disable):
+    def _compiler_disable(fn):  # type: ignore[misc]
+        return fn
+
+
+@_compiler_disable
+def _call_liger_flce(
+    liger_flce: Any,
+    weight_compute: torch.Tensor,
+    hidden_compute: torch.Tensor,
+    shifted_labels: torch.Tensor,
+) -> Any:
+    with torch.autocast(device_type=hidden_compute.device.type, enabled=False):
+        return liger_flce(weight_compute, hidden_compute, shifted_labels)
+
+
 def _chunk_terms(
     hidden: torch.Tensor,
     weight: torch.Tensor,
@@ -243,7 +260,9 @@ def chunked_linear_aligned_cross_entropy(
                 if output_weight.dtype == compute_dtype
                 else output_weight.to(dtype=compute_dtype)
             )
-            flce_out = liger_flce(weight_compute, hidden_compute, shifted_labels)
+            flce_out = _call_liger_flce(
+                liger_flce, weight_compute, hidden_compute, shifted_labels
+            )
             if isinstance(flce_out, tuple):
                 return flce_out[0], (flce_out[1] if len(flce_out) > 1 else None)
             return flce_out, None
