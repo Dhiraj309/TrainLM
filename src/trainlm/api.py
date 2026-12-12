@@ -4282,6 +4282,8 @@ class TrainLMTrainer:
         dcp_dir = src_path / "dcp" if src_path.is_dir() else None
         meta_file = src_path / "trainer_meta.pt" if src_path.is_dir() else None
         if dcp_dir is not None and meta_file is not None and dcp_dir.is_dir() and meta_file.is_file():
+            import inspect
+            import torch.distributed as dist
             import torch.distributed.checkpoint as dcp  # type: ignore[import-not-found]
             from torch.distributed.checkpoint.state_dict import (  # type: ignore[import-not-found]
                 get_state_dict,
@@ -4294,7 +4296,11 @@ class TrainLMTrainer:
             )
             model_sd, optim_sd = get_state_dict(engine.model, engine.optimizer)
             dcp_state = {"model": model_sd, "optimizer": optim_sd}
-            dcp.load(dcp_state, checkpoint_id=str(dcp_dir))
+            load_params = inspect.signature(dcp.load).parameters
+            load_kwargs: dict[str, Any] = {"checkpoint_id": str(dcp_dir)}
+            if "no_dist" in load_params:
+                load_kwargs["no_dist"] = not (dist.is_available() and dist.is_initialized())
+            dcp.load(dcp_state, **load_kwargs)
             set_state_dict(
                 engine.model,
                 engine.optimizer,
