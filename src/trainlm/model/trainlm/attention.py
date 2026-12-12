@@ -371,7 +371,8 @@ def _apply_rotary_pos_emb(
     """
 
     if (
-        query.device.type == "cuda"
+        not _is_torch_compiling()
+        and query.device.type == "cuda"
         and key.device.type == "cuda"
         and cos.ndim == 4
         and cos.shape[1] == 1

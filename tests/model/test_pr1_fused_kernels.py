@@ -131,6 +131,17 @@ def test_functional_liger_dispatch_and_pytorch_fallback(monkeypatch: pytest.Monk
     assert torch.allclose(fused_ops.apply_fused_silu_mul(gate, up), F.silu(gate) * up)
     assert calls["rms"] == 0 and calls["silu"] == 0 and calls["rope"] == 0
 
+    # Verify _apply_rotary_pos_emb skips liger_rotary_pos_emb when _is_torch_compiling() is True
+    q = torch.randn(1, 2, 4, 8)
+    k = torch.randn(1, 1, 4, 8)
+    cos = torch.ones(1, 1, 4, 8)
+    sin = torch.zeros(1, 1, 4, 8)
+    monkeypatch.setattr(attention_mod, "_is_torch_compiling", lambda: True)
+    q_out, k_out = attention_mod._apply_rotary_pos_emb(q, k, cos, sin)
+    assert torch.allclose(q_out, q)
+    assert torch.allclose(k_out, k)
+    assert calls["rope"] == 0
+
 
 def test_liger_flce_z_loss_parity_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     torch.manual_seed(0)
