@@ -388,7 +388,7 @@ def test_torch_varlen_dispatch_signature_without_is_causal(monkeypatch: pytest.M
         max_position_embeddings=32,
         attn_impl="varlen",
     )
-    attn = attention_mod.TrainLMAttention(cfg, layer_idx=0)
+    attn = attention_mod.TrainLMAttention(cfg, is_first_layer=True)
     captured: dict[str, Any] = {}
 
     def _fake_varlen_attn(
