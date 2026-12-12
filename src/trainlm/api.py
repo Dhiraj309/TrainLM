@@ -3975,11 +3975,13 @@ class TrainLMTrainer:
                     "Exact iterable dataset resume requires "
                     "dataloader_num_workers=0."
                 )
-            saved_ws = (
-                dataset_state.get("world_size")
-                if isinstance(dataset_state, Mapping)
-                else None
-            )
+            saved_ws = None
+            if isinstance(dataset_state, Mapping):
+                cursor_dict = dataset_state.get("cursor")
+                if isinstance(cursor_dict, Mapping):
+                    saved_ws = cursor_dict.get("world_size")
+                if saved_ws is None:
+                    saved_ws = dataset_state.get("world_size")
             current_plan = getattr(getattr(dataset, "_partition", None), "plan", None)
             if (
                 is_dcp
