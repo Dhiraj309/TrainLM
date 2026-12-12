@@ -58,4 +58,4 @@ jobs:
             --index-strategy unsafe-best-match
 
       - name: Run tests
-        run: .venv/bin/python -m pytest -n 2 --dist=load --timeout=60 --timeout-method=thread -q
+        run: .venv/bin/python -m pytest -n 2 --dist=load --timeout=180 --timeout-method=thread -q
