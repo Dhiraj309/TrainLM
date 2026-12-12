@@ -104,13 +104,7 @@ class TrainLMRotaryEmbedding(nn.Module):
             Shape:
                 (batch_size, 1, sequence_length, head_dim)
         """
-        is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
-        compiling_now = bool(callable(is_compiling) and is_compiling())
-        if compiling_now:
-            req_len = max(int(position_ids.shape[-1]), self.max_position_embeddings)
-        else:
-            max_pos = int(position_ids.max().item()) + 1 if position_ids.numel() > 0 else 1
-            req_len = max(max_pos, int(position_ids.shape[-1]), self.max_position_embeddings)
+        req_len = max(int(position_ids.shape[-1]), self.max_position_embeddings)
 
         if (
             self._cos_cached is None
