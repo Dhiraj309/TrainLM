@@ -415,7 +415,7 @@ def test_torch_varlen_dispatch_signature_without_is_causal(monkeypatch: pytest.M
     hidden = torch.randn(2, 6, 64)
     pos = torch.arange(6).unsqueeze(0).expand(2, 6)
     segment_ids = torch.tensor([[0, 0, 1, 1, 1, 2], [0, 1, 1, 2, 2, 2]], dtype=torch.int32)
-    doc_mask = attention_mod.build_gpu_doc_mask(segment_ids, attn_impl="varlen")
+    doc_mask = attention_mod.build_gpu_doc_mask(segment_ids, head_dim=16, attn_impl="varlen")
     out = attn(hidden, pos, doc_mask=doc_mask)
     assert out.shape == (2, 6, 64)
     assert captured["q_shape"] == (12, 4, 16)
