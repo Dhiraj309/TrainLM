@@ -3844,7 +3844,8 @@ class TrainLMTrainer:
                     f"Training checkpoint {component_name} type does not match "
                     "the active trainer."
                 )
-        self._preflight_optimizer_state(engine.optimizer, payload["optimizer"])
+        if not is_dcp:
+            self._preflight_optimizer_state(engine.optimizer, payload["optimizer"])
         self._preflight_scheduler_state(
             engine.scheduler,
             payload["scheduler"],
