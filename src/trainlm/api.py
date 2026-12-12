@@ -4310,6 +4310,8 @@ class TrainLMTrainer:
                 set_state_dict,
             )
 
+            path = dcp_dir
+
             payload = torch.load(meta_file, map_location="cpu", weights_only=False)
             initial_state, dataset_state = self._preflight_training_checkpoint(
                 engine, payload, is_dcp=True
