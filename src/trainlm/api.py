@@ -3762,7 +3762,7 @@ class TrainLMTrainer:
         return path
 
     def _preflight_training_checkpoint(
-        self, engine: EngineTrainer, payload: object
+        self, engine: EngineTrainer, payload: object, *, is_dcp: bool = False
     ) -> tuple[Any, Any]:
         """Validate checkpoint compatibility before mutating trainer state."""
         if not isinstance(payload, Mapping):
@@ -3775,14 +3775,18 @@ class TrainLMTrainer:
         ):
             raise ValueError("Unsupported TrainLM training checkpoint schema.")
 
-        required = {
-            "model",
-            "optimizer",
-            "scheduler",
-            "runtime",
-            "trainer",
-            "cpu_rng_state",
-        }
+        required = (
+            {"scheduler", "runtime", "trainer", "cpu_rng_state"}
+            if is_dcp
+            else {
+                "model",
+                "optimizer",
+                "scheduler",
+                "runtime",
+                "trainer",
+                "cpu_rng_state",
+            }
+        )
         missing = required - payload.keys()
         if missing:
             raise ValueError(
@@ -3791,27 +3795,29 @@ class TrainLMTrainer:
             )
         self._preflight_run_configuration(payload)
 
-        model_payload = payload["model"]
-        if not isinstance(model_payload, Mapping):
-            raise ValueError("Training checkpoint model state must be a mapping.")
-        current_model_state = engine.model.state_dict()
-        if set(model_payload) != set(current_model_state):
-            raise ValueError(
-                "Training checkpoint model keys do not match the active model."
-            )
-        for key, current_value in current_model_state.items():
-            saved_value = model_payload[key]
-            if isinstance(current_value, torch.Tensor):
-                if not isinstance(saved_value, torch.Tensor):
-                    raise ValueError(
-                        f"Training checkpoint model value for {key!r} is not a tensor."
-                    )
-                if saved_value.shape != current_value.shape:
-                    raise ValueError(
-                        f"Training checkpoint model tensor shape mismatch for {key!r}."
-                    )
+        if not is_dcp:
+            model_payload = payload["model"]
+            if not isinstance(model_payload, Mapping):
+                raise ValueError("Training checkpoint model state must be a mapping.")
+            current_model_state = engine.model.state_dict()
+            if set(model_payload) != set(current_model_state):
+                raise ValueError(
+                    "Training checkpoint model keys do not match the active model."
+                )
+            for key, current_value in current_model_state.items():
+                saved_value = model_payload[key]
+                if isinstance(current_value, torch.Tensor):
+                    if not isinstance(saved_value, torch.Tensor):
+                        raise ValueError(
+                            f"Training checkpoint model value for {key!r} is not a tensor."
+                        )
+                    if saved_value.shape != current_value.shape:
+                        raise ValueError(
+                            f"Training checkpoint model tensor shape mismatch for {key!r}."
+                        )
 
-        for name in ("optimizer", "scheduler", "runtime", "trainer"):
+        meta_names = ("scheduler", "runtime", "trainer") if is_dcp else ("optimizer", "scheduler", "runtime", "trainer")
+        for name in meta_names:
             if not isinstance(payload[name], Mapping):
                 raise ValueError(f"Training checkpoint {name} state must be a mapping.")
         for name, component in (
@@ -4284,7 +4290,7 @@ class TrainLMTrainer:
 
             payload = torch.load(meta_file, map_location="cpu", weights_only=False)
             initial_state, dataset_state = self._preflight_training_checkpoint(
-                engine, payload
+                engine, payload, is_dcp=True
             )
             model_sd, optim_sd = get_state_dict(engine.model, engine.optimizer)
             dcp_state = {"model": model_sd, "optimizer": optim_sd}
