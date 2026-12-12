@@ -58,4 +58,4 @@ jobs:
             --index-strategy unsafe-best-match
 
       - name: Run tests
-        run: timeout 480s .venv/bin/python -m pytest -n auto --dist=loadscope -o faulthandler_timeout=90 -q
+        run: timeout -k 10s 480s .venv/bin/python -m pytest -n 2 --dist=loadscope -o faulthandler_timeout=90 -q
