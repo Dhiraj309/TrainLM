@@ -60,10 +60,11 @@ class TorchRuntime:
         if dist is None or not callable(getattr(dist, "is_available", None)) or not dist.is_available():
             return
         env_world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        has_rendezvous = bool(os.environ.get("MASTER_ADDR"))
         already_initialized = bool(
             callable(getattr(dist, "is_initialized", None)) and dist.is_initialized()
         )
-        if not already_initialized and not (auto_init_distributed and env_world_size > 1):
+        if not already_initialized and not (auto_init_distributed and env_world_size > 1 and has_rendezvous):
             return
 
         if already_initialized:

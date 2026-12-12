@@ -225,7 +225,8 @@ def test_fsdp2_distributed_muon_uneven_shard_safety() -> None:
 
 
 def test_packed_bin_dataset_disjoint_ranks(tmp_path: Path) -> None:
-    from trainlm.data import PackedBinDataset, write_packed_binary_shard
+    from trainlm.data import PackedBinDataset
+    from trainlm.data.writer import write_packed_binary_shard
 
     docs = [[(i * 17 + j) % 128 for j in range(16)] for i in range(64)]
     write_packed_binary_shard(
@@ -293,7 +294,7 @@ def test_fsdp2_dcp_topology_reshard_2_to_1(tmp_path: Path) -> None:
     shard_dir = tmp_path / "shards"
     out_dir = tmp_path / "run"
     docs = [[(i * 13 + j) % 128 for j in range(16)] for i in range(64)]
-    from trainlm.data import write_packed_binary_shard
+    from trainlm.data.writer import write_packed_binary_shard
 
     write_packed_binary_shard(
         shard_dir,
