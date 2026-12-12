@@ -577,10 +577,13 @@ class TrainLMTrainingArguments:
     ema_start_step: int = 0
     ema_update_every_steps: int = 1
     quantized_training: Literal["none", "fp8", "int8"] = "none"
-    use_liger_kernel: bool | Literal["auto"] = "auto"
+    use_liger_kernel: bool | Literal["auto"] = False
     use_fused_rms_norm: bool = True
     pad_vocab_to_multiple: int | Literal["auto"] | None = None
     loss_rematerialization: Literal["auto", "disabled", "per_chunk"] = "auto"
+    activation_checkpointing: Literal["none", "selective_op", "selective_layer", "full"] = "none"
+    checkpoint_every_n_layers: int = 2
+    compile_scope: Literal["full", "regional", "none"] = "full"
     tpu_allow_excess_precision: bool | Literal["auto"] = "auto"
     tpu_compile_cache_dir: str | Literal["auto"] | None = "auto"
     prefetch_batches: bool = True
@@ -674,6 +677,29 @@ class TrainLMTrainingArguments:
             raise ValueError(
                 f"Unsupported torch_compile_mode: {self.torch_compile_mode}"
             )
+        if self.activation_checkpointing not in {
+            "none",
+            "selective_op",
+            "selective_layer",
+            "full",
+        }:
+            raise ValueError(
+                f"Unsupported activation_checkpointing: {self.activation_checkpointing}"
+            )
+        if (
+            isinstance(self.checkpoint_every_n_layers, bool)
+            or not isinstance(self.checkpoint_every_n_layers, int)
+            or self.checkpoint_every_n_layers < 1
+        ):
+            raise ValueError("checkpoint_every_n_layers must be a positive integer.")
+        if self.compile_scope not in {"full", "regional", "none"}:
+            raise ValueError(f"Unsupported compile_scope: {self.compile_scope}")
+        if self.compile_scope == "none":
+            object.__setattr__(self, "torch_compile", False)
+        if self.activation_checkpointing == "none" and self.gradient_checkpointing:
+            object.__setattr__(self, "activation_checkpointing", "full")
+        elif self.activation_checkpointing != "none" and not self.gradient_checkpointing:
+            object.__setattr__(self, "gradient_checkpointing", True)
         if self.quantized_training not in {"none", "fp8", "int8"}:
             raise ValueError(
                 f"Unsupported quantized_training mode: {self.quantized_training}"
@@ -1923,8 +1949,21 @@ class TrainLMTrainer:
                     )
         elif training_view_factory is not None:
             raise ValueError("training_view_factory applies only to chunked_linear loss.")
-        if self.args.gradient_checkpointing:
-            _enable_model_gradient_checkpointing(self.model)
+        if self.args.gradient_checkpointing or self.args.activation_checkpointing != "none":
+            from trainlm.model.trainlm.modeling_trainlm import (
+                TrainLMForCausalLM,
+                TrainLMModel,
+                configure_activation_checkpointing,
+            )
+
+            if isinstance(self.model, (TrainLMForCausalLM, TrainLMModel)):
+                configure_activation_checkpointing(
+                    self.model,
+                    mode=self.args.activation_checkpointing,
+                    every_n_layers=self.args.checkpoint_every_n_layers,
+                )
+            else:
+                _enable_model_gradient_checkpointing(self.model)
         self.runtime = runtime or self._make_runtime()
         if self.args.num_train_epochs is not None and self.runtime.is_distributed:
             raise NotImplementedError(
@@ -1944,6 +1983,15 @@ class TrainLMTrainer:
         self._apply_kernel_and_attention_plan(optimizer_injected=optimizer is not None)
         if optimizer is None:
             self._place_model_on_runtime_device()
+        if self.args.torch_compile and self.args.compile_scope == "regional":
+            base_mod = getattr(self.model, "model", self.model)
+            layers = getattr(base_mod, "layers", None)
+            if isinstance(layers, nn.ModuleList):
+                compile_mode = getattr(self.args, "torch_compile_mode", "default")
+                for layer in layers:
+                    layer.compile(mode=compile_mode)
+            if hasattr(self.runtime, "_compile_enabled"):
+                self.runtime._compile_enabled = False
         from trainlm.runtime import prepare_distributed_model, resolve_distributed_strategy
 
         self._distributed_wrap_result = None
@@ -2256,7 +2304,13 @@ class TrainLMTrainer:
         elif attn_choice in {"eager", "sdpa", "flash_attention_2"}:
             _try_set_attn_implementation(self.model, attn_choice, strict=True)
 
-        # 1b. Optional Liger-Kernel Triton fusion (auto on CUDA when installed).
+        # 1b. Optional Liger-Kernel Triton fusion (strictly opt-in via use_liger_kernel=True).
+        from trainlm.model.trainlm.fused_ops import set_liger_kernels_enabled
+        from trainlm.tasks.chunked_loss import set_liger_flce_enabled
+
+        liger_opt_in = bool(self.args.use_liger_kernel is True)
+        set_liger_kernels_enabled(liger_opt_in)
+        set_liger_flce_enabled(liger_opt_in)
         self._liger_result = None
         if self.args.use_liger_kernel is True or (
             self.args.use_liger_kernel == "auto" and device_type == "cuda"
@@ -2266,7 +2320,7 @@ class TrainLMTrainer:
             self._liger_result = apply_liger_kernels(
                 self.model,
                 fuse_linear_cross_entropy=(
-                    self.args.loss_implementation in {"auto", "model"}
+                    self.args.loss_implementation in {"auto", "model", "chunked_linear"}
                 ),
                 strict=(self.args.use_liger_kernel is True),
             )

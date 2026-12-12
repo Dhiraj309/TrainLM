@@ -17,7 +17,7 @@ permissions:
 jobs:
   pytest:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     name: pytest (${{ matrix.profile }})
     strategy:
       fail-fast: false
@@ -52,7 +52,7 @@ jobs:
         run: |
           uv venv --seed --python "${{ matrix.python-version }}" .venv
           uv pip install --python .venv/bin/python \
-            -e ".[dev]" pytest-xdist \
+            -e ".[dev]" torch pytest-xdist \
             -c "${{ matrix.constraints }}" \
             --extra-index-url https://download.pytorch.org/whl/cpu \
             --index-strategy unsafe-best-match

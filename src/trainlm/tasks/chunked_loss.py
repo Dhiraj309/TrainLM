@@ -2,15 +2,117 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
-from typing import Literal
+import warnings
+from typing import Any, Literal
 
 import torch
 import torch.nn.functional as F
 import torch.utils.checkpoint as checkpoint_utils
 
 RematerializationPolicy = Literal["disabled", "per_chunk"]
+
+_LIGER_FLCE_ENABLED: bool = False
+_LIGER_FLCE_RESOLVED: bool = False
+_LIGER_FLCE_CLS: Any | None = None
+
+
+def set_liger_flce_enabled(enabled: bool) -> None:
+    global _LIGER_FLCE_ENABLED
+    _LIGER_FLCE_ENABLED = bool(enabled)
+
+
+def is_liger_flce_enabled() -> bool:
+    return _LIGER_FLCE_ENABLED
+
+
+def _resolve_liger_flce_class() -> Any | None:
+    global _LIGER_FLCE_RESOLVED, _LIGER_FLCE_CLS
+    if _LIGER_FLCE_RESOLVED:
+        return _LIGER_FLCE_CLS
+    flce_cls = None
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*cutedsl.*")
+        warnings.filterwarnings("ignore", message=".*_ascend.*")
+        warnings.filterwarnings("ignore", category=ImportWarning)
+        try:
+            from liger_kernel.transformers import (  # type: ignore[import-not-found]
+                LigerFusedLinearCrossEntropyLoss,
+            )
+
+            flce_cls = LigerFusedLinearCrossEntropyLoss
+        except Exception:
+            try:
+                from liger_kernel.transformers.fused_linear_cross_entropy import (  # type: ignore[import-not-found]
+                    LigerFusedLinearCrossEntropyLoss,
+                )
+
+                flce_cls = LigerFusedLinearCrossEntropyLoss
+            except Exception:
+                flce_cls = None
+    _LIGER_FLCE_CLS = flce_cls
+    _LIGER_FLCE_RESOLVED = True
+    return _LIGER_FLCE_CLS
+
+
+def _build_liger_flce_loss(
+    *,
+    ignore_index: int,
+    z_loss: float,
+    logit_soft_cap: float | None,
+) -> Any | None:
+    flce_cls = _resolve_liger_flce_class()
+    if flce_cls is None:
+        return None
+    try:
+        params = inspect.signature(flce_cls.__init__).parameters
+    except (TypeError, ValueError):
+        return None
+
+    kwargs: dict[str, Any] = {}
+    if "ignore_index" in params:
+        kwargs["ignore_index"] = int(ignore_index)
+    elif int(ignore_index) != -100:
+        return None
+
+    if "reduction" in params:
+        kwargs["reduction"] = "mean"
+
+    if z_loss > 0.0:
+        if "lse_square_scale" not in params:
+            return None
+        kwargs["lse_square_scale"] = float(z_loss)
+    elif "lse_square_scale" in params:
+        kwargs["lse_square_scale"] = 0.0
+
+    if logit_soft_cap is not None:
+        if "softcap" not in params:
+            return None
+        kwargs["softcap"] = float(logit_soft_cap)
+
+    try:
+        return flce_cls(**kwargs)
+    except Exception:
+        return None
+
+
+_compiler_disable = getattr(getattr(torch, "compiler", None), "disable", None)
+if not callable(_compiler_disable):
+    def _compiler_disable(fn):  # type: ignore[misc]
+        return fn
+
+
+@_compiler_disable
+def _call_liger_flce(
+    liger_flce: Any,
+    weight_compute: torch.Tensor,
+    hidden_compute: torch.Tensor,
+    shifted_labels: torch.Tensor,
+) -> Any:
+    with torch.autocast(device_type=hidden_compute.device.type, enabled=False):
+        return liger_flce(weight_compute, hidden_compute, shifted_labels)
 
 
 def _chunk_terms(
@@ -153,6 +255,40 @@ def chunked_linear_aligned_cross_entropy(
                     )
                 except (RuntimeError, ValueError, TypeError, NotImplementedError):
                     ce_mod._PALLAS_CE_DISABLED = True
+
+    if (
+        (is_liger_flce_enabled() or os.environ.get("TRAINLM_ENABLE_LIGER_FLCE", "") == "1")
+        and shifted_hidden.device.type == "cuda"
+        and bias is None
+        and os.environ.get("TRAINLM_DISABLE_LIGER_FLCE", "") != "1"
+    ):
+        liger_flce = _build_liger_flce_loss(
+            ignore_index=ignore_index,
+            z_loss=float(z_loss),
+            logit_soft_cap=logit_soft_cap,
+        )
+        if liger_flce is not None:
+            compute_dtype = (
+                shifted_hidden.dtype
+                if shifted_hidden.dtype in {torch.bfloat16, torch.float16}
+                else output_weight.dtype
+            )
+            hidden_compute = (
+                shifted_hidden
+                if shifted_hidden.dtype == compute_dtype
+                else shifted_hidden.to(dtype=compute_dtype)
+            )
+            weight_compute = (
+                output_weight
+                if output_weight.dtype == compute_dtype
+                else output_weight.to(dtype=compute_dtype)
+            )
+            flce_out = _call_liger_flce(
+                liger_flce, weight_compute, hidden_compute, shifted_labels
+            )
+            if isinstance(flce_out, tuple):
+                return flce_out[0], (flce_out[1] if len(flce_out) > 1 else None)
+            return flce_out, None
 
     if (
         shifted_hidden.device.type in {"tpu", "xla"}

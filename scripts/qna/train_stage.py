@@ -80,6 +80,42 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Enable/disable EOS doc-boundary masking on packed sequences.",
     )
+    parser.add_argument(
+        "--attn-impl",
+        choices=("auto", "flex", "sdpa", "varlen"),
+        default="auto",
+        help="Attention backend: auto (default), flex (require compiled flex_attention), sdpa (force native SDPA), or varlen (PyTorch varlen_attn).",
+    )
+    parser.add_argument(
+        "--use-liger-kernels",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Opt in to Liger-Kernel Triton ops and LigerFusedLinearCrossEntropyLoss (default: False).",
+    )
+    parser.add_argument(
+        "--loss-implementation",
+        choices=("auto", "chunked_linear", "model"),
+        default=None,
+        help="Override loss implementation (default: stage YAML config, typically chunked_linear).",
+    )
+    parser.add_argument(
+        "--activation-checkpointing",
+        choices=("none", "selective_op", "selective_layer", "full"),
+        default="none",
+        help="Activation checkpointing policy: none, selective_op (save GEMMs/attn, recompute pointwise), selective_layer, or full.",
+    )
+    parser.add_argument(
+        "--checkpoint-every-n-layers",
+        type=int,
+        default=2,
+        help="Layer stride for --activation-checkpointing selective_layer (default: 2).",
+    )
+    parser.add_argument(
+        "--compile-mode",
+        choices=("full", "regional", "none"),
+        default="full",
+        help="torch.compile scope: full (default), regional (per-layer compile), or none.",
+    )
     parser.add_argument("--data-dir", default=None, help="Packed binary shard directory.")
     parser.add_argument("--tokenizer-dir", default=None, help="Tokenizer directory.")
     parser.add_argument(
@@ -195,6 +231,11 @@ def build_stage_training_arguments(
     logging_steps_override: int | None = None,
     pack_doc_boundary_override: bool | None = None,
     bf16_override: bool | None = None,
+    use_liger_kernels_override: bool | None = None,
+    loss_implementation_override: str | None = None,
+    activation_checkpointing_override: str | None = None,
+    checkpoint_every_n_layers_override: int | None = None,
+    compile_mode_override: str | None = None,
 ) -> Any:
     from trainlm import TrainLMTrainingArguments
 
@@ -294,9 +335,27 @@ def build_stage_training_arguments(
         min_lr_ratio=float(cfg.get("min_lr_ratio", 0.0)),
         z_loss_weight=float(cfg.get("z_loss_weight", 1e-4)),
         ema_decay=cfg.get("ema_decay"),
-        loss_implementation=str(cfg.get("loss_implementation", "chunked_linear")),
+        loss_implementation=str(
+            loss_implementation_override
+            if loss_implementation_override is not None
+            else cfg.get("loss_implementation", "chunked_linear")
+        ),
         logits_chunk_size=chunk_size,
         loss_rematerialization=remat,
+        use_liger_kernel=bool(use_liger_kernels_override) if use_liger_kernels_override is not None else False,
+        activation_checkpointing=(
+            str(activation_checkpointing_override)
+            if activation_checkpointing_override is not None
+            else ("full" if grad_ckpt else "none")
+        ),
+        checkpoint_every_n_layers=int(
+            checkpoint_every_n_layers_override if checkpoint_every_n_layers_override is not None else 2
+        ),
+        compile_scope=(
+            "none"
+            if no_compile
+            else (str(compile_mode_override) if compile_mode_override is not None else "full")
+        ),
         packing=packing,
         gradient_checkpointing=grad_ckpt,
         distributed_strategy=str(
@@ -309,7 +368,7 @@ def build_stage_training_arguments(
             )
         ),
         bf16=use_bf16,
-        torch_compile=(not no_compile) and accel_kind in {"tpu", "cuda"},
+        torch_compile=(not no_compile) and (compile_mode_override != "none") and accel_kind in {"tpu", "cuda"},
         tpu_compile_cache_dir=str(cfg.get("tpu_compile_cache_dir", "auto")),
         save_strategy=save_strategy,
         save_steps=save_steps,
@@ -477,6 +536,7 @@ def main(argv: list[str] | None = None) -> int:
         pack_doc_boundary_mask=pack_doc_boundary,
         use_attn_output_gate=args.use_attn_output_gate,
         use_pallas_recurrent_norm=(not args.no_pallas_recurrent_norm) and accel_kind == "tpu",
+        attn_impl=args.attn_impl,
     )
     effective_seq_len = (
         int(args.max_seq_len)
@@ -508,6 +568,11 @@ def main(argv: list[str] | None = None) -> int:
         logging_steps_override=args.logging_steps,
         pack_doc_boundary_override=args.pack_doc_boundary_mask,
         bf16_override=args.bf16,
+        use_liger_kernels_override=args.use_liger_kernels,
+        loss_implementation_override=args.loss_implementation,
+        activation_checkpointing_override=args.activation_checkpointing,
+        checkpoint_every_n_layers_override=args.checkpoint_every_n_layers,
+        compile_mode_override=args.compile_mode,
     )
     tokenizer = None
     if args.tokenizer_dir is not None:
