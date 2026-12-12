@@ -188,7 +188,12 @@ def test_liger_flce_z_loss_parity_and_fallback(monkeypatch: pytest.MonkeyPatch) 
     autocast_states: list[bool] = []
 
     def _capture_autocast(w, h, tgt):
-        autocast_states.append(torch.is_autocast_enabled(h.device.type))
+        is_enabled = (
+            torch.is_autocast_cpu_enabled()
+            if h.device.type == "cpu" and hasattr(torch, "is_autocast_cpu_enabled")
+            else torch.is_autocast_enabled()
+        )
+        autocast_states.append(bool(is_enabled))
         return flce(w, h, tgt)
 
     with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
