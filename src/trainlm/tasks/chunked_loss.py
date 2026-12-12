@@ -12,12 +12,20 @@ import torch
 import torch.nn.functional as F
 import torch.utils.checkpoint as checkpoint_utils
 
-from trainlm.model.trainlm.fused_ops import is_liger_kernels_enabled
-
 RematerializationPolicy = Literal["disabled", "per_chunk"]
 
+_LIGER_FLCE_ENABLED: bool = False
 _LIGER_FLCE_RESOLVED: bool = False
 _LIGER_FLCE_CLS: Any | None = None
+
+
+def set_liger_flce_enabled(enabled: bool) -> None:
+    global _LIGER_FLCE_ENABLED
+    _LIGER_FLCE_ENABLED = bool(enabled)
+
+
+def is_liger_flce_enabled() -> bool:
+    return _LIGER_FLCE_ENABLED
 
 
 def _resolve_liger_flce_class() -> Any | None:
@@ -249,7 +257,7 @@ def chunked_linear_aligned_cross_entropy(
                     ce_mod._PALLAS_CE_DISABLED = True
 
     if (
-        (is_liger_kernels_enabled() or os.environ.get("TRAINLM_ENABLE_LIGER_FLCE", "") == "1")
+        (is_liger_flce_enabled() or os.environ.get("TRAINLM_ENABLE_LIGER_FLCE", "") == "1")
         and shifted_hidden.device.type == "cuda"
         and bias is None
         and os.environ.get("TRAINLM_DISABLE_LIGER_FLCE", "") != "1"

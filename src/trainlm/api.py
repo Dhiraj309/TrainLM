@@ -2306,8 +2306,11 @@ class TrainLMTrainer:
 
         # 1b. Optional Liger-Kernel Triton fusion (strictly opt-in via use_liger_kernel=True).
         from trainlm.model.trainlm.fused_ops import set_liger_kernels_enabled
+        from trainlm.tasks.chunked_loss import set_liger_flce_enabled
 
-        set_liger_kernels_enabled(bool(self.args.use_liger_kernel is True))
+        liger_opt_in = bool(self.args.use_liger_kernel is True)
+        set_liger_kernels_enabled(liger_opt_in)
+        set_liger_flce_enabled(liger_opt_in)
         self._liger_result = None
         if self.args.use_liger_kernel is True or (
             self.args.use_liger_kernel == "auto" and device_type == "cuda"
