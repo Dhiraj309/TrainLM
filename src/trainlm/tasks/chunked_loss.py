@@ -5,34 +5,48 @@ from __future__ import annotations
 import inspect
 import math
 import os
-from functools import lru_cache
+import warnings
 from typing import Any, Literal
 
 import torch
 import torch.nn.functional as F
 import torch.utils.checkpoint as checkpoint_utils
 
+from trainlm.model.trainlm.fused_ops import is_liger_kernels_enabled
+
 RematerializationPolicy = Literal["disabled", "per_chunk"]
 
+_LIGER_FLCE_RESOLVED: bool = False
+_LIGER_FLCE_CLS: Any | None = None
 
-@lru_cache(maxsize=1)
+
 def _resolve_liger_flce_class() -> Any | None:
-    try:
-        from liger_kernel.transformers import (  # type: ignore[import-not-found]
-            LigerFusedLinearCrossEntropyLoss,
-        )
+    global _LIGER_FLCE_RESOLVED, _LIGER_FLCE_CLS
+    if _LIGER_FLCE_RESOLVED:
+        return _LIGER_FLCE_CLS
+    flce_cls = None
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*cutedsl.*")
+        warnings.filterwarnings("ignore", message=".*_ascend.*")
+        warnings.filterwarnings("ignore", category=ImportWarning)
+        try:
+            from liger_kernel.transformers import (  # type: ignore[import-not-found]
+                LigerFusedLinearCrossEntropyLoss,
+            )
 
-        return LigerFusedLinearCrossEntropyLoss
-    except Exception:
-        pass
-    try:
-        from liger_kernel.transformers.fused_linear_cross_entropy import (  # type: ignore[import-not-found]
-            LigerFusedLinearCrossEntropyLoss,
-        )
+            flce_cls = LigerFusedLinearCrossEntropyLoss
+        except Exception:
+            try:
+                from liger_kernel.transformers.fused_linear_cross_entropy import (  # type: ignore[import-not-found]
+                    LigerFusedLinearCrossEntropyLoss,
+                )
 
-        return LigerFusedLinearCrossEntropyLoss
-    except Exception:
-        return None
+                flce_cls = LigerFusedLinearCrossEntropyLoss
+            except Exception:
+                flce_cls = None
+    _LIGER_FLCE_CLS = flce_cls
+    _LIGER_FLCE_RESOLVED = True
+    return _LIGER_FLCE_CLS
 
 
 def _build_liger_flce_loss(
@@ -235,7 +249,8 @@ def chunked_linear_aligned_cross_entropy(
                     ce_mod._PALLAS_CE_DISABLED = True
 
     if (
-        shifted_hidden.device.type == "cuda"
+        (is_liger_kernels_enabled() or os.environ.get("TRAINLM_ENABLE_LIGER_FLCE", "") == "1")
+        and shifted_hidden.device.type == "cuda"
         and bias is None
         and os.environ.get("TRAINLM_DISABLE_LIGER_FLCE", "") != "1"
     ):

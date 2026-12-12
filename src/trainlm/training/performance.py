@@ -22,16 +22,58 @@ _TPU_PEAK_FLOPS_PER_DEVICE = {
 
 _CUDA_PEAK_FLOPS_RULES: tuple[tuple[str, tuple[str, ...], float, str], ...] = (
     (
+        "RTX 5090",
+        ("bf16", "fp16"),
+        209_500_000_000_000.0,
+        "https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5090/",
+    ),
+    (
+        "RTX 5090",
+        ("fp8",),
+        419_000_000_000_000.0,
+        "https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5090/",
+    ),
+    (
+        "RTX PRO 6000",
+        ("bf16", "fp16"),
+        250_000_000_000_000.0,
+        "https://www.nvidia.com/en-us/design-visualization/rtx-pro-6000/",
+    ),
+    (
+        "RTX 4090",
+        ("bf16", "fp16"),
+        165_200_000_000_000.0,
+        "https://www.nvidia.com/en-us/geforce/graphics-cards/40-series/rtx-4090/",
+    ),
+    (
+        "B200",
+        ("bf16", "fp16"),
+        2_250_000_000_000_000.0,
+        "https://www.nvidia.com/en-us/data-center/technologies/blackwell-architecture/",
+    ),
+    (
+        "MI325X",
+        ("bf16", "fp16"),
+        1_307_000_000_000_000.0,
+        "https://www.amd.com/en/products/accelerators/instinct/mi300/mi325x.html",
+    ),
+    (
         "MI300X",
         ("bf16", "fp16"),
-        1_307_400_000_000_000.0,
+        1_307_000_000_000_000.0,
         "https://www.amd.com/en/products/accelerators/instinct/mi300/mi300x.html",
     ),
     (
         "GFX942",
         ("bf16", "fp16"),
-        1_307_400_000_000_000.0,
+        1_307_000_000_000_000.0,
         "https://www.amd.com/en/products/accelerators/instinct/mi300/mi300x.html",
+    ),
+    (
+        "H200",
+        ("bf16", "fp16"),
+        989_000_000_000_000.0,
+        "https://www.nvidia.com/en-us/data-center/h200/",
     ),
     (
         "H100 PCIE",
@@ -54,7 +96,7 @@ _CUDA_PEAK_FLOPS_RULES: tuple[tuple[str, tuple[str, ...], float, str], ...] = (
     (
         "L40S",
         ("bf16", "fp16"),
-        362_000_000_000_000.0,
+        362_050_000_000_000.0,
         "https://www.nvidia.com/en-us/data-center/l40s/",
     ),
     (
