@@ -249,8 +249,8 @@ class TrainLMConfig(PretrainedConfig):
         if self.mtp_loss_weight < 0.0:
             raise ValueError("'mtp_loss_weight' must be >= 0.0.")
 
-        if self.attn_impl not in {"auto", "flex", "sdpa"}:
-            raise ValueError("'attn_impl' must be one of 'auto', 'flex', or 'sdpa'.")
+        if self.attn_impl not in {"auto", "flex", "sdpa", "varlen"}:
+            raise ValueError("'attn_impl' must be one of 'auto', 'flex', 'sdpa', or 'varlen'.")
 
         if self.doc_boundary_eos_token_id is not None:
             if isinstance(self.doc_boundary_eos_token_id, bool) or not isinstance(

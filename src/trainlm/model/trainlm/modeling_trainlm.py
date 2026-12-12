@@ -19,6 +19,7 @@ from trainlm.config import TrainLMConfig
 from .attention import build_gpu_doc_mask
 from .cache import TrainLMStaticKVCache
 from .decoder import TrainLMDecoderLayer
+from .fused_ops import TrainLMRMSNorm
 
 
 from trainlm.tasks.chunked_loss import (
@@ -57,6 +58,93 @@ def _assert_finite(
         return
     if torch.is_floating_point(tensor) and not torch.isfinite(tensor).all():
         raise RuntimeError(f"Non-finite values detected in {name}.")
+
+
+def _build_selective_op_save_set() -> set[Any]:
+    """Defensively collect aten GEMM and attention ops to save during selective_op SAC."""
+    aten = getattr(getattr(torch, "ops", None), "aten", None)
+    if aten is None:
+        return set()
+    ops: set[Any] = set()
+    for name in (
+        "mm",
+        "addmm",
+        "bmm",
+        "_scaled_dot_product_flash_attention",
+        "_scaled_dot_product_efficient_attention",
+        "_scaled_dot_product_cudnn_attention",
+        "_scaled_dot_product_attention_math",
+        "scaled_dot_product_attention",
+    ):
+        op = getattr(aten, name, None)
+        if op is not None:
+            default_overload = getattr(op, "default", None)
+            ops.add(default_overload if default_overload is not None else op)
+    return ops
+
+
+def build_selective_op_context_fn() -> Any | None:
+    """Return a selective-op checkpoint ``context_fn`` or ``None`` if unsupported."""
+    create_ctx = getattr(torch.utils.checkpoint, "create_selective_checkpoint_contexts", None)
+    policy_enum = getattr(torch.utils.checkpoint, "CheckpointPolicy", None)
+    if not callable(create_ctx) or policy_enum is None:
+        return None
+    save_ops = _build_selective_op_save_set()
+
+    def _policy_fn(ctx: Any, op: Any, *args: Any, **kwargs: Any) -> Any:
+        del ctx, args, kwargs
+        if op in save_ops:
+            return policy_enum.MUST_SAVE
+        return policy_enum.PREFER_RECOMPUTE
+
+    return functools.partial(create_ctx, _policy_fn)
+
+
+def configure_activation_checkpointing(
+    model: nn.Module,
+    mode: str = "none",
+    *,
+    every_n_layers: int = 2,
+) -> None:
+    """Configure ``none``, ``selective_op``, ``selective_layer``, or ``full`` checkpointing."""
+    resolved = str(mode or "none").lower()
+    if resolved not in {"none", "selective_op", "selective_layer", "full"}:
+        raise ValueError(
+            f"Unsupported activation_checkpointing {mode!r}; expected 'none', 'selective_op', 'selective_layer', or 'full'."
+        )
+    if resolved == "none":
+        if hasattr(model, "_set_gradient_checkpointing"):
+            model._set_gradient_checkpointing(enable=False)
+        if hasattr(model, "gradient_checkpointing"):
+            model.gradient_checkpointing = False
+        return
+    if hasattr(model, "config") and hasattr(model.config, "use_cache"):
+        model.config.use_cache = False
+    if resolved == "selective_op":
+        ctx_fn = build_selective_op_context_fn()
+        ckpt_fn = (
+            functools.partial(
+                torch.utils.checkpoint.checkpoint,
+                use_reentrant=False,
+                context_fn=ctx_fn,
+            )
+            if ctx_fn is not None
+            else functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=False)
+        )
+        model._set_gradient_checkpointing(enable=True, gradient_checkpointing_func=ckpt_fn)
+        return
+    if resolved == "selective_layer":
+        stride = max(1, int(every_n_layers))
+        ckpt_fn = functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=False)
+        model._set_gradient_checkpointing(
+            enable=True,
+            gradient_checkpointing_func=ckpt_fn,
+            every_n_layers=stride,
+        )
+        return
+    # "full"
+    ckpt_fn = functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=False)
+    model._set_gradient_checkpointing(enable=True, gradient_checkpointing_func=ckpt_fn)
 
 
 class TrainLMPreTrainedModel(PreTrainedModel):
@@ -224,7 +312,7 @@ class TrainLMModel(TrainLMPreTrainedModel):
             for layer_idx in range(self.num_hidden_layers)
         )
 
-        self.norm = nn.RMSNorm(
+        self.norm = TrainLMRMSNorm(
             self.hidden_size,
             eps=config.rms_norm_eps,
         )
@@ -306,7 +394,7 @@ class TrainLMModel(TrainLMPreTrainedModel):
         return_dict = (
             return_dict
             if return_dict is not None
-            else self.config.use_return_dict
+            else getattr(self.config, "return_dict", True)
         )
 
         if input_ids is not None and inputs_embeds is not None:
@@ -661,7 +749,7 @@ class TrainLMForCausalLM(TrainLMPreTrainedModel, GenerationMixin):
         return_dict = (
             return_dict
             if return_dict is not None
-            else self.config.use_return_dict
+            else getattr(self.config, "return_dict", True)
         )
 
         outputs = self.model(

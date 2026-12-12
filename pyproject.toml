@@ -59,6 +59,9 @@ tpu = [
     "torch>=2.5.0",
     "torch_xla[tpu]>=2.5.0",
 ]
+liger = [
+    "liger-kernel>=0.5.0",
+]
 pretraining = [
     "datasets>=3,<5",
     "tokenizers>=0.21,<1",

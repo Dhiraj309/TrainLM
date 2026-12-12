@@ -17,7 +17,7 @@ permissions:
 jobs:
   pytest:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     name: pytest (${{ matrix.profile }})
     strategy:
       fail-fast: false
