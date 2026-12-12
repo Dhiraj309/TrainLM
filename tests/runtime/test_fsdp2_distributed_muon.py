@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import faulthandler
-import fcntl
 import os
 from pathlib import Path
+import signal
 import socket
-import tempfile
 
 import pytest
 
@@ -22,19 +21,19 @@ def _find_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _spawn_locked(fn, args: tuple, *, nprocs: int = 2, timeout_s: float = 90.0) -> None:
-    lock_path = Path(tempfile.gettempdir()) / "trainlm_mp_spawn.lock"
-    with open(lock_path, "w") as lock_fp:
-        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
-        try:
-            ctx = mp.spawn(fn, args=args, nprocs=nprocs, join=False)
-            if not ctx.join(timeout=timeout_s):
-                for proc in getattr(ctx, "processes", []):
-                    if proc.is_alive():
-                        proc.terminate()
-                raise TimeoutError(f"mp.spawn({fn.__name__}) timed out after {timeout_s}s")
-        finally:
-            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+def _spawn_with_timeout(fn, args: tuple, *, nprocs: int = 2, timeout_s: int = 60) -> None:
+    def _on_alarm(signum, frame):
+        raise TimeoutError(f"mp.spawn({fn.__name__}) timed out after {timeout_s}s")
+
+    prev_handler = signal.signal(signal.SIGALRM, _on_alarm)
+    signal.alarm(timeout_s)
+    faulthandler.dump_traceback_later(max(1, timeout_s - 5), repeat=False)
+    try:
+        mp.spawn(fn, args=args, nprocs=nprocs, join=True)
+    finally:
+        signal.alarm(0)
+        faulthandler.cancel_dump_traceback_later()
+        signal.signal(signal.SIGALRM, prev_handler)
 
 
 def _tiny_qna_config(*, intermediate_size: int = 128):
@@ -183,7 +182,7 @@ def test_fsdp2_hybrid_muon_1rank_vs_2rank_numerical_parity(tmp_path: Path) -> No
     ref_losses, ref_gnorms, ref_sd = _run_1rank_reference(init_sd, batches_per_step)
     out_file = str(tmp_path / "rank0_parity.pt")
     port = _find_free_port()
-    _spawn_locked(
+    _spawn_with_timeout(
         _worker_2rank_parity,
         args=(2, port, init_sd, batches_per_step, out_file),
         nprocs=2,
@@ -237,7 +236,7 @@ def test_fsdp2_distributed_muon_uneven_shard_safety() -> None:
         pytest.skip("FSDP2 unavailable")
 
     port = _find_free_port()
-    _spawn_locked(_worker_uneven_shard, args=(2, port), nprocs=2)
+    _spawn_with_timeout(_worker_uneven_shard, args=(2, port), nprocs=2)
 
 
 def test_packed_bin_dataset_disjoint_ranks(tmp_path: Path) -> None:
@@ -318,7 +317,7 @@ def test_fsdp2_dcp_topology_reshard_2_to_1(tmp_path: Path) -> None:
         vocab_size=128,
     )
     port = _find_free_port()
-    _spawn_locked(
+    _spawn_with_timeout(
         _worker_dcp_save_2rank,
         args=(2, port, str(shard_dir), str(out_dir)),
         nprocs=2,
@@ -328,7 +327,12 @@ def test_fsdp2_dcp_topology_reshard_2_to_1(tmp_path: Path) -> None:
     assert (ckpt_dir / "trainer_meta.pt").is_file()
 
     # Resume on world_size=1 and train 2 more steps (total step=4)
-    faulthandler.dump_traceback_later(60, repeat=False)
+    def _on_resume_alarm(signum, frame):
+        raise TimeoutError("DCP resume timed out after 60s")
+
+    prev_handler = signal.signal(signal.SIGALRM, _on_resume_alarm)
+    signal.alarm(60)
+    faulthandler.dump_traceback_later(55, repeat=False)
     try:
         os.environ["WORLD_SIZE"] = "1"
         os.environ["RANK"] = "0"
@@ -351,4 +355,6 @@ def test_fsdp2_dcp_topology_reshard_2_to_1(tmp_path: Path) -> None:
         state = trainer1.train(resume_from_checkpoint=str(ckpt_dir))
         assert state.step == 4
     finally:
+        signal.alarm(0)
         faulthandler.cancel_dump_traceback_later()
+        signal.signal(signal.SIGALRM, prev_handler)
