@@ -3975,12 +3975,29 @@ class TrainLMTrainer:
                     "Exact iterable dataset resume requires "
                     "dataloader_num_workers=0."
                 )
-            # Stateful custom datasets may provide this optional, read-only
-            # hook to reject incompatible cursors before any trainer state is
-            # restored. Their load_state_dict still runs after core preflight.
-            validate_dataset_state = getattr(dataset, "validate_state_dict", None)
-            if callable(validate_dataset_state):
-                validate_dataset_state(dataset_state)
+            saved_ws = (
+                dataset_state.get("world_size")
+                if isinstance(dataset_state, Mapping)
+                else None
+            )
+            current_plan = getattr(getattr(dataset, "_partition", None), "plan", None)
+            if (
+                is_dcp
+                and saved_ws is not None
+                and current_plan is not None
+                and int(saved_ws) != int(current_plan.world_size)
+            ):
+                warnings.warn(
+                    f"DCP resume world_size changed ({saved_ws} -> {current_plan.world_size}); "
+                    "resetting dataset cursor for the new rank topology.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                dataset_state = None
+            else:
+                validate_dataset_state = getattr(dataset, "validate_state_dict", None)
+                if callable(validate_dataset_state):
+                    validate_dataset_state(dataset_state)
         return initial_state, dataset_state
 
     @staticmethod
@@ -4378,13 +4395,14 @@ class TrainLMTrainer:
             iterator = iter(engine.train_dataloader)
         else:
             iterator = iter(engine.train_dataloader)
-            remaining = engine.state.micro_step
-            while remaining:
-                try:
-                    next(iterator)
-                    remaining -= 1
-                except StopIteration:
-                    iterator = iter(engine.train_dataloader)
+            if not (dcp_dir is not None and dcp_dir.is_dir()):
+                remaining = engine.state.micro_step
+                while remaining:
+                    try:
+                        next(iterator)
+                        remaining -= 1
+                    except StopIteration:
+                        iterator = iter(engine.train_dataloader)
         engine._train_iterator = (
             engine._wrap_train_iterator(iterator)
             if callable(getattr(engine, "_wrap_train_iterator", None))
