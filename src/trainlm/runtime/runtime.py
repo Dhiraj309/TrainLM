@@ -15,7 +15,7 @@ from .base import BackendDiagnostics, LogicalMesh, Precision
 
 
 class TorchRuntime:
-    """CPU/CUDA-capable baseline implementation of ``ExecutionBackend``."""
+    """CPU/CUDA-capable baseline and torchrun SPMD implementation of ``ExecutionBackend``."""
 
     def __init__(
         self,
@@ -24,6 +24,8 @@ class TorchRuntime:
         precision: Precision = "fp32",
         compile_enabled: bool = False,
         compile_mode: str = "default",
+        distributed_strategy: str = "auto",
+        auto_init_distributed: bool = True,
     ) -> None:
         if precision not in {"fp32", "fp16", "bf16"}:
             raise ValueError(f"Unsupported runtime precision: {precision}")
@@ -40,10 +42,73 @@ class TorchRuntime:
         self._precision = precision
         self._compile_enabled = compile_enabled
         self._compile_mode = compile_mode
+        self._distributed_strategy = distributed_strategy
         self._previous_matmul_precision: str | None = None
         self._optimizer: Optimizer | None = None
         self._unscaled_this_step = False
+        self._world_size = 1
+        self._rank = 0
+        self._local_rank = 0
+        self._owns_process_group = False
+        self._cpu_group: Any | None = None
+        self._dp_mesh: Any | None = None
+        self._init_distributed_if_needed(auto_init_distributed=auto_init_distributed)
         self._grad_scaler = _make_cuda_grad_scaler(self._device, self._precision)
+
+    def _init_distributed_if_needed(self, *, auto_init_distributed: bool) -> None:
+        dist = getattr(torch, "distributed", None)
+        if dist is None or not callable(getattr(dist, "is_available", None)) or not dist.is_available():
+            return
+        env_world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        has_rendezvous = bool(os.environ.get("MASTER_ADDR"))
+        already_initialized = bool(
+            callable(getattr(dist, "is_initialized", None)) and dist.is_initialized()
+        )
+        if not already_initialized and not (auto_init_distributed and env_world_size > 1 and has_rendezvous):
+            return
+
+        if already_initialized:
+            self._world_size = int(dist.get_world_size())
+            self._rank = int(dist.get_rank())
+            self._local_rank = int(os.environ.get("LOCAL_RANK", str(self._rank)))
+            if self._device.type == "cuda" and self._device.index is None:
+                self._device = torch.device("cuda", self._local_rank)
+                torch.cuda.set_device(self._local_rank)
+            self._owns_process_group = False
+        else:
+            self._world_size = env_world_size
+            self._rank = int(os.environ.get("RANK", "0"))
+            self._local_rank = int(os.environ.get("LOCAL_RANK", str(self._rank)))
+            if self._device.type == "cuda":
+                self._device = torch.device("cuda", self._local_rank)
+                torch.cuda.set_device(self._local_rank)
+                try:
+                    dist.init_process_group(backend="cpu:gloo,cuda:nccl")
+                except Exception:
+                    dist.init_process_group(backend="nccl")
+            else:
+                dist.init_process_group(backend="gloo")
+            self._owns_process_group = True
+
+        if self._world_size > 1:
+            if self._device.type == "cuda":
+                try:
+                    self._cpu_group = dist.new_group(backend="gloo")
+                except Exception:
+                    self._cpu_group = None
+            else:
+                self._cpu_group = getattr(getattr(dist, "group", None), "WORLD", None)
+            try:
+                from torch.distributed.device_mesh import init_device_mesh  # type: ignore[import-not-found]
+
+                mesh_device_type = "cuda" if self._device.type == "cuda" else "cpu"
+                self._dp_mesh = init_device_mesh(
+                    mesh_device_type,
+                    (self._world_size,),
+                    mesh_dim_names=("dp",),
+                )
+            except Exception:
+                self._dp_mesh = None
 
     @property
     def name(self) -> str:
@@ -59,33 +124,61 @@ class TorchRuntime:
 
     @property
     def world_size(self) -> int:
-        return 1
+        return self._world_size
 
     @property
     def rank(self) -> int:
-        return 0
+        return self._rank
 
     @property
     def local_rank(self) -> int:
-        return 0
+        return self._local_rank
+
+    @property
+    def dp_world_size(self) -> int:
+        return self._world_size
+
+    @property
+    def dp_rank(self) -> int:
+        return self._rank
+
+    @property
+    def dp_mesh(self) -> Any | None:
+        return self._dp_mesh
+
+    @property
+    def cpu_group(self) -> Any | None:
+        return self._cpu_group
 
     @property
     def is_distributed(self) -> bool:
-        return False
+        return self._world_size > 1
 
     @property
     def is_primary_process(self) -> bool:
-        return True
+        return self._rank == 0
 
     @property
     def mean_reduces_gradients_before_clipping(self) -> bool:
-        return False
+        return self._world_size > 1
 
     def initialize(self) -> None:
         """Initialize backend resources."""
 
     def finalize(self) -> None:
         """Release backend resources."""
+        if self._owns_process_group:
+            dist = getattr(torch, "distributed", None)
+            if (
+                dist is not None
+                and callable(getattr(dist, "is_initialized", None))
+                and dist.is_initialized()
+            ):
+                try:
+                    dist.destroy_process_group()
+                except Exception:
+                    pass
+            self._owns_process_group = False
 
     def on_train_begin(self) -> None:
         """Handle the start of a training lifecycle."""
@@ -314,11 +407,35 @@ class TorchRuntime:
         del grads
 
     def reduce_sum(self, value: torch.Tensor) -> torch.Tensor:
-        """Return a sum reduction; the portable runtime is single-process."""
+        """Return a sum reduction across all distributed ranks."""
 
         if not isinstance(value, torch.Tensor):
             raise TypeError("value must be a torch.Tensor.")
-        return value
+        if self._world_size <= 1:
+            return value
+        dist = getattr(torch, "distributed", None)
+        if (
+            dist is None
+            or not callable(getattr(dist, "is_initialized", None))
+            or not dist.is_initialized()
+        ):
+            return value
+        orig_device = value.device
+        out = value.detach().clone()
+        if self._device.type == "cuda" and out.device.type != "cuda":
+            out = out.to(self._device)
+        dist.all_reduce(out, op=dist.ReduceOp.SUM)
+        if out.device != orig_device:
+            out = out.to(orig_device)
+        return out
+
+    def reduce_mean(self, value: torch.Tensor) -> torch.Tensor:
+        """Return a mean reduction across all distributed ranks."""
+        if not isinstance(value, torch.Tensor):
+            raise TypeError("value must be a torch.Tensor.")
+        if self._world_size <= 1:
+            return value
+        return self.reduce_sum(value) / float(self._world_size)
 
     def optimizer_step(self, optimizer: Optimizer) -> None:
         if self._grad_scaler is not None:
@@ -339,6 +456,14 @@ class TorchRuntime:
     def barrier(self, name: str | None = None) -> None:
         del name
         self.synchronize()
+        if self._world_size > 1:
+            dist = getattr(torch, "distributed", None)
+            if (
+                dist is not None
+                and callable(getattr(dist, "is_initialized", None))
+                and dist.is_initialized()
+            ):
+                dist.barrier()
 
     def before_checkpoint(self, name: str) -> None:
         self.barrier(f"before-checkpoint:{name}")

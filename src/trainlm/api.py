@@ -584,6 +584,7 @@ class TrainLMTrainingArguments:
     activation_checkpointing: Literal["none", "selective_op", "selective_layer", "full"] = "none"
     checkpoint_every_n_layers: int = 2
     compile_scope: Literal["full", "regional", "none"] = "full"
+    fsdp_reshard_after_forward: bool = False
     tpu_allow_excess_precision: bool | Literal["auto"] = "auto"
     tpu_compile_cache_dir: str | Literal["auto"] | None = "auto"
     prefetch_batches: bool = True
@@ -1983,15 +1984,6 @@ class TrainLMTrainer:
         self._apply_kernel_and_attention_plan(optimizer_injected=optimizer is not None)
         if optimizer is None:
             self._place_model_on_runtime_device()
-        if self.args.torch_compile and self.args.compile_scope == "regional":
-            base_mod = getattr(self.model, "model", self.model)
-            layers = getattr(base_mod, "layers", None)
-            if isinstance(layers, nn.ModuleList):
-                compile_mode = getattr(self.args, "torch_compile_mode", "default")
-                for layer in layers:
-                    layer.compile(mode=compile_mode)
-            if hasattr(self.runtime, "_compile_enabled"):
-                self.runtime._compile_enabled = False
         from trainlm.runtime import prepare_distributed_model, resolve_distributed_strategy
 
         self._distributed_wrap_result = None
@@ -2011,6 +2003,12 @@ class TrainLMTrainer:
                 strategy=self.args.distributed_strategy,
                 device=getattr(self.runtime, "device", None),
                 bucket_cap_mb=self.args.ddp_bucket_cap_mb,
+                mesh=getattr(self.runtime, "dp_mesh", None),
+                reshard_after_forward=bool(self.args.fsdp_reshard_after_forward),
+                mixed_precision_bf16=bool(
+                    self.args.bf16
+                    and getattr(getattr(self.runtime, "device", None), "type", "cpu") == "cuda"
+                ),
             )
             if (
                 getattr(self.runtime, "_distributed_strategy", None) == "auto"
@@ -2018,6 +2016,15 @@ class TrainLMTrainer:
             ):
                 self.runtime._distributed_strategy = resolved_dist_strategy
         self.optimizer = optimizer or self._make_optimizer()
+        if self.args.torch_compile and self.args.compile_scope == "regional":
+            base_mod = getattr(self.model, "model", self.model)
+            layers = getattr(base_mod, "layers", None)
+            if isinstance(layers, nn.ModuleList):
+                compile_mode = getattr(self.args, "torch_compile_mode", "default")
+                for layer in layers:
+                    layer.compile(mode=compile_mode)
+            if hasattr(self.runtime, "_compile_enabled"):
+                self.runtime._compile_enabled = False
         self.scheduler = scheduler or self._make_scheduler()
         train_loader = self._make_loader(
             train_dataset, self.args.per_device_train_batch_size, is_train=True
@@ -2235,6 +2242,7 @@ class TrainLMTrainer:
             precision=precision,
             compile_enabled=self.args.torch_compile,
             compile_mode=self.args.torch_compile_mode,
+            distributed_strategy=self.args.distributed_strategy,
         )
 
     def _place_model_on_runtime_device(self) -> None:
@@ -2773,7 +2781,10 @@ class TrainLMTrainer:
                     self._scratch_budget_extension_checkpoint = False
                 else:
                     self._activate_scratch_budget_extension()
-        state = self.engine.train()
+        try:
+            state = self.engine.train()
+        finally:
+            self._wait_dcp_save_future()
         if (
             self._best_model_callback is not None
             and not getattr(self.engine, "preempted", False)
@@ -3495,12 +3506,109 @@ class TrainLMTrainer:
                 "source identity from its saved cursor."
             )
 
+    def _wait_dcp_save_future(self) -> None:
+        future = getattr(self, "_dcp_save_future", None)
+        if future is not None:
+            self._dcp_save_future = None
+            future.result()
+
     def flush_checkpoints(self) -> None:
         """Block until any in-flight async checkpoint write finishes on disk."""
+        self._wait_dcp_save_future()
         if self.engine is not None and callable(
             getattr(self.engine, "flush_checkpoints", None)
         ):
             self.engine.flush_checkpoints()
+
+    def _save_fsdp2_dcp_checkpoint(
+        self,
+        *,
+        engine: EngineTrainer,
+        path: Path,
+        root: Path,
+        step: int,
+        limit: int | None,
+        protected_steps: tuple[int, ...],
+        pending_config: Any,
+        manifest_path: Path | None,
+        is_primary: bool,
+        use_async: bool,
+    ) -> Path:
+        import inspect
+        import torch.distributed.checkpoint as dcp  # type: ignore[import-not-found]
+        from torch.distributed.checkpoint.state_dict import (  # type: ignore[import-not-found]
+            get_state_dict,
+        )
+
+        self._wait_dcp_save_future()
+        barrier = getattr(engine.runtime, "barrier", None)
+        if callable(barrier):
+            barrier("before-dcp-save")
+
+        model_sd, optim_sd = get_state_dict(engine.model, engine.optimizer)
+        dcp_state = {"model": model_sd, "optimizer": optim_sd}
+        dcp_dir = path / "dcp"
+
+        if is_primary:
+            full_payload = self._training_checkpoint_payload(engine)
+            meta_payload = {
+                k: v for k, v in full_payload.items() if k not in {"model", "optimizer"}
+            }
+            tmp_meta = path / "trainer_meta.pt.tmp"
+            torch.save(meta_payload, tmp_meta)
+            tmp_meta.replace(path / "trainer_meta.pt")
+            unwrapped = getattr(
+                getattr(engine.model, "_orig_mod", engine.model),
+                "module",
+                getattr(engine.model, "_orig_mod", engine.model),
+            )
+            model_cfg = getattr(unwrapped, "config", None)
+            if callable(getattr(model_cfg, "to_json_file", None)):
+                tmp_cfg = path / "config.json.tmp"
+                model_cfg.to_json_file(str(tmp_cfg))
+                tmp_cfg.replace(path / "config.json")
+            if pending_config is not None and manifest_path is not None:
+                self._write_scratch_run_configuration(manifest_path, pending_config)
+                self._run_configuration_manifest = pending_config
+                self._pending_scratch_run_configuration = None
+
+        cpu_group = getattr(engine.runtime, "cpu_group", None)
+        async_save_fn = getattr(dcp, "async_save", None)
+        if use_async and callable(async_save_fn):
+            sig_params = inspect.signature(async_save_fn).parameters
+            dcp_kwargs: dict[str, Any] = {}
+            if "checkpoint_id" in sig_params:
+                dcp_kwargs["checkpoint_id"] = str(dcp_dir)
+            if "process_group" in sig_params and cpu_group is not None:
+                dcp_kwargs["process_group"] = cpu_group
+            if "async_stager" in sig_params:
+                stager_cls = getattr(dcp, "DefaultStager", None)
+                if callable(stager_cls):
+                    try:
+                        dcp_kwargs["async_stager"] = stager_cls()
+                    except Exception:
+                        pass
+            self._dcp_save_future = async_save_fn(dcp_state, **dcp_kwargs)
+        else:
+            save_params = inspect.signature(dcp.save).parameters
+            save_kwargs: dict[str, Any] = {}
+            if "checkpoint_id" in save_params:
+                save_kwargs["checkpoint_id"] = str(dcp_dir)
+            if "process_group" in save_params and cpu_group is not None:
+                save_kwargs["process_group"] = cpu_group
+            dcp.save(dcp_state, **save_kwargs)
+
+        if is_primary:
+            maintain_local_checkpoints(
+                output_dir=root,
+                just_saved=path,
+                step=step,
+                limit=limit,
+                protected_steps=protected_steps,
+            )
+        if callable(barrier):
+            barrier("after-dcp-save")
+        return path
 
     def _save_training_checkpoint(self, engine: EngineTrainer, destination: object | None):
         self._validate_checkpoint_resume_data(engine)
@@ -3546,6 +3654,24 @@ class TrainLMTrainer:
                 self.args.async_checkpoint,
             )
         )
+
+        is_fsdp2 = (
+            getattr(self, "_distributed_wrap_result", None) is not None
+            and self._distributed_wrap_result.strategy == "fsdp2"
+        )
+        if is_fsdp2:
+            return self._save_fsdp2_dcp_checkpoint(
+                engine=engine,
+                path=path,
+                root=root,
+                step=step,
+                limit=limit,
+                protected_steps=protected_steps,
+                pending_config=pending_config,
+                manifest_path=manifest_path,
+                is_primary=is_primary,
+                use_async=use_async,
+            )
 
         if not use_async:
             flush_fn = getattr(engine, "flush_checkpoints", None)
@@ -3636,7 +3762,7 @@ class TrainLMTrainer:
         return path
 
     def _preflight_training_checkpoint(
-        self, engine: EngineTrainer, payload: object
+        self, engine: EngineTrainer, payload: object, *, is_dcp: bool = False
     ) -> tuple[Any, Any]:
         """Validate checkpoint compatibility before mutating trainer state."""
         if not isinstance(payload, Mapping):
@@ -3649,14 +3775,18 @@ class TrainLMTrainer:
         ):
             raise ValueError("Unsupported TrainLM training checkpoint schema.")
 
-        required = {
-            "model",
-            "optimizer",
-            "scheduler",
-            "runtime",
-            "trainer",
-            "cpu_rng_state",
-        }
+        required = (
+            {"scheduler", "runtime", "trainer", "cpu_rng_state"}
+            if is_dcp
+            else {
+                "model",
+                "optimizer",
+                "scheduler",
+                "runtime",
+                "trainer",
+                "cpu_rng_state",
+            }
+        )
         missing = required - payload.keys()
         if missing:
             raise ValueError(
@@ -3665,27 +3795,29 @@ class TrainLMTrainer:
             )
         self._preflight_run_configuration(payload)
 
-        model_payload = payload["model"]
-        if not isinstance(model_payload, Mapping):
-            raise ValueError("Training checkpoint model state must be a mapping.")
-        current_model_state = engine.model.state_dict()
-        if set(model_payload) != set(current_model_state):
-            raise ValueError(
-                "Training checkpoint model keys do not match the active model."
-            )
-        for key, current_value in current_model_state.items():
-            saved_value = model_payload[key]
-            if isinstance(current_value, torch.Tensor):
-                if not isinstance(saved_value, torch.Tensor):
-                    raise ValueError(
-                        f"Training checkpoint model value for {key!r} is not a tensor."
-                    )
-                if saved_value.shape != current_value.shape:
-                    raise ValueError(
-                        f"Training checkpoint model tensor shape mismatch for {key!r}."
-                    )
+        if not is_dcp:
+            model_payload = payload["model"]
+            if not isinstance(model_payload, Mapping):
+                raise ValueError("Training checkpoint model state must be a mapping.")
+            current_model_state = engine.model.state_dict()
+            if set(model_payload) != set(current_model_state):
+                raise ValueError(
+                    "Training checkpoint model keys do not match the active model."
+                )
+            for key, current_value in current_model_state.items():
+                saved_value = model_payload[key]
+                if isinstance(current_value, torch.Tensor):
+                    if not isinstance(saved_value, torch.Tensor):
+                        raise ValueError(
+                            f"Training checkpoint model value for {key!r} is not a tensor."
+                        )
+                    if saved_value.shape != current_value.shape:
+                        raise ValueError(
+                            f"Training checkpoint model tensor shape mismatch for {key!r}."
+                        )
 
-        for name in ("optimizer", "scheduler", "runtime", "trainer"):
+        meta_names = ("scheduler", "runtime", "trainer") if is_dcp else ("optimizer", "scheduler", "runtime", "trainer")
+        for name in meta_names:
             if not isinstance(payload[name], Mapping):
                 raise ValueError(f"Training checkpoint {name} state must be a mapping.")
         for name, component in (
@@ -4146,17 +4278,41 @@ class TrainLMTrainer:
     def _load_training_checkpoint(self, engine: EngineTrainer, source: object):
         self._validate_checkpoint_resume_data(engine)
         self._validate_native_resume_data(engine)
-        path = Path(source)
-        if path.is_dir():
-            path = path / "trainer_state.pt"
-        if not path.is_file():
-            raise FileNotFoundError(f"Training checkpoint does not exist: {path}")
-        payload = torch.load(path, map_location="cpu", weights_only=False)
-        initial_state, dataset_state = self._preflight_training_checkpoint(
-            engine, payload
-        )
-        engine.model.load_state_dict(payload["model"])
-        engine.optimizer.load_state_dict(payload["optimizer"])
+        src_path = Path(source)
+        dcp_dir = src_path / "dcp" if src_path.is_dir() else None
+        meta_file = src_path / "trainer_meta.pt" if src_path.is_dir() else None
+        if dcp_dir is not None and meta_file is not None and dcp_dir.is_dir() and meta_file.is_file():
+            import torch.distributed.checkpoint as dcp  # type: ignore[import-not-found]
+            from torch.distributed.checkpoint.state_dict import (  # type: ignore[import-not-found]
+                get_state_dict,
+                set_state_dict,
+            )
+
+            payload = torch.load(meta_file, map_location="cpu", weights_only=False)
+            initial_state, dataset_state = self._preflight_training_checkpoint(
+                engine, payload, is_dcp=True
+            )
+            model_sd, optim_sd = get_state_dict(engine.model, engine.optimizer)
+            dcp_state = {"model": model_sd, "optimizer": optim_sd}
+            dcp.load(dcp_state, checkpoint_id=str(dcp_dir))
+            set_state_dict(
+                engine.model,
+                engine.optimizer,
+                model_state_dict=dcp_state["model"],
+                optim_state_dict=dcp_state["optimizer"],
+            )
+        else:
+            path = src_path
+            if path.is_dir():
+                path = path / "trainer_state.pt"
+            if not path.is_file():
+                raise FileNotFoundError(f"Training checkpoint does not exist: {path}")
+            payload = torch.load(path, map_location="cpu", weights_only=False)
+            initial_state, dataset_state = self._preflight_training_checkpoint(
+                engine, payload
+            )
+            engine.model.load_state_dict(payload["model"])
+            engine.optimizer.load_state_dict(payload["optimizer"])
         scheduler_payload = payload["scheduler"]
         if (
             bool(scheduler_payload.get("is_wso", False))
@@ -4363,6 +4519,22 @@ class TrainLMTrainer:
             self._kernel_plan = None
         destination = Path(output_dir or self.args.output_dir)
         is_primary = getattr(self.runtime, "is_primary_process", True) if self.runtime is not None else True
+        is_fsdp2 = (
+            getattr(self, "_distributed_wrap_result", None) is not None
+            and self._distributed_wrap_result.strategy == "fsdp2"
+        )
+        full_state_dict: dict[str, Any] | None = None
+        if is_fsdp2:
+            from torch.distributed.checkpoint.state_dict import (  # type: ignore[import-not-found]
+                StateDictOptions,
+                get_model_state_dict,
+            )
+
+            self._wait_dcp_save_future()
+            full_state_dict = get_model_state_dict(
+                export_model,
+                options=StateDictOptions(full_state_dict=True, cpu_offload=True),
+            )
         if not is_primary:
             if self.runtime is not None and getattr(self.runtime, "is_distributed", False):
                 self.runtime.barrier("save_model")
@@ -4379,9 +4551,19 @@ class TrainLMTrainer:
             model_config.use_cache = original_use_cache
         try:
             if hasattr(export_model, "save_pretrained"):
-                export_model.save_pretrained(destination, safe_serialization=True)
+                if full_state_dict is not None:
+                    export_model.save_pretrained(
+                        destination,
+                        state_dict=full_state_dict,
+                        safe_serialization=True,
+                    )
+                else:
+                    export_model.save_pretrained(destination, safe_serialization=True)
             else:
-                torch.save(export_model.state_dict(), destination / "pytorch_model.bin")
+                torch.save(
+                    full_state_dict if full_state_dict is not None else export_model.state_dict(),
+                    destination / "pytorch_model.bin",
+                )
             save_processing = getattr(self.processing_class, "save_pretrained", None)
             if callable(save_processing):
                 save_processing(destination)
