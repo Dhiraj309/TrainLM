@@ -230,11 +230,10 @@ def test_packed_bin_dataset_disjoint_ranks(tmp_path: Path) -> None:
 
     docs = [[(i * 17 + j) % 128 for j in range(16)] for i in range(64)]
     write_packed_binary_shard(
+        docs,
         tmp_path,
         shard_id="shard_00000",
-        documents=docs,
         vocab_size=128,
-        sequence_length=16,
     )
     ds0 = PackedBinDataset.from_directory(tmp_path, sequence_length=16, rank=0, world_size=2)
     ds1 = PackedBinDataset.from_directory(tmp_path, sequence_length=16, rank=1, world_size=2)
@@ -297,11 +296,10 @@ def test_fsdp2_dcp_topology_reshard_2_to_1(tmp_path: Path) -> None:
     from trainlm.data.writer import write_packed_binary_shard
 
     write_packed_binary_shard(
+        docs,
         shard_dir,
         shard_id="shard_00000",
-        documents=docs,
         vocab_size=128,
-        sequence_length=16,
     )
     port = _find_free_port()
     mp.spawn(
