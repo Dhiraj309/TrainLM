@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import faulthandler
+import fcntl
 import os
 from pathlib import Path
 import socket
@@ -18,6 +20,21 @@ def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def _spawn_locked(fn, args: tuple, *, nprocs: int = 2, timeout_s: float = 90.0) -> None:
+    lock_path = Path(tempfile.gettempdir()) / "trainlm_mp_spawn.lock"
+    with open(lock_path, "w") as lock_fp:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        try:
+            ctx = mp.spawn(fn, args=args, nprocs=nprocs, join=False)
+            if not ctx.join(timeout=timeout_s):
+                for proc in getattr(ctx, "processes", []):
+                    if proc.is_alive():
+                        proc.terminate()
+                raise TimeoutError(f"mp.spawn({fn.__name__}) timed out after {timeout_s}s")
+        finally:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
 
 
 def _tiny_qna_config(*, intermediate_size: int = 128):
@@ -166,11 +183,10 @@ def test_fsdp2_hybrid_muon_1rank_vs_2rank_numerical_parity(tmp_path: Path) -> No
     ref_losses, ref_gnorms, ref_sd = _run_1rank_reference(init_sd, batches_per_step)
     out_file = str(tmp_path / "rank0_parity.pt")
     port = _find_free_port()
-    mp.spawn(
+    _spawn_locked(
         _worker_2rank_parity,
         args=(2, port, init_sd, batches_per_step, out_file),
         nprocs=2,
-        join=True,
     )
     dist_res = torch.load(out_file, map_location="cpu", weights_only=False)
     for l_ref, l_dist in zip(ref_losses, dist_res["losses"]):
@@ -221,7 +237,7 @@ def test_fsdp2_distributed_muon_uneven_shard_safety() -> None:
         pytest.skip("FSDP2 unavailable")
 
     port = _find_free_port()
-    mp.spawn(_worker_uneven_shard, args=(2, port), nprocs=2, join=True)
+    _spawn_locked(_worker_uneven_shard, args=(2, port), nprocs=2)
 
 
 def test_packed_bin_dataset_disjoint_ranks(tmp_path: Path) -> None:
@@ -302,34 +318,37 @@ def test_fsdp2_dcp_topology_reshard_2_to_1(tmp_path: Path) -> None:
         vocab_size=128,
     )
     port = _find_free_port()
-    mp.spawn(
+    _spawn_locked(
         _worker_dcp_save_2rank,
         args=(2, port, str(shard_dir), str(out_dir)),
         nprocs=2,
-        join=True,
     )
     ckpt_dir = out_dir / "checkpoint-2"
     assert (ckpt_dir / "dcp").is_dir()
     assert (ckpt_dir / "trainer_meta.pt").is_file()
 
     # Resume on world_size=1 and train 2 more steps (total step=4)
-    os.environ["WORLD_SIZE"] = "1"
-    os.environ["RANK"] = "0"
-    os.environ["LOCAL_RANK"] = "0"
-    model1 = TrainLMForCausalLM(_tiny_qna_config())
-    ds1 = PackedBinDataset.from_directory(shard_dir, sequence_length=16, rank=0, world_size=1)
-    args1 = TrainLMTrainingArguments(
-        output_dir=str(out_dir),
-        max_steps=4,
-        per_device_train_batch_size=2,
-        gradient_accumulation_steps=1,
-        sequence_length=16,
-        optim="muon",
-        distributed_strategy="none",
-        logging_steps=1,
-        torch_compile=False,
-        bf16=False,
-    )
-    trainer1 = TrainLMTrainer(model=model1, args=args1, train_dataset=ds1)
-    state = trainer1.train(resume_from_checkpoint=str(ckpt_dir))
-    assert state.step == 4
+    faulthandler.dump_traceback_later(60, repeat=False)
+    try:
+        os.environ["WORLD_SIZE"] = "1"
+        os.environ["RANK"] = "0"
+        os.environ["LOCAL_RANK"] = "0"
+        model1 = TrainLMForCausalLM(_tiny_qna_config())
+        ds1 = PackedBinDataset.from_directory(shard_dir, sequence_length=16, rank=0, world_size=1)
+        args1 = TrainLMTrainingArguments(
+            output_dir=str(out_dir),
+            max_steps=4,
+            per_device_train_batch_size=2,
+            gradient_accumulation_steps=1,
+            sequence_length=16,
+            optim="muon",
+            distributed_strategy="none",
+            logging_steps=1,
+            torch_compile=False,
+            bf16=False,
+        )
+        trainer1 = TrainLMTrainer(model=model1, args=args1, train_dataset=ds1)
+        state = trainer1.train(resume_from_checkpoint=str(ckpt_dir))
+        assert state.step == 4
+    finally:
+        faulthandler.cancel_dump_traceback_later()
