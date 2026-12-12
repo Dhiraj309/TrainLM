@@ -66,7 +66,7 @@ _CUDA_PEAK_FLOPS_RULES: tuple[tuple[str, tuple[str, ...], float, str], ...] = (
     (
         "GFX942",
         ("bf16", "fp16"),
-        1_307_000_000_000_000.0,
+        1_307_400_000_000_000.0,
         "https://www.amd.com/en/products/accelerators/instinct/mi300/mi300x.html",
     ),
     (
