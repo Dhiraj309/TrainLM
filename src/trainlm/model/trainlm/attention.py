@@ -38,6 +38,9 @@ def _probe_flash_attn_varlen_func() -> Any | None:
         return None
 
 
+_TORCH_VARLEN_KWARGS_CACHE: dict[int, tuple[bool, bool, bool]] = {}
+
+
 def _resolve_torch_varlen_attn() -> Any | None:
     try:
         from torch.nn.attention.varlen import varlen_attn  # type: ignore[import-not-found]
@@ -45,6 +48,25 @@ def _resolve_torch_varlen_attn() -> Any | None:
         return varlen_attn if callable(varlen_attn) else None
     except Exception:
         return None
+
+
+def _probe_torch_varlen_kwargs(fn: Any) -> tuple[bool, bool, bool]:
+    """Return ``(has_is_causal, has_window_size, has_enable_gqa)`` for ``varlen_attn``."""
+    fn_id = id(fn)
+    cached = _TORCH_VARLEN_KWARGS_CACHE.get(fn_id)
+    if cached is not None:
+        return cached
+    try:
+        params = inspect.signature(fn).parameters
+        result = (
+            "is_causal" in params,
+            "window_size" in params,
+            "enable_gqa" in params,
+        )
+    except (TypeError, ValueError):
+        result = (False, True, False)
+    _TORCH_VARLEN_KWARGS_CACHE[fn_id] = result
+    return result
 
 
 def _probe_flex_enable_gqa(flex_fn: Any | None) -> bool:
@@ -819,10 +841,9 @@ class TrainLMAttention(nn.Module):
                         )
                         k_src = key_states
                         v_src = value_states
-                        supports_gqa = _probe_flex_enable_gqa(torch_varlen_fn)
-                        if is_gqa and not supports_gqa:
-                            k_src = _repeat_kv(k_src, self.num_key_value_groups)
-                            v_src = _repeat_kv(v_src, self.num_key_value_groups)
+                        has_is_causal, has_window_size, has_enable_gqa = _probe_torch_varlen_kwargs(
+                            torch_varlen_fn
+                        )
                         k_flat = (
                             k_src.transpose(1, 2)
                             .reshape(
@@ -841,35 +862,23 @@ class TrainLMAttention(nn.Module):
                             )
                             .contiguous()
                         )
-                        varlen_kwargs: dict[str, Any] = {
-                            "is_causal": True,
-                            "window_size": (-1, 0),
-                        }
-                        if supports_gqa:
+                        varlen_kwargs: dict[str, Any] = {}
+                        if has_is_causal:
+                            varlen_kwargs["is_causal"] = True
+                        if has_window_size:
+                            varlen_kwargs["window_size"] = (-1, 0)
+                        if has_enable_gqa:
                             varlen_kwargs["enable_gqa"] = is_gqa
-                        try:
-                            varlen_out = torch_varlen_fn(
-                                q_flat,
-                                k_flat,
-                                v_flat,
-                                cu_seqlens,
-                                cu_seqlens,
-                                int(max_seqlen),
-                                int(max_seqlen),
-                                **varlen_kwargs,
-                            )
-                        except TypeError:
-                            varlen_kwargs.pop("window_size", None)
-                            varlen_out = torch_varlen_fn(
-                                q_flat,
-                                k_flat,
-                                v_flat,
-                                cu_seqlens,
-                                cu_seqlens,
-                                int(max_seqlen),
-                                int(max_seqlen),
-                                **varlen_kwargs,
-                            )
+                        varlen_out = torch_varlen_fn(
+                            q_flat,
+                            k_flat,
+                            v_flat,
+                            cu_seqlens,
+                            cu_seqlens,
+                            int(max_seqlen),
+                            int(max_seqlen),
+                            **varlen_kwargs,
+                        )
                         _assert_finite(varlen_out, "attention.torch_varlen")
                         dispatched_attn_output = varlen_out.reshape(
                             batch_size,

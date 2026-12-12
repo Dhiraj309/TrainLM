@@ -375,3 +375,54 @@ def test_train_stage_pr_a_cli_flags() -> None:
     assert args.attn_impl == "varlen"
     assert args.compile_mode == "regional"
 
+
+def test_torch_varlen_dispatch_signature_without_is_causal(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = TrainLMConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        intermediate_size=128,
+        max_position_embeddings=32,
+        attn_impl="varlen",
+    )
+    attn = attention_mod.TrainLMAttention(cfg, layer_idx=0)
+    captured: dict[str, Any] = {}
+
+    def _fake_varlen_attn(
+        query,
+        key,
+        value,
+        cu_seq_q,
+        cu_seq_k,
+        max_q,
+        max_k,
+        window_size=(-1, -1),
+    ):
+        captured["q_shape"] = tuple(query.shape)
+        captured["k_shape"] = tuple(key.shape)
+        captured["v_shape"] = tuple(value.shape)
+        captured["max_q"] = max_q
+        captured["max_k"] = max_k
+        captured["window_size"] = window_size
+        return torch.zeros_like(query)
+
+    monkeypatch.setattr(attention_mod, "_resolve_torch_varlen_attn", lambda: _fake_varlen_attn)
+    monkeypatch.setattr(attention_mod, "_is_cuda_device", lambda _t: True)
+
+    hidden = torch.randn(2, 6, 64)
+    pos = torch.arange(6).unsqueeze(0).expand(2, 6)
+    segment_ids = torch.tensor([[0, 0, 1, 1, 1, 2], [0, 1, 1, 2, 2, 2]], dtype=torch.int32)
+    doc_mask = attention_mod.build_gpu_doc_mask(segment_ids, attn_impl="varlen")
+    out = attn(hidden, pos, doc_mask=doc_mask)
+    assert out.shape == (2, 6, 64)
+    assert captured["q_shape"] == (12, 4, 16)
+    assert captured["k_shape"] == (12, 2, 16)
+    assert captured["v_shape"] == (12, 2, 16)
+    assert captured["max_q"] == 6
+    assert captured["max_k"] == 6
+    assert captured["window_size"] == (-1, 0)
+
+
