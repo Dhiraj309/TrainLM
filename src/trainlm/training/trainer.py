@@ -1003,6 +1003,15 @@ class Trainer:
                                 raise RuntimeError("Global token budget was not initialized.")
                             self._global_tokens_seen += global_microbatch_tokens
                             stop_after_microbatch = self._global_tokens_seen >= max_tokens
+                        if microbatch_limit > 1:
+                            from trainlm.runtime.distributed_overlap import (
+                                set_fsdp2_requires_gradient_sync,
+                            )
+
+                            set_fsdp2_requires_gradient_sync(
+                                self.model,
+                                (micro_idx == microbatch_limit - 1) or stop_after_microbatch,
+                            )
                         microbatch_fn = self._resolve_microbatch_step_fn(num_loops=active_loops)
                         task_batch = self.runtime.prepare_batch(task_batch)
                         detached_weighted_loss = microbatch_fn(task_batch, counts)
@@ -1079,6 +1088,15 @@ class Trainer:
                 total_sequences = result.tokens.sequences
                 break
 
+            if microbatch_limit > 1:
+                from trainlm.runtime.distributed_overlap import (
+                    set_fsdp2_requires_gradient_sync,
+                )
+
+                set_fsdp2_requires_gradient_sync(
+                    self.model,
+                    (micro_idx == microbatch_limit - 1) or stop_after_microbatch,
+                )
             weighted_loss = result.loss * token_count
             self.runtime.backward(weighted_loss)
             total_tokens += token_count
@@ -1554,6 +1572,8 @@ class Trainer:
                 self.model.parameters(),
                 self.config.trainer.max_grad_norm,
             )
+            if grad_norm is not None and hasattr(grad_norm, "full_tensor"):
+                grad_norm = grad_norm.full_tensor()
         self.runtime.optimizer_step(self.optimizer)
         return grad_norm
 

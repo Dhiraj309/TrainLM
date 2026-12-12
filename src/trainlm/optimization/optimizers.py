@@ -72,6 +72,35 @@ def _unwrap_module(module: nn.Module) -> nn.Module:
         return current
 
 
+_MUON_DIST_BUCKET_SIZE = 4
+
+
+def _is_dtensor(tensor: Any) -> bool:
+    return (
+        hasattr(tensor, "to_local")
+        and hasattr(tensor, "device_mesh")
+        and hasattr(tensor, "placements")
+    )
+
+
+def _to_local_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.to_local() if _is_dtensor(tensor) else tensor
+
+
+def _get_dtensor_types() -> tuple[Any, Any]:
+    for mod_name in ("torch.distributed.tensor", "torch.distributed._tensor"):
+        try:
+            mod = __import__(mod_name, fromlist=["DTensor"])
+            dt_cls = getattr(mod, "DTensor", None)
+            placement_mod = __import__(f"{mod_name}.placement_types", fromlist=["Replicate"])
+            rep_cls = getattr(placement_mod, "Replicate", None)
+            if dt_cls is not None and rep_cls is not None:
+                return dt_cls, rep_cls
+        except Exception:
+            continue
+    raise RuntimeError("PyTorch DTensor and Replicate placement are required for distributed Muon.")
+
+
 def newton_schulz_5(
     grad: torch.Tensor,
     *,
@@ -448,6 +477,18 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             cautious_wd = bool(group.get("cautious_weight_decay", False))
 
             if use_muon:
+                dtensor_params = [
+                    p for p in group["params"] if p.grad is not None and _is_dtensor(p)
+                ]
+                if dtensor_params:
+                    self._step_muon_group_distributed(
+                        group,
+                        lr=lr,
+                        weight_decay=weight_decay,
+                        cautious_wd=cautious_wd,
+                    )
+                    continue
+
                 momentum = float(group.get("momentum", 0.95))
                 nesterov = bool(group.get("nesterov", True))
                 ns_steps = int(group.get("ns_steps", 5))
@@ -514,6 +555,127 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                 )
 
         return loss
+
+    def _step_muon_group_distributed(
+        self,
+        group: Mapping[str, Any],
+        *,
+        lr: float | torch.Tensor,
+        weight_decay: float,
+        cautious_wd: bool,
+    ) -> None:
+        """Owner-rank DMuon for DTensor-sharded 2D weights (uneven-Shard(0)-safe)."""
+        dist = getattr(torch, "distributed", None)
+        if dist is None or not dist.is_initialized():
+            raise RuntimeError("Distributed Muon requires torch.distributed to be initialized.")
+        dt_cls, rep_cls = _get_dtensor_types()
+
+        momentum = float(group.get("momentum", 0.95))
+        nesterov = bool(group.get("nesterov", True))
+        ns_steps = int(group.get("ns_steps", 5))
+        ns_coeffs = group.get("ns_coefficients", (3.4445, -4.7750, 2.0315))
+        rms_scale = float(group.get("rms_scale", 0.2))
+        adjust_lr = str(group.get("adjust_lr", "match_rms_adamw"))
+        ns_dtype_key = str(group.get("ns_dtype", "bfloat16"))
+        ns_dtype = _TORCH_DTYPES[ns_dtype_key]
+
+        active_params = [p for p in group["params"] if p.grad is not None]
+        for bucket_start in range(0, len(active_params), _MUON_DIST_BUCKET_SIZE):
+            bucket = active_params[bucket_start : bucket_start + _MUON_DIST_BUCKET_SIZE]
+            prepared: list[tuple[int, nn.Parameter, torch.Tensor]] = []
+            for local_idx, param in enumerate(bucket):
+                param_idx = bucket_start + local_idx
+                grad = param.grad
+                if grad is None:
+                    continue
+                if grad.is_sparse:
+                    raise RuntimeError("HybridMuonAdamW does not support sparse gradients.")
+                p_local = _to_local_tensor(param)
+                g_local = _to_local_tensor(grad)
+
+                state = self.state[param]
+                if not state:
+                    buf_dtype = self.mu_dtype if self.mu_dtype != torch.float32 else param.dtype
+                    state["step"] = torch.zeros((), dtype=torch.float32, device=p_local.device)
+                    state["momentum_buffer"] = torch.zeros_like(param, dtype=buf_dtype)
+                state["step"].add_(1.0)
+                buf_dt = state["momentum_buffer"]
+                buf_local = _to_local_tensor(buf_dt)
+                grad_in = g_local if g_local.dtype == buf_local.dtype else g_local.to(dtype=buf_local.dtype)
+                buf_local.lerp_(grad_in, 1.0 - momentum)
+                update_in_local = grad_in.lerp(buf_local, momentum) if nesterov else buf_local
+                if _is_dtensor(param):
+                    update_dt = dt_cls.from_local(
+                        update_in_local,
+                        param.device_mesh,
+                        param.placements,
+                        shape=param.shape,
+                        stride=param.stride(),
+                    )
+                    prepared.append((param_idx, param, update_dt.full_tensor()))
+                else:
+                    prepared.append((param_idx, param, update_in_local))
+
+            for param_idx, param, full_update in prepared:
+                p_local = _to_local_tensor(param)
+                if _is_dtensor(param):
+                    mesh = param.device_mesh
+                    mesh_pg = mesh.get_group()
+                    dp_rank = int(dist.get_rank(mesh_pg))
+                    dp_world = int(dist.get_world_size(mesh_pg))
+                    owner_rank = param_idx % dp_world
+                    if dp_rank == owner_rank:
+                        orth_full = newton_schulz_5(
+                            full_update,
+                            steps=ns_steps,
+                            coefficients=ns_coeffs,
+                            compute_dtype=ns_dtype,
+                        ).to(dtype=param.dtype)
+                    else:
+                        orth_full = torch.empty(
+                            param.shape, dtype=param.dtype, device=p_local.device
+                        )
+                    owner_global = (
+                        int(dist.get_global_rank(mesh_pg, owner_rank))
+                        if callable(getattr(dist, "get_global_rank", None))
+                        else owner_rank
+                    )
+                    dist.broadcast(orth_full, src=owner_global, group=mesh_pg)
+                    orth_dt = dt_cls.from_local(
+                        orth_full,
+                        mesh,
+                        [rep_cls()],
+                        shape=param.shape,
+                        stride=param.stride(),
+                    ).redistribute(mesh, param.placements)
+                    orth_local = orth_dt.to_local()
+                else:
+                    orth_local = newton_schulz_5(
+                        full_update,
+                        steps=ns_steps,
+                        coefficients=ns_coeffs,
+                        compute_dtype=ns_dtype,
+                    ).to(dtype=param.dtype)
+
+                if p_local.numel() == 0:
+                    continue
+                scale = _muon_lr_scale(
+                    param.size(-2),
+                    param.size(-1),
+                    adjust_lr=adjust_lr,
+                    rms_scale=rms_scale,
+                )
+                self._apply_decoupled_weight_decay(
+                    p_local,
+                    orth_local,
+                    lr=lr,
+                    weight_decay=weight_decay,
+                    cautious=cautious_wd,
+                )
+                if isinstance(lr, torch.Tensor):
+                    p_local.add_(orth_local * (-scale * lr.to(device=p_local.device, dtype=p_local.dtype)))
+                else:
+                    p_local.add_(orth_local, alpha=-float(lr) * scale)
 
     @staticmethod
     def _foreach_scale_with_scalars(
@@ -615,16 +777,23 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             exp_avg_sqs: list[torch.Tensor] = []
 
             for param, grad in pairs:
+                p_local = _to_local_tensor(param)
+                g_local = _to_local_tensor(grad)
                 state = self.state[param]
                 if not state:
-                    state["step"] = torch.zeros((), dtype=torch.float32, device=device)
+                    state["step"] = torch.zeros((), dtype=torch.float32, device=p_local.device)
                     state["exp_avg"] = torch.zeros_like(param, dtype=self.mu_dtype)
                     state["exp_avg_sq"] = torch.zeros_like(param, dtype=self.nu_dtype)
-                params.append(param)
-                grads.append(grad)
+                if p_local.numel() == 0:
+                    state["step"].add_(1.0)
+                    continue
+                params.append(p_local)
+                grads.append(g_local)
                 steps.append(state["step"])
-                exp_avgs.append(state["exp_avg"])
-                exp_avg_sqs.append(state["exp_avg_sq"])
+                exp_avgs.append(_to_local_tensor(state["exp_avg"]))
+                exp_avg_sqs.append(_to_local_tensor(state["exp_avg_sq"]))
+            if not params:
+                continue
 
             torch._foreach_add_(steps, 1.0)
             grads_mu = [

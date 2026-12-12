@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -115,6 +116,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=("full", "regional", "none"),
         default="full",
         help="torch.compile scope: full (default), regional (per-layer compile), or none.",
+    )
+    parser.add_argument(
+        "--fsdp-reshard-after-forward",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable FSDP2 ZeRO-3 reshard_after_forward=True (default: False for ZeRO-2 overlap).",
     )
     parser.add_argument("--data-dir", default=None, help="Packed binary shard directory.")
     parser.add_argument("--tokenizer-dir", default=None, help="Tokenizer directory.")
@@ -236,6 +243,7 @@ def build_stage_training_arguments(
     activation_checkpointing_override: str | None = None,
     checkpoint_every_n_layers_override: int | None = None,
     compile_mode_override: str | None = None,
+    fsdp_reshard_after_forward_override: bool | None = None,
 ) -> Any:
     from trainlm import TrainLMTrainingArguments
 
@@ -355,6 +363,11 @@ def build_stage_training_arguments(
             "none"
             if no_compile
             else (str(compile_mode_override) if compile_mode_override is not None else "full")
+        ),
+        fsdp_reshard_after_forward=bool(
+            fsdp_reshard_after_forward_override
+            if fsdp_reshard_after_forward_override is not None
+            else cfg.get("fsdp_reshard_after_forward", False)
         ),
         packing=packing,
         gradient_checkpointing=grad_ckpt,
@@ -573,6 +586,7 @@ def main(argv: list[str] | None = None) -> int:
         activation_checkpointing_override=args.activation_checkpointing,
         checkpoint_every_n_layers_override=args.checkpoint_every_n_layers,
         compile_mode_override=args.compile_mode,
+        fsdp_reshard_after_forward_override=args.fsdp_reshard_after_forward,
     )
     tokenizer = None
     if args.tokenizer_dir is not None:
@@ -580,9 +594,22 @@ def main(argv: list[str] | None = None) -> int:
 
         tokenizer = AutoTokenizer.from_pretrained(str(args.tokenizer_dir))
 
+    dp_rank = int(os.environ.get("RANK", "0"))
+    dp_world_size = max(1, int(os.environ.get("WORLD_SIZE", "1")))
+    try:
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized():
+            dp_rank = int(dist.get_rank())
+            dp_world_size = max(1, int(dist.get_world_size()))
+    except Exception:
+        pass
+
     train_dataset = PackedBinDataset.from_directory(
         args.data_dir,
         sequence_length=effective_seq_len,
+        rank=dp_rank,
+        world_size=dp_world_size,
     )
 
     trainer_holder: dict[str, Any] = {}
@@ -662,10 +689,17 @@ def main(argv: list[str] | None = None) -> int:
     barrier = getattr(runtime, "barrier", None)
     if is_dist and callable(barrier):
         barrier("before-final-model")
-    if rank_zero:
+    is_fsdp2 = (
+        getattr(trainer, "_distributed_wrap_result", None) is not None
+        and trainer._distributed_wrap_result.strategy == "fsdp2"
+    )
+    if is_fsdp2:
+        final_dir = trainer.save_model(final_dir)
+    elif rank_zero:
         final_dir = atomic_save_model_snapshot(
             trainer.model, tokenizer, final_dir
         )
+    if rank_zero:
         if args.hf_checkpoint_repo is not None:
             metrics_src = out_root / "metrics.jsonl"
             if metrics_src.is_file():

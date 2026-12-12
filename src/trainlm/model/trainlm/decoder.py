@@ -133,5 +133,5 @@ class TrainLMDecoderLayer(nn.Module):
 
         if return_v_state:
             assert v_state is not None
-            return hidden_states, v_state
+            return hidden_states, v_state.clone()
         return hidden_states
