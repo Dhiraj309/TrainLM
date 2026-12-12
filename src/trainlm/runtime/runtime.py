@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from contextlib import nullcontext
+import os
 from typing import Any
 
 import torch
@@ -114,9 +115,14 @@ class TorchRuntime:
             ):
                 self._previous_cuda_flags["mem_efficient_sdp"] = cuda_backends.mem_efficient_sdp_enabled()
                 cuda_backends.enable_mem_efficient_sdp(True)
+            os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
             if self._compile_enabled:
+                os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
                 inductor_cfg = getattr(getattr(torch, "_inductor", None), "config", None)
                 if inductor_cfg is not None:
+                    if hasattr(inductor_cfg, "compile_threads"):
+                        self._previous_cuda_flags["compile_threads"] = inductor_cfg.compile_threads
+                        inductor_cfg.compile_threads = 1
                     if hasattr(inductor_cfg, "epilogue_fusion"):
                         self._previous_cuda_flags["epilogue_fusion"] = inductor_cfg.epilogue_fusion
                         inductor_cfg.epilogue_fusion = True
@@ -155,6 +161,8 @@ class TorchRuntime:
             ):
                 cuda_backends.enable_mem_efficient_sdp(prev_flags["mem_efficient_sdp"])
             inductor_cfg = getattr(getattr(torch, "_inductor", None), "config", None)
+            if "compile_threads" in prev_flags and hasattr(inductor_cfg, "compile_threads"):
+                inductor_cfg.compile_threads = prev_flags["compile_threads"]
             if "epilogue_fusion" in prev_flags and hasattr(inductor_cfg, "epilogue_fusion"):
                 inductor_cfg.epilogue_fusion = prev_flags["epilogue_fusion"]
             if "coord_descent" in prev_flags and hasattr(inductor_cfg, "coordinate_descent_tuning"):
