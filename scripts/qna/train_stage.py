@@ -118,6 +118,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="torch.compile scope: full (default), regional (per-layer compile), or none.",
     )
     parser.add_argument(
+        "--fp8-recipe",
+        choices=("none", "tensorwise", "rowwise", "mxfp8"),
+        default="none",
+        help="Opt-in torchao FP8 training recipe for Linear layers (embed_tokens/lm_head stay bf16). Requires torchao.",
+    )
+    parser.add_argument(
         "--fsdp-reshard-after-forward",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -244,6 +250,7 @@ def build_stage_training_arguments(
     checkpoint_every_n_layers_override: int | None = None,
     compile_mode_override: str | None = None,
     fsdp_reshard_after_forward_override: bool | None = None,
+    fp8_recipe_override: str | None = None,
 ) -> Any:
     from trainlm import TrainLMTrainingArguments
 
@@ -368,6 +375,11 @@ def build_stage_training_arguments(
             fsdp_reshard_after_forward_override
             if fsdp_reshard_after_forward_override is not None
             else cfg.get("fsdp_reshard_after_forward", False)
+        ),
+        fp8_recipe=str(
+            fp8_recipe_override
+            if fp8_recipe_override is not None
+            else cfg.get("fp8_recipe", "none")
         ),
         packing=packing,
         gradient_checkpointing=grad_ckpt,
@@ -587,6 +599,7 @@ def main(argv: list[str] | None = None) -> int:
         checkpoint_every_n_layers_override=args.checkpoint_every_n_layers,
         compile_mode_override=args.compile_mode,
         fsdp_reshard_after_forward_override=args.fsdp_reshard_after_forward,
+        fp8_recipe_override=args.fp8_recipe,
     )
     tokenizer = None
     if args.tokenizer_dir is not None:

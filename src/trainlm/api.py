@@ -577,6 +577,7 @@ class TrainLMTrainingArguments:
     ema_start_step: int = 0
     ema_update_every_steps: int = 1
     quantized_training: Literal["none", "fp8", "int8"] = "none"
+    fp8_recipe: Literal["none", "tensorwise", "rowwise", "mxfp8"] = "none"
     use_liger_kernel: bool | Literal["auto"] = False
     use_fused_rms_norm: bool = True
     pad_vocab_to_multiple: int | Literal["auto"] | None = None
@@ -701,6 +702,12 @@ class TrainLMTrainingArguments:
             object.__setattr__(self, "activation_checkpointing", "full")
         elif self.activation_checkpointing != "none" and not self.gradient_checkpointing:
             object.__setattr__(self, "gradient_checkpointing", True)
+        if self.fp8_recipe not in {"none", "tensorwise", "rowwise", "mxfp8"}:
+            raise ValueError(f"Unsupported fp8_recipe: {self.fp8_recipe}")
+        if self.fp8_recipe != "none":
+            if self.quantized_training not in {"none", "fp8"}:
+                raise ValueError("fp8_recipe requires quantized_training in {'none', 'fp8'}.")
+            object.__setattr__(self, "quantized_training", "fp8")
         if self.quantized_training not in {"none", "fp8", "int8"}:
             raise ValueError(
                 f"Unsupported quantized_training mode: {self.quantized_training}"
@@ -2475,7 +2482,13 @@ class TrainLMTrainer:
             self._quantized_training_result = apply_quantized_training(
                 self.model,
                 mode=self.args.quantized_training,
+                fp8_recipe=self.args.fp8_recipe,
+                enable_fsdp_float8_all_gather=bool(
+                    getattr(self.runtime, "world_size", 1) > 1
+                ),
             )
+            if self.args.quantized_training == "fp8":
+                self.model._trainlm_compute_precision = "fp8"
 
     def _make_loader(
         self,

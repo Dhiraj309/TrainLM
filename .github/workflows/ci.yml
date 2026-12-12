@@ -6,19 +6,76 @@ on:
   push:
     branches:
       - main
+      - feat/rocm-multi-backend-and-attn-impl
+  workflow_dispatch:
 
+# A new push cancels any queued/in-progress run for the same ref.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  pytest:
+  # Fast PR gate: compile check + contracts + tests touched by the PR (~2-3 min).
+  fast-gate:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    name: pytest (${{ matrix.profile }})
+    name: pytest (core-current)
+    env:
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      TOKENIZERS_PARALLELISM: "false"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            pyproject.toml
+            constraints/*.txt
+
+      - name: Install dependencies
+        run: |
+          uv venv --seed --python 3.13 .venv
+          uv pip install --python .venv/bin/python \
+            -e ".[dev]" torch pytest-xdist \
+            -c constraints/core-current.txt \
+            --extra-index-url https://download.pytorch.org/whl/cpu \
+            --index-strategy unsafe-best-match
+
+      - name: Byte-compile src and tests
+        run: .venv/bin/python -m compileall -q src tests scripts
+
+      - name: Contracts
+        run: >
+          .venv/bin/python -m pytest tests/contracts/
+          --ignore=tests/contracts/test_public_wheel_smoke.py -n auto -q
+
+      - name: Tests changed in this PR
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          files=$(git diff --name-only --diff-filter=ACMR "$base"...HEAD -- 'tests/**/test_*.py' | grep -v '^tests/contracts/' || true)
+          if [ -n "$files" ]; then
+            .venv/bin/python -m pytest $files -n auto --dist=worksteal -q
+          else
+            echo "No changed test files outside tests/contracts."
+          fi
+
+  # Full matrix: runs on pushes to protected branches and manual dispatch.
+  full-matrix:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    name: pytest-full (${{ matrix.profile }})
     strategy:
       fail-fast: false
       matrix:
@@ -29,14 +86,12 @@ jobs:
           - profile: core-current
             python-version: "3.13"
             constraints: constraints/core-current.txt
-
     env:
       OMP_NUM_THREADS: "1"
       MKL_NUM_THREADS: "1"
       OPENBLAS_NUM_THREADS: "1"
       TOKENIZERS_PARALLELISM: "false"
       HF_HUB_DISABLE_TELEMETRY: "1"
-
     steps:
       - uses: actions/checkout@v4
 

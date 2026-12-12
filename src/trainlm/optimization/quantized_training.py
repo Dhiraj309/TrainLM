@@ -9,6 +9,8 @@ from typing import Any, Literal
 from torch import nn
 
 QuantizedTrainingMode = Literal["none", "fp8", "int8"]
+Fp8Recipe = Literal["none", "tensorwise", "rowwise", "mxfp8"]
+FP8_RECIPES: tuple[str, ...] = ("none", "tensorwise", "rowwise", "mxfp8")
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,12 +20,14 @@ class QuantizedTrainingResult:
     mode: Literal["fp8", "int8"]
     backend: str
     excluded_modules: tuple[str, ...]
+    recipe: str | None = None
 
 
 def _default_module_filter(
     module: nn.Module,
     fqn: str,
     exclude_modules: tuple[str, ...],
+    divisor: int = 16,
 ) -> bool:
     if not isinstance(module, nn.Linear):
         return False
@@ -32,8 +36,9 @@ def _default_module_filter(
         return False
     in_features = getattr(module, "in_features", 0)
     out_features = getattr(module, "out_features", 0)
-    # Tensor Core / MXU 8-bit GEMMs require 16-multiple dimensions.
-    return (in_features % 16 == 0) and (out_features % 16 == 0)
+    # Tensor Core / MXU 8-bit GEMMs require 16-multiple dimensions
+    # (32 for MXFP8 block scaling).
+    return (in_features % divisor == 0) and (out_features % divisor == 0)
 
 
 def apply_quantized_training(
@@ -42,6 +47,8 @@ def apply_quantized_training(
     mode: Literal["fp8", "int8"],
     exclude_modules: tuple[str, ...] = ("lm_head", "embed_tokens"),
     allow_small_models: bool = False,
+    fp8_recipe: str = "none",
+    enable_fsdp_float8_all_gather: bool = False,
 ) -> QuantizedTrainingResult:
     """Convert eligible Linear layers for opt-in FP8 or INT8 training.
 
@@ -66,24 +73,67 @@ def apply_quantized_training(
                 stacklevel=2,
             )
 
+    if fp8_recipe not in FP8_RECIPES:
+        raise ValueError(f"Unsupported fp8_recipe: {fp8_recipe!r}")
+    divisor = 32 if fp8_recipe == "mxfp8" else 16
+
     def module_filter(module: nn.Module, fqn: str) -> bool:
-        return _default_module_filter(module, fqn, exclude_modules)
+        return _default_module_filter(module, fqn, exclude_modules, divisor)
+
+    if mode == "fp8" and fp8_recipe == "mxfp8":
+        try:
+            from torchao.prototype.mx_formats.config import (  # type: ignore[import-not-found]
+                MXLinearConfig,
+            )
+            from torchao.quantization import quantize_  # type: ignore[import-not-found]
+        except ModuleNotFoundError as exc:
+            raise RuntimeError(
+                "fp8_recipe='mxfp8' requires 'torchao' with "
+                "torchao.prototype.mx_formats support (pip install torchao)."
+            ) from exc
+        quantize_(
+            model,
+            MXLinearConfig.from_recipe_name("mxfp8_cublas"),
+            filter_fn=module_filter,
+        )
+        return QuantizedTrainingResult(
+            mode="fp8",
+            backend="torchao.prototype.mx_formats",
+            excluded_modules=exclude_modules,
+            recipe="mxfp8",
+        )
 
     if mode == "fp8":
         try:
             from torchao.float8 import (  # type: ignore[import-not-found]
+                Float8LinearConfig,
                 convert_to_float8_training,
             )
-        except ModuleNotFoundError as exc:
+        except (ModuleNotFoundError, ImportError) as exc:
             raise RuntimeError(
-                "quantized_training='fp8' requires 'torchao' with float8 support "
+                "FP8 training requires 'torchao' with float8 support "
                 "(pip install torchao)."
             ) from exc
-        convert_to_float8_training(model, module_filter_fn=module_filter)
+        config = None
+        if fp8_recipe != "none":
+            config = Float8LinearConfig.from_recipe_name(fp8_recipe)
+            if enable_fsdp_float8_all_gather and hasattr(
+                config, "enable_fsdp_float8_all_gather"
+            ):
+                import dataclasses
+
+                config = dataclasses.replace(config, enable_fsdp_float8_all_gather=True)
+        if config is None:
+            convert_to_float8_training(model, module_filter_fn=module_filter)
+        else:
+            convert_to_float8_training(
+                model, config=config, module_filter_fn=module_filter
+            )
         return QuantizedTrainingResult(
             mode="fp8",
             backend="torchao.float8",
             excluded_modules=exclude_modules,
+            recipe=fp8_recipe if fp8_recipe != "none" else "default",
         )
 
     try:
@@ -111,6 +161,8 @@ def apply_quantized_training(
 
 
 __all__ = [
+    "FP8_RECIPES",
+    "Fp8Recipe",
     "QuantizedTrainingMode",
     "QuantizedTrainingResult",
     "apply_quantized_training",

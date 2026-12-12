@@ -138,12 +138,33 @@ def _resolve_hardware_peak(
     return None, None
 
 
+def _resolve_fp8_peak(
+    *,
+    device_type: Any,
+    device_name: Any,
+) -> tuple[float | None, str | None]:
+    """FP8 dense peak: explicit registry entry, else 2x the dense BF16 peak."""
+
+    peak, source = _resolve_hardware_peak(
+        device_type=device_type, device_name=device_name, precision="fp8"
+    )
+    if peak is not None:
+        return peak, source
+    peak, source = _resolve_hardware_peak(
+        device_type=device_type, device_name=device_name, precision="bf16"
+    )
+    if peak is None:
+        return None, None
+    return peak * 2.0, f"{source} (FP8 = 2x dense BF16 peak)"
+
+
 def build_performance_summary(
     *,
     measurements: Mapping[str, Any],
     model: Any,
     runtime: Any,
     sequence_length: int,
+    compute_precision: str | None = None,
 ) -> dict[str, Any]:
     """Combine observed training timings with the standard dense-LM MFU formula.
 
@@ -211,11 +232,19 @@ def build_performance_summary(
             "MFU currently requires a single-device measured window or explicit global_tokens_per_second."
         )
         return result
-    peak, peak_source = _resolve_hardware_peak(
-        device_type=device_type,
-        device_name=device_name,
-        precision=precision,
-    )
+    if compute_precision is None:
+        compute_precision = getattr(model, "_trainlm_compute_precision", None)
+    if compute_precision == "fp8":
+        peak, peak_source = _resolve_fp8_peak(
+            device_type=device_type, device_name=device_name
+        )
+        hardware["compute_precision"] = "fp8"
+    else:
+        peak, peak_source = _resolve_hardware_peak(
+            device_type=device_type,
+            device_name=device_name,
+            precision=precision,
+        )
     if peak is None:
         result["mfu_unavailable_reason"] = (
             "No documented peak is registered for this exact accelerator and precision."
