@@ -58,7 +58,7 @@ def resolve_distributed_strategy(
     *,
     warn_on_looped_fsdp2: bool = True,
 ) -> Literal["ddp", "fsdp2", "none"]:
-    """Resolve ``distributed_strategy='auto'`` cleanly, preferring DDP for <=1B looped models."""
+    """Resolve ``distributed_strategy='auto'`` cleanly: ``fsdp2`` for dense, ``ddp`` for <=1B looped."""
     if strategy == "none":
         return "none"
     if strategy not in {"auto", "ddp", "fsdp2"}:
@@ -79,7 +79,8 @@ def resolve_distributed_strategy(
         return "ddp"
     if is_looped and _unique_param_count(model) <= _LOOPED_MAX_DDP_PARAMS:
         return "ddp"
-    return "ddp"
+    ready, _ = _is_distributed_ready()
+    return "fsdp2" if ready else "none"
 
 
 def _find_decoder_blocks(model: nn.Module) -> list[nn.Module]:
@@ -134,10 +135,14 @@ def apply_distributed_data_parallel(
 def apply_fsdp2_fully_shard(
     model: nn.Module,
     *,
-    reshard_after_forward: bool = True,
+    mesh: Any | None = None,
+    reshard_after_forward: bool = False,
+    mixed_precision_bf16: bool = False,
     strict: bool = False,
 ) -> tuple[nn.Module, DistributedWrapResult]:
-    """Apply PyTorch FSDP2 ``fully_shard`` to transformer blocks and root model."""
+    """Apply PyTorch FSDP2 ``fully_shard`` bottom-up to transformer blocks and root model."""
+    import inspect
+
     ready, world_size = _is_distributed_ready()
     if not ready:
         msg = f"distributed process group not active (world_size={world_size})"
@@ -155,17 +160,63 @@ def apply_fsdp2_fully_shard(
             reason="torch.distributed.fsdp.fully_shard unavailable",
         )
 
+    mp_policy = None
+    if mixed_precision_bf16:
+        try:
+            from torch.distributed.fsdp import MixedPrecisionPolicy  # type: ignore[import-not-found]
+
+            mp_params = inspect.signature(MixedPrecisionPolicy).parameters
+            mp_kwargs: dict[str, Any] = {}
+            if "param_dtype" in mp_params:
+                mp_kwargs["param_dtype"] = torch.bfloat16
+            if "reduce_dtype" in mp_params:
+                mp_kwargs["reduce_dtype"] = torch.float32
+            mp_policy = MixedPrecisionPolicy(**mp_kwargs)
+        except Exception:
+            mp_policy = None
+
+    fsdp_params = inspect.signature(fully_shard).parameters
+    shard_kwargs: dict[str, Any] = {}
+    if "mesh" in fsdp_params and mesh is not None:
+        shard_kwargs["mesh"] = mesh
+    if "reshard_after_forward" in fsdp_params:
+        shard_kwargs["reshard_after_forward"] = bool(reshard_after_forward)
+    if "mp_policy" in fsdp_params and mp_policy is not None:
+        shard_kwargs["mp_policy"] = mp_policy
+
     blocks = _find_decoder_blocks(model)
     sharded_blocks = 0
     for block in blocks:
-        fully_shard(block, reshard_after_forward=reshard_after_forward)
+        fully_shard(block, **shard_kwargs)
         sharded_blocks += 1
-    fully_shard(model, reshard_after_forward=reshard_after_forward)
+    fully_shard(model, **shard_kwargs)
     return model, DistributedWrapResult(
         strategy="fsdp2",
         wrapped=True,
         sharded_blocks=sharded_blocks,
     )
+
+
+def set_fsdp2_requires_gradient_sync(model: nn.Module, enabled: bool) -> bool:
+    """Toggle FSDP2 gradient reduce-scatter sync across all sharded modules."""
+    root = getattr(model, "_orig_mod", model)
+    fn = getattr(root, "set_requires_gradient_sync", None)
+    if callable(fn):
+        try:
+            fn(bool(enabled), recurse=True)
+            return True
+        except TypeError:
+            pass
+    toggled = False
+    for mod in root.modules():
+        mod_fn = getattr(mod, "set_requires_gradient_sync", None)
+        if callable(mod_fn):
+            try:
+                mod_fn(bool(enabled), recurse=False)
+            except TypeError:
+                mod_fn(bool(enabled))
+            toggled = True
+    return toggled
 
 
 def prepare_distributed_model(
@@ -174,7 +225,9 @@ def prepare_distributed_model(
     strategy: Literal["auto", "ddp", "fsdp2", "none"] = "auto",
     device: torch.device | None = None,
     bucket_cap_mb: int = 50,
-    reshard_after_forward: bool = True,
+    mesh: Any | None = None,
+    reshard_after_forward: bool = False,
+    mixed_precision_bf16: bool = False,
 ) -> tuple[nn.Module, DistributedWrapResult]:
     """Prepare ``model`` for multi-device training according to ``strategy``."""
     resolved = resolve_distributed_strategy(model, strategy, warn_on_looped_fsdp2=True)
@@ -198,7 +251,9 @@ def prepare_distributed_model(
     if resolved == "fsdp2":
         return apply_fsdp2_fully_shard(
             model,
+            mesh=mesh,
             reshard_after_forward=reshard_after_forward,
+            mixed_precision_bf16=mixed_precision_bf16,
             strict=True,
         )
     return apply_distributed_data_parallel(
