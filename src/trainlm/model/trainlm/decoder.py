@@ -6,6 +6,7 @@ import torch.nn as nn
 from trainlm.config import TrainLMConfig
 
 from .attention import TrainLMAttention
+from .fused_ops import TrainLMRMSNorm
 from .mlp import TrainLMSwiGLU
 
 
@@ -34,7 +35,7 @@ class TrainLMDecoderLayer(nn.Module):
 
         self.hidden_size = config.hidden_size
 
-        self.input_layernorm = nn.RMSNorm(
+        self.input_layernorm = TrainLMRMSNorm(
             self.hidden_size,
             eps=config.rms_norm_eps,
         )
@@ -44,7 +45,7 @@ class TrainLMDecoderLayer(nn.Module):
             is_first_layer=is_first_layer,
         )
 
-        self.post_attention_layernorm = nn.RMSNorm(
+        self.post_attention_layernorm = TrainLMRMSNorm(
             self.hidden_size,
             eps=config.rms_norm_eps,
         )

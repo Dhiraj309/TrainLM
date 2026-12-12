@@ -19,6 +19,7 @@ from trainlm.config import TrainLMConfig
 from .attention import build_gpu_doc_mask
 from .cache import TrainLMStaticKVCache
 from .decoder import TrainLMDecoderLayer
+from .fused_ops import TrainLMRMSNorm
 
 
 from trainlm.tasks.chunked_loss import (
@@ -224,7 +225,7 @@ class TrainLMModel(TrainLMPreTrainedModel):
             for layer_idx in range(self.num_hidden_layers)
         )
 
-        self.norm = nn.RMSNorm(
+        self.norm = TrainLMRMSNorm(
             self.hidden_size,
             eps=config.rms_norm_eps,
         )
@@ -306,7 +307,7 @@ class TrainLMModel(TrainLMPreTrainedModel):
         return_dict = (
             return_dict
             if return_dict is not None
-            else self.config.use_return_dict
+            else getattr(self.config, "return_dict", True)
         )
 
         if input_ids is not None and inputs_embeds is not None:
@@ -661,7 +662,7 @@ class TrainLMForCausalLM(TrainLMPreTrainedModel, GenerationMixin):
         return_dict = (
             return_dict
             if return_dict is not None
-            else self.config.use_return_dict
+            else getattr(self.config, "return_dict", True)
         )
 
         outputs = self.model(

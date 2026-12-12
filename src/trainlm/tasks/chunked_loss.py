@@ -2,15 +2,78 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
-from typing import Literal
+from functools import lru_cache
+from typing import Any, Literal
 
 import torch
 import torch.nn.functional as F
 import torch.utils.checkpoint as checkpoint_utils
 
 RematerializationPolicy = Literal["disabled", "per_chunk"]
+
+
+@lru_cache(maxsize=1)
+def _resolve_liger_flce_class() -> Any | None:
+    try:
+        from liger_kernel.transformers import (  # type: ignore[import-not-found]
+            LigerFusedLinearCrossEntropyLoss,
+        )
+
+        return LigerFusedLinearCrossEntropyLoss
+    except Exception:
+        pass
+    try:
+        from liger_kernel.transformers.fused_linear_cross_entropy import (  # type: ignore[import-not-found]
+            LigerFusedLinearCrossEntropyLoss,
+        )
+
+        return LigerFusedLinearCrossEntropyLoss
+    except Exception:
+        return None
+
+
+def _build_liger_flce_loss(
+    *,
+    ignore_index: int,
+    z_loss: float,
+    logit_soft_cap: float | None,
+) -> Any | None:
+    flce_cls = _resolve_liger_flce_class()
+    if flce_cls is None:
+        return None
+    try:
+        params = inspect.signature(flce_cls.__init__).parameters
+    except (TypeError, ValueError):
+        return None
+
+    kwargs: dict[str, Any] = {}
+    if "ignore_index" in params:
+        kwargs["ignore_index"] = int(ignore_index)
+    elif int(ignore_index) != -100:
+        return None
+
+    if "reduction" in params:
+        kwargs["reduction"] = "mean"
+
+    if z_loss > 0.0:
+        if "lse_square_scale" not in params:
+            return None
+        kwargs["lse_square_scale"] = float(z_loss)
+    elif "lse_square_scale" in params:
+        kwargs["lse_square_scale"] = 0.0
+
+    if logit_soft_cap is not None:
+        if "softcap" not in params:
+            return None
+        kwargs["softcap"] = float(logit_soft_cap)
+
+    try:
+        return flce_cls(**kwargs)
+    except Exception:
+        return None
 
 
 def _chunk_terms(
@@ -153,6 +216,37 @@ def chunked_linear_aligned_cross_entropy(
                     )
                 except (RuntimeError, ValueError, TypeError, NotImplementedError):
                     ce_mod._PALLAS_CE_DISABLED = True
+
+    if (
+        shifted_hidden.device.type == "cuda"
+        and bias is None
+        and os.environ.get("TRAINLM_DISABLE_LIGER_FLCE", "") != "1"
+    ):
+        liger_flce = _build_liger_flce_loss(
+            ignore_index=ignore_index,
+            z_loss=float(z_loss),
+            logit_soft_cap=logit_soft_cap,
+        )
+        if liger_flce is not None:
+            compute_dtype = (
+                shifted_hidden.dtype
+                if shifted_hidden.dtype in {torch.bfloat16, torch.float16}
+                else output_weight.dtype
+            )
+            hidden_compute = (
+                shifted_hidden
+                if shifted_hidden.dtype == compute_dtype
+                else shifted_hidden.to(dtype=compute_dtype)
+            )
+            weight_compute = (
+                output_weight
+                if output_weight.dtype == compute_dtype
+                else output_weight.to(dtype=compute_dtype)
+            )
+            flce_out = liger_flce(weight_compute, hidden_compute, shifted_labels)
+            if isinstance(flce_out, tuple):
+                return flce_out[0], (flce_out[1] if len(flce_out) > 1 else None)
+            return flce_out, None
 
     if (
         shifted_hidden.device.type in {"tpu", "xla"}

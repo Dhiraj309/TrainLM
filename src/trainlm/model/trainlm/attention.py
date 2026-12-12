@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 from trainlm.config import TrainLMConfig
 from .cache import TrainLMStaticKVCache, _hf_cache_get_kv
+from .fused_ops import TrainLMRMSNorm, resolve_liger_rotary_pos_emb
 from .rotary import TrainLMRotaryEmbedding
 
 
@@ -210,7 +211,7 @@ def build_gpu_doc_mask(
                     KV_LEN=seq_len,
                     device=segment_ids.device,
                     BLOCK_SIZE=128,
-                    _compile=True,
+                    _compile=not compiling,
                 )
             except TypeError:
                 block_mask = create_mask_fn(
@@ -369,6 +370,18 @@ def _apply_rotary_pos_emb(
         Rotary-embedded query and key tensors.
     """
 
+    if (
+        query.device.type == "cuda"
+        and key.device.type == "cuda"
+        and cos.ndim == 4
+        and cos.shape[1] == 1
+        and sin.ndim == 4
+        and sin.shape[1] == 1
+    ):
+        liger_rope = resolve_liger_rotary_pos_emb()
+        if liger_rope is not None:
+            return liger_rope(query, key, cos.squeeze(1), sin.squeeze(1))
+
     query = (
         query * cos
         + _rotate_half(query) * sin
@@ -463,11 +476,11 @@ class TrainLMAttention(nn.Module):
         )
 
         if bool(getattr(config, "use_qk_norm", False)):
-            self.q_norm: nn.RMSNorm | None = nn.RMSNorm(
+            self.q_norm: nn.RMSNorm | None = TrainLMRMSNorm(
                 self.head_dim,
                 eps=config.rms_norm_eps,
             )
-            self.k_norm: nn.RMSNorm | None = nn.RMSNorm(
+            self.k_norm: nn.RMSNorm | None = TrainLMRMSNorm(
                 self.head_dim,
                 eps=config.rms_norm_eps,
             )
