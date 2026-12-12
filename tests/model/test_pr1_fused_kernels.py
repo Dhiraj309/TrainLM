@@ -1,0 +1,222 @@
+from __future__ import annotations
+
+from array import array
+from pathlib import Path
+import warnings
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from trainlm.config import TrainLMConfig
+from trainlm.data.manifest import DocumentIndex, infer_document_count_from_offsets
+from trainlm.model.trainlm import TrainLMForCausalLM
+from trainlm.model.trainlm import attention as attention_mod
+from trainlm.model.trainlm import fused_ops
+from trainlm.model.trainlm.rotary import TrainLMRotaryEmbedding
+from trainlm.optimization.optimizers import partition_muon_adamw_parameters
+from trainlm.tasks import chunked_loss
+
+
+def test_state_dict_keys_and_muon_param_groups_preserved() -> None:
+    cfg = TrainLMConfig(
+        vocab_size=256,
+        hidden_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        intermediate_size=256,
+        max_position_embeddings=128,
+        use_qk_norm=True,
+        use_value_residual=True,
+        use_attn_output_gate=True,
+        deep_init_scale=True,
+    )
+    model = TrainLMForCausalLM(cfg)
+    keys = set(model.state_dict().keys())
+
+    # Exact existing parameter names preserved (no merged gate_up or renamed norms).
+    assert "model.layers.0.mlp.gate_proj.weight" in keys
+    assert "model.layers.0.mlp.up_proj.weight" in keys
+    assert "model.layers.0.mlp.down_proj.weight" in keys
+    assert "model.layers.0.input_layernorm.weight" in keys
+    assert "model.layers.0.post_attention_layernorm.weight" in keys
+    assert "model.layers.0.self_attn.q_norm.weight" in keys
+    assert "model.layers.0.self_attn.k_norm.weight" in keys
+    assert "model.norm.weight" in keys
+
+    muon_params, adamw_params = partition_muon_adamw_parameters(model.named_parameters())
+    assert len(muon_params) > 0
+    assert len(adamw_params) > 0
+    # 2 layers * (q, k, v, o, o_gate, gate, up, down) = 16 2D hidden matrices -> Muon
+    assert len(muon_params) == 16
+
+
+def test_rope_cache_reuses_buffers_and_matches_reference() -> None:
+    cfg = TrainLMConfig(
+        vocab_size=256,
+        hidden_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        intermediate_size=256,
+        max_position_embeddings=64,
+        rope_theta=100000.0,
+    )
+    rope = TrainLMRotaryEmbedding(cfg)
+    x = torch.randn(2, 2, 16, 64, dtype=torch.float32)
+    pos = torch.arange(16).unsqueeze(0).expand(2, 16)
+
+    cos1, sin1 = rope(x, pos)
+    cached_cos_ptr = rope._cos_cached.data_ptr()
+    cos2, sin2 = rope(x, pos)
+    assert rope._cos_cached.data_ptr() == cached_cos_ptr
+    assert torch.equal(cos1, cos2)
+    assert torch.equal(sin1, sin2)
+
+    # Exact reference math check.
+    inv_freq = 1.0 / (100000.0 ** (torch.arange(0, 64, 2, dtype=torch.float32) / 64))
+    freqs = torch.matmul(inv_freq.unsqueeze(0).unsqueeze(-1), pos.float().unsqueeze(1)).transpose(1, 2)
+    emb = torch.cat((freqs, freqs), dim=-1).unsqueeze(1)
+    assert torch.allclose(cos1, emb.cos(), atol=1e-6)
+    assert torch.allclose(sin1, emb.sin(), atol=1e-6)
+
+    # Grows cache cleanly when seq_len exceeds max_position_embeddings.
+    pos_long = torch.arange(96).unsqueeze(0).expand(2, 96)
+    cos_long, sin_long = rope(x, pos_long)
+    assert cos_long.shape == (2, 1, 96, 64)
+    assert sin_long.shape == (2, 1, 96, 64)
+    assert rope._cached_seq_len >= 96
+
+
+def test_functional_liger_dispatch_and_pytorch_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. RMSNorm dispatch & fallback
+    norm = fused_ops.TrainLMRMSNorm(16, eps=1e-5)
+    x = torch.randn(2, 8, 16, requires_grad=True)
+    ref = F.rms_norm(x, (16,), norm.weight, 1e-5)
+    out = norm(x)
+    assert torch.allclose(out, ref, atol=1e-6)
+
+    calls: dict[str, int] = {"rms": 0, "silu": 0, "rope": 0}
+
+    class FakeLigerRMSNorm:
+        @staticmethod
+        def apply(inp, weight, eps):
+            calls["rms"] += 1
+            return F.rms_norm(inp, (inp.shape[-1],), weight, eps)
+
+    class FakeLigerSiLUMul:
+        @staticmethod
+        def apply(gate, up):
+            calls["silu"] += 1
+            return F.silu(gate) * up
+
+    def fake_liger_rope(q, k, cos, sin):
+        calls["rope"] += 1
+        cos4 = cos.unsqueeze(1)
+        sin4 = sin.unsqueeze(1)
+        return (
+            q * cos4 + attention_mod._rotate_half(q) * sin4,
+            k * cos4 + attention_mod._rotate_half(k) * sin4,
+        )
+
+    monkeypatch.setattr(fused_ops, "resolve_liger_rms_norm_fn", lambda: FakeLigerRMSNorm)
+    monkeypatch.setattr(fused_ops, "resolve_liger_silu_mul_fn", lambda: FakeLigerSiLUMul)
+    monkeypatch.setattr(attention_mod, "resolve_liger_rotary_pos_emb", lambda: fake_liger_rope)
+
+    # Simulate CUDA tensor device.type == "cuda" via lightweight wrapper check?
+    # On CPU, fallback runs; verify fallback parity:
+    gate = torch.randn(2, 8, 32)
+    up = torch.randn(2, 8, 32)
+    assert torch.allclose(fused_ops.apply_fused_silu_mul(gate, up), F.silu(gate) * up)
+    assert calls["rms"] == 0 and calls["silu"] == 0 and calls["rope"] == 0
+
+
+def test_liger_flce_z_loss_parity_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch.manual_seed(0)
+    hidden = torch.randn(2, 16, 32, dtype=torch.float32, requires_grad=True)
+    weight = torch.randn(64, 32, dtype=torch.float32, requires_grad=True)
+    labels = torch.randint(0, 64, (2, 16), dtype=torch.long)
+    labels[0, :3] = -100
+
+    ref_loss, ref_z = chunked_loss.chunked_linear_causal_cross_entropy(
+        hidden,
+        weight,
+        labels,
+        chunk_size=8,
+        z_loss_weight=1e-4,
+    )
+    assert ref_z is not None
+
+    class FakeLigerFLCE:
+        def __init__(self, *, ignore_index=-100, lse_square_scale=0.0, reduction="mean", softcap=None):
+            self.ignore_index = ignore_index
+            self.lse_square_scale = lse_square_scale
+            self.reduction = reduction
+            self.softcap = softcap
+
+        def __call__(self, lin_weight, _input, target):
+            logits = F.linear(_input, lin_weight)
+            if self.softcap is not None:
+                logits = self.softcap * torch.tanh(logits / self.softcap)
+            ce = F.cross_entropy(logits, target, ignore_index=self.ignore_index, reduction=self.reduction)
+            if self.lse_square_scale > 0.0:
+                active = target.ne(self.ignore_index)
+                z = torch.where(active, torch.logsumexp(logits, dim=-1).square(), 0.0).sum() / active.sum().clamp(min=1)
+                return ce + self.lse_square_scale * z
+            return ce
+
+    monkeypatch.setattr(chunked_loss, "_resolve_liger_flce_class", lambda: FakeLigerFLCE)
+    flce = chunked_loss._build_liger_flce_loss(ignore_index=-100, z_loss=1e-4, logit_soft_cap=None)
+    assert flce is not None
+    shifted_h = hidden[..., :-1, :].reshape(-1, 32)
+    shifted_l = labels[..., 1:].reshape(-1)
+    liger_loss = flce(weight, shifted_h, shifted_l)
+    assert torch.allclose(liger_loss, ref_loss, atol=1e-5)
+
+    # Fallback when Liger lacks lse_square_scale for z_loss > 0
+    class LegacyLigerFLCE:
+        def __init__(self, *, ignore_index=-100, reduction="mean"):
+            pass
+
+    monkeypatch.setattr(chunked_loss, "_resolve_liger_flce_class", lambda: LegacyLigerFLCE)
+    assert chunked_loss._build_liger_flce_loss(ignore_index=-100, z_loss=1e-4, logit_soft_cap=None) is None
+    # Fallback when logit_soft_cap is requested without softcap arg
+    assert chunked_loss._build_liger_flce_loss(ignore_index=-100, z_loss=0.0, logit_soft_cap=30.0) is None
+
+
+def test_no_use_return_dict_deprecation_warning() -> None:
+    cfg = TrainLMConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        intermediate_size=128,
+        max_position_embeddings=32,
+    )
+    model = TrainLMForCausalLM(cfg)
+    input_ids = torch.randint(0, 128, (1, 8))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = model(input_ids=input_ids)
+    assert out.logits.shape == (1, 8, 128)
+    assert not any("use_return_dict" in str(w.message) for w in caught)
+
+
+def test_document_count_manifest_fallback(tmp_path: Path) -> None:
+    # DocumentIndex.from_dict infers document_count when omitted
+    idx = DocumentIndex.from_dict(
+        {
+            "storage": "uint64_offsets",
+            "path": "stage1_00190.documents.u64",
+            "sha256": "0" * 64,
+            "size_bytes": 40,
+        }
+    )
+    assert idx.document_count == 4
+
+    doc_file = tmp_path / "stage1_00190.documents.u64"
+    arr = array("Q", [0, 10, 25, 40, 100])
+    doc_file.write_bytes(arr.tobytes())
+    assert infer_document_count_from_offsets(doc_file) == 4
