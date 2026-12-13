@@ -3585,31 +3585,14 @@ class TrainLMTrainer:
                 self._run_configuration_manifest = pending_config
                 self._pending_scratch_run_configuration = None
 
-        cpu_group = getattr(engine.runtime, "cpu_group", None)
-        async_save_fn = getattr(dcp, "async_save", None)
-        if use_async and callable(async_save_fn):
-            sig_params = inspect.signature(async_save_fn).parameters
-            dcp_kwargs: dict[str, Any] = {}
-            if "checkpoint_id" in sig_params:
-                dcp_kwargs["checkpoint_id"] = str(dcp_dir)
-            if "process_group" in sig_params and cpu_group is not None:
-                dcp_kwargs["process_group"] = cpu_group
-            if "async_stager" in sig_params:
-                stager_cls = getattr(dcp, "DefaultStager", None)
-                if callable(stager_cls):
-                    try:
-                        dcp_kwargs["async_stager"] = stager_cls()
-                    except Exception:
-                        pass
-            self._dcp_save_future = async_save_fn(dcp_state, **dcp_kwargs)
-        else:
-            save_params = inspect.signature(dcp.save).parameters
-            save_kwargs: dict[str, Any] = {}
-            if "checkpoint_id" in save_params:
-                save_kwargs["checkpoint_id"] = str(dcp_dir)
-            if "process_group" in save_params and cpu_group is not None:
-                save_kwargs["process_group"] = cpu_group
-            dcp.save(dcp_state, **save_kwargs)
+        from trainlm.runtime.distributed_checkpoint import save_distributed_checkpoint
+
+        self._dcp_save_future = save_distributed_checkpoint(
+            dcp_state,
+            dcp_dir,
+            async_save=bool(use_async),
+            previous_future=None,
+        )
 
         if is_primary:
             maintain_local_checkpoints(
@@ -4331,11 +4314,11 @@ class TrainLMTrainer:
             )
             model_sd, optim_sd = get_state_dict(engine.model, engine.optimizer)
             dcp_state = {"model": model_sd, "optimizer": optim_sd}
-            load_params = inspect.signature(dcp.load).parameters
-            load_kwargs: dict[str, Any] = {"checkpoint_id": str(dcp_dir)}
-            if "no_dist" in load_params:
-                load_kwargs["no_dist"] = not (dist.is_available() and dist.is_initialized())
-            dcp.load(dcp_state, **load_kwargs)
+            from trainlm.runtime.distributed_checkpoint import (
+                load_distributed_checkpoint,
+            )
+
+            load_distributed_checkpoint(dcp_state, dcp_dir)
             set_state_dict(
                 engine.model,
                 engine.optimizer,

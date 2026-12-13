@@ -451,3 +451,49 @@ def test_fsdp2_chunked_loss_with_sharded_lm_head(tie: bool) -> None:
         pytest.skip("FSDP2 unavailable")
     port = _find_free_port()
     _spawn_with_timeout(_worker_chunked_loss, args=(2, port, tie), nprocs=2)
+
+
+def _worker_dcp_helpers(rank: int, world_size: int, port: int, root: str):
+    import torch.distributed.checkpoint as dcp  # noqa: F401
+    from trainlm.runtime import TorchRuntime
+    from trainlm.runtime.distributed_checkpoint import (
+        load_distributed_checkpoint,
+        save_distributed_checkpoint,
+        wait_for_checkpoint_future,
+    )
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+
+    runtime = TorchRuntime(device="cpu", precision="fp32", distributed_strategy="fsdp2")
+    try:
+        future = None
+        for mode, use_async in (("sync", False), ("async", True)):
+            state = {"w": torch.full((4, 4), 3.0 if use_async else 1.0)}
+            target = Path(root) / mode / "dcp"
+            # Second call awaits the first future before starting.
+            future = save_distributed_checkpoint(
+                state, target, async_save=use_async, previous_future=future
+            )
+            wait_for_checkpoint_future(future)
+            future = None
+            loaded = {"w": torch.zeros(4, 4)}
+            load_distributed_checkpoint(loaded, target)
+            assert torch.equal(loaded["w"], state["w"])
+        runtime.barrier("dcp-helpers-done")
+    finally:
+        runtime.finalize()
+
+
+def test_dcp_helpers_sync_and_async_2rank(tmp_path: Path) -> None:
+    if not hasattr(dist, "is_available") or not dist.is_available():
+        pytest.skip("torch.distributed unavailable")
+    try:
+        import torch.distributed.checkpoint as dcp  # noqa: F401
+    except ImportError:
+        pytest.skip("DCP unavailable")
+    port = _find_free_port()
+    _spawn_with_timeout(_worker_dcp_helpers, args=(2, port, str(tmp_path)), nprocs=2)
