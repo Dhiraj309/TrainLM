@@ -592,7 +592,7 @@ class TrainLMTrainingArguments:
     async_checkpoint: bool = True
     graceful_sigterm_checkpoint: bool = True
     distributed_strategy: Literal["auto", "ddp", "fsdp2", "none"] = "auto"
-    ddp_bucket_cap_mb: int = 50
+    ddp_bucket_cap_mb: int = 64
     torch_compile_mode: Literal[
         "default",
         "reduce-overhead",

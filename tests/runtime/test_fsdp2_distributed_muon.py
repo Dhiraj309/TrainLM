@@ -497,3 +497,12 @@ def test_dcp_helpers_sync_and_async_2rank(tmp_path: Path) -> None:
         pytest.skip("DCP unavailable")
     port = _find_free_port()
     _spawn_with_timeout(_worker_dcp_helpers, args=(2, port, str(tmp_path)), nprocs=2)
+
+
+def test_auto_strategy_resolves_to_ddp_when_distributed(monkeypatch) -> None:
+    import torch.nn as nn
+    import trainlm.runtime.distributed_overlap as dist_overlap
+
+    monkeypatch.setattr(dist_overlap, "_is_distributed_ready", lambda: (True, 2))
+    assert dist_overlap.resolve_distributed_strategy(nn.Linear(4, 4), "auto") == "ddp"
+    assert dist_overlap.resolve_distributed_strategy(nn.Linear(4, 4), "fsdp2") == "fsdp2"

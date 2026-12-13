@@ -58,7 +58,7 @@ def resolve_distributed_strategy(
     *,
     warn_on_looped_fsdp2: bool = True,
 ) -> Literal["ddp", "fsdp2", "none"]:
-    """Resolve ``distributed_strategy='auto'`` cleanly: ``fsdp2`` for dense, ``ddp`` for <=1B looped."""
+    """Resolve ``distributed_strategy='auto'`` to ``ddp`` (``fsdp2`` only when explicitly requested)."""
     if strategy == "none":
         return "none"
     if strategy not in {"auto", "ddp", "fsdp2"}:
@@ -80,7 +80,9 @@ def resolve_distributed_strategy(
     if is_looped and _unique_param_count(model) <= _LOOPED_MAX_DDP_PARAMS:
         return "ddp"
     ready, _ = _is_distributed_ready()
-    return "fsdp2" if ready else "none"
+    # Measured on 2x RTX 5090: DDP outperforms FSDP2 for models that fit per
+    # device, so ``auto`` selects DDP; FSDP2 is opt-in (``distributed_strategy="fsdp2"``).
+    return "ddp" if ready else "none"
 
 
 def _find_decoder_blocks(model: nn.Module) -> list[nn.Module]:
@@ -101,7 +103,7 @@ def apply_distributed_data_parallel(
     model: nn.Module,
     *,
     device: torch.device | None = None,
-    bucket_cap_mb: int = 50,
+    bucket_cap_mb: int = 64,
     gradient_as_bucket_view: bool = True,
     static_graph: bool = True,
 ) -> tuple[nn.Module, DistributedWrapResult]:
@@ -243,7 +245,7 @@ def prepare_distributed_model(
     *,
     strategy: Literal["auto", "ddp", "fsdp2", "none"] = "auto",
     device: torch.device | None = None,
-    bucket_cap_mb: int = 50,
+    bucket_cap_mb: int = 64,
     mesh: Any | None = None,
     reshard_after_forward: bool = False,
     mixed_precision_bf16: bool = False,

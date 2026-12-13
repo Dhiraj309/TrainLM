@@ -10,6 +10,9 @@ import sys
 import tempfile
 from typing import Any
 
+# torchrun defaults OMP_NUM_THREADS to 1; give host-side work a few threads.
+os.environ.setdefault("OMP_NUM_THREADS", "4")
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
