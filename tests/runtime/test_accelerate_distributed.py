@@ -128,3 +128,139 @@ def test_newton_schulz_compiled_matches_eager() -> None:
     # Public API stays eager on CPU and equals the core.
     public = opt_mod.newton_schulz_5(x.float())
     assert public.shape == x.shape
+
+
+def _tiny_trainer_config():
+    from trainlm.config import TrainLMConfig
+
+    return TrainLMConfig(
+        vocab_size=64,
+        hidden_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        intermediate_size=64,
+        max_position_embeddings=16,
+        tie_word_embeddings=True,
+    )
+
+
+def _worker_trainer_accelerate_parity(
+    rank: int,
+    world: int,
+    port: int,
+    init_sd: dict,
+    shard_dir: str,
+    out_dir: str,
+    use_accelerate: bool,
+    res_path: str,
+) -> None:
+    _env(rank, world, port)
+    from trainlm import PackedBinDataset, TrainLMTrainer, TrainLMTrainingArguments
+    from trainlm.model.trainlm.modeling_trainlm import TrainLMForCausalLM
+
+    model = TrainLMForCausalLM(_tiny_trainer_config())
+    model.load_state_dict(init_sd)
+    ds = PackedBinDataset.from_directory(
+        shard_dir, sequence_length=16, rank=rank, world_size=world
+    )
+    args = TrainLMTrainingArguments(
+        output_dir=out_dir,
+        max_steps=2,
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=2,
+        sequence_length=16,
+        optim="muon",
+        distributed_strategy="ddp",
+        use_accelerate=use_accelerate,
+        save_strategy="steps",
+        save_steps=2,
+        logging_steps=1,
+        torch_compile=False,
+        bf16=False,
+    )
+    trainer = TrainLMTrainer(model=model, args=args, train_dataset=ds)
+    try:
+        state = trainer.train()
+        assert state.step == 2
+        unwrapped = (
+            trainer._accelerator.unwrap_model(trainer.model)
+            if trainer._accelerator is not None
+            else getattr(trainer.model, "module", trainer.model)
+        )
+        if rank == 0:
+            torch.save(
+                {k: v.detach().cpu().clone() for k, v in unwrapped.state_dict().items()},
+                res_path,
+            )
+        if use_accelerate:
+            assert (Path(out_dir) / "checkpoint-2" / "accelerate_state").is_dir()
+            assert (Path(out_dir) / "checkpoint-2" / "trainer_state.json").is_file()
+            export_dir = Path(out_dir) / "final_model"
+            trainer.save_model(export_dir)
+            assert (export_dir / "config.json").is_file()
+            # Resume to step 3 via accelerate load_state
+            args2 = TrainLMTrainingArguments(
+                output_dir=out_dir,
+                max_steps=3,
+                per_device_train_batch_size=1,
+                gradient_accumulation_steps=2,
+                sequence_length=16,
+                optim="muon",
+                distributed_strategy="ddp",
+                use_accelerate=True,
+                logging_steps=1,
+                torch_compile=False,
+                bf16=False,
+            )
+            model2 = TrainLMForCausalLM(_tiny_trainer_config())
+            ds2 = PackedBinDataset.from_directory(
+                shard_dir, sequence_length=16, rank=rank, world_size=world
+            )
+            trainer2 = TrainLMTrainer(model=model2, args=args2, train_dataset=ds2)
+            try:
+                state2 = trainer2.train(
+                    resume_from_checkpoint=str(Path(out_dir) / "checkpoint-2")
+                )
+                assert state2.step == 3
+            finally:
+                trainer2.runtime.finalize()
+    finally:
+        trainer.runtime.finalize()
+
+
+def test_trainer_use_accelerate_matches_native_ddp_and_checkpoints(tmp_path: Path) -> None:
+    from trainlm.data.writer import write_packed_binary_shard
+    from trainlm.model.trainlm.modeling_trainlm import TrainLMForCausalLM
+
+    shard_dir = tmp_path / "shards"
+    docs = [[(i * 7 + j) % 64 for j in range(16)] for i in range(16)]
+    write_packed_binary_shard(docs, shard_dir, shard_id="shard_00000", vocab_size=64)
+
+    torch.manual_seed(42)
+    init_sd = {
+        k: v.detach().cpu().clone()
+        for k, v in TrainLMForCausalLM(_tiny_trainer_config()).state_dict().items()
+    }
+    ddp_res = str(tmp_path / "ddp_sd.pt")
+    acc_res = str(tmp_path / "acc_sd.pt")
+
+    mp.spawn(
+        _worker_trainer_accelerate_parity,
+        args=(2, _free_port(), init_sd, str(shard_dir), str(tmp_path / "ddp_run"), False, ddp_res),
+        nprocs=2,
+        join=True,
+    )
+    mp.spawn(
+        _worker_trainer_accelerate_parity,
+        args=(2, _free_port(), init_sd, str(shard_dir), str(tmp_path / "acc_run"), True, acc_res),
+        nprocs=2,
+        join=True,
+    )
+
+    sd_ddp = torch.load(ddp_res, map_location="cpu", weights_only=False)
+    sd_acc = torch.load(acc_res, map_location="cpu", weights_only=False)
+    assert set(sd_ddp.keys()) == set(sd_acc.keys())
+    for k in sd_ddp:
+        assert torch.allclose(sd_acc[k], sd_ddp[k], atol=1e-5, rtol=1e-5), f"Parity mismatch in {k}"

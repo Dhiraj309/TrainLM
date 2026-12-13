@@ -52,6 +52,7 @@ class TorchRuntime:
         self._owns_process_group = False
         self._cpu_group: Any | None = None
         self._dp_mesh: Any | None = None
+        self._accelerator: Any | None = None
         self._init_distributed_if_needed(auto_init_distributed=auto_init_distributed)
         self._grad_scaler = _make_cuda_grad_scaler(self._device, self._precision)
 
@@ -269,7 +270,8 @@ class TorchRuntime:
         del step
 
     def prepare_model(self, model: nn.Module) -> nn.Module:
-        model = model.to(self.device)
+        if self._accelerator is None:
+            model = model.to(self.device)
         return self.compile_model(model)
 
     def prepare_optimizer(self, optimizer: Optimizer) -> Optimizer:
@@ -367,6 +369,8 @@ class TorchRuntime:
         ):
             self._grad_scaler.unscale_(self._optimizer)
             self._unscaled_this_step = True
+        if self._accelerator is not None:
+            return self._accelerator.clip_grad_norm_(parameters, max_norm)
         return torch.nn.utils.clip_grad_norm_(parameters, max_norm)
 
     def scale_gradients(
