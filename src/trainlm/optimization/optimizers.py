@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import math
+import os
 from typing import Any, Literal
 
 import torch
@@ -119,6 +120,17 @@ def newton_schulz_5(
 
     a, b, c = (float(coefficients[0]), float(coefficients[1]), float(coefficients[2]))
     x = grad.to(dtype=compute_dtype) if compute_dtype is not None else grad.clone()
+    core = _ns_core
+    if x.is_cuda and not _ns_compile_disabled():
+        compiled = _get_compiled_ns_core()
+        if compiled is not None:
+            core = compiled
+    return core(x, steps, a, b, c, eps)
+
+
+def _ns_core(
+    x: torch.Tensor, steps: int, a: float, b: float, c: float, eps: float
+) -> torch.Tensor:
     transposed = x.size(-2) > x.size(-1)
     if transposed:
         x = x.mT
@@ -130,6 +142,56 @@ def newton_schulz_5(
     if transposed:
         x = x.mT
     return x
+
+
+_NS_COMPILED: Any = None
+_NS_COMPILE_FAILED = False
+
+
+def _ns_compile_disabled() -> bool:
+    return (
+        _NS_COMPILE_FAILED
+        or os.environ.get("TORCH_COMPILE_DISABLE", "") == "1"
+        or os.environ.get("TRAINLM_DISABLE_NS_COMPILE", "") == "1"
+    )
+
+
+def _get_compiled_ns_core() -> Any:
+    """Lazily compile the Newton-Schulz kernel; ``None`` -> use eager."""
+
+    global _NS_COMPILED, _NS_COMPILE_FAILED
+    if _NS_COMPILED is not None:
+        return _NS_COMPILED
+    if _NS_COMPILE_FAILED or not hasattr(torch, "compile"):
+        return None
+    try:
+        # One specialization per distinct matrix shape / step count.
+        dynamo_cfg = getattr(getattr(torch, "_dynamo", None), "config", None)
+        if dynamo_cfg is not None:
+            for name in ("cache_size_limit", "recompile_limit"):
+                if hasattr(dynamo_cfg, name):
+                    setattr(dynamo_cfg, name, max(int(getattr(dynamo_cfg, name)), 64))
+        _NS_COMPILED = _guarded_ns(torch.compile(_ns_core, fullgraph=True, dynamic=False))
+    except Exception:
+        _NS_COMPILE_FAILED = True
+        return None
+    return _NS_COMPILED
+
+
+def _guarded_ns(compiled: Any) -> Any:
+    """Fall back to eager (and stop trying) if compilation fails at call time."""
+
+    def run(x, steps, a, b, c, eps):
+        global _NS_COMPILE_FAILED
+        if _NS_COMPILE_FAILED:
+            return _ns_core(x, steps, a, b, c, eps)
+        try:
+            return compiled(x, steps, a, b, c, eps)
+        except Exception:
+            _NS_COMPILE_FAILED = True
+            return _ns_core(x, steps, a, b, c, eps)
+
+    return run
 
 
 def _muon_lr_scale(

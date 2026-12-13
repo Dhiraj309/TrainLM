@@ -40,6 +40,7 @@ classifiers = [
 ]
 
 dependencies = [
+    "accelerate>=1.6.0",
     "huggingface-hub>=1.5,<2",
     "PyYAML>=6,<7",
     "transformers>=5.15,<6",
@@ -59,9 +60,7 @@ tpu = [
     "torch>=2.5.0",
     "torch_xla[tpu]>=2.5.0",
 ]
-accelerate = [
-    "accelerate>=1.6.0",
-]
+accelerate = []  # backwards-compatible no-op extra; accelerate is a core dependency
 liger = [
     "liger-kernel>=0.5.0",
 ]

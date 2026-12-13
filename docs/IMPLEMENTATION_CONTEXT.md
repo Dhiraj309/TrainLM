@@ -3042,3 +3042,5 @@ TPU re-run is pending.
 - `notebooks/TrainLM_v5e1_MFU_Benchmark.ipynb`: Removed `TRAINLM_SPLASH_PAD_HEAD_DIM=1` (eliminating `-16%` `head_dim=64` zero-pad overhead) and raised `logits_chunk_size` to `2048` (SmolLM2) / `1024` (Qwen). CPU/CI verified; live Colab `v5e-1` re-benchmark pending merge.
 
 - PR #234 (`perf/pr3-fast-ci-and-fp8`): `fp8_recipe` training arg converts Linear layers via torchao before FSDP2/compile (embed_tokens/lm_head excluded; dims %16, %32 for mxfp8); MFU uses FP8 peak (419 TFLOPS RTX 5090, else 2x BF16). Not GPU-validated; torchao is not a core dependency.
+
+- PR #234 follow-up: `accelerate>=1.6.0` is a core dependency; `trainlm.runtime.accelerate_runtime.build_accelerator` (DDP kwargs / FSDP2 plugin / optional AORecipeKwargs FP8) exists as an opt-in helper. The default `TrainLMTrainer` loop is NOT yet routed through `Accelerator` (token-weighted grad-accum scaling conflicts with `accelerator.backward` auto-division). Newton-Schulz core is lazily `torch.compile`d on CUDA with eager fallback. Not GPU-validated.
