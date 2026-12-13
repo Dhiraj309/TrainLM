@@ -132,6 +132,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Enable FSDP2 ZeRO-3 reshard_after_forward=True (default: False for ZeRO-2 overlap).",
     )
+    parser.add_argument(
+        "--use-accelerate",
+        action="store_true",
+        default=False,
+        help="Opt-in Hugging Face Accelerate training loop (DDP/FSDP2 + save_state/load_state).",
+    )
     parser.add_argument("--data-dir", default=None, help="Packed binary shard directory.")
     parser.add_argument("--tokenizer-dir", default=None, help="Tokenizer directory.")
     parser.add_argument(
@@ -254,6 +260,7 @@ def build_stage_training_arguments(
     compile_mode_override: str | None = None,
     fsdp_reshard_after_forward_override: bool | None = None,
     fp8_recipe_override: str | None = None,
+    use_accelerate_override: bool | None = None,
 ) -> Any:
     from trainlm import TrainLMTrainingArguments
 
@@ -378,6 +385,11 @@ def build_stage_training_arguments(
             fsdp_reshard_after_forward_override
             if fsdp_reshard_after_forward_override is not None
             else cfg.get("fsdp_reshard_after_forward", False)
+        ),
+        use_accelerate=bool(
+            use_accelerate_override
+            if use_accelerate_override is not None
+            else cfg.get("use_accelerate", False)
         ),
         fp8_recipe=str(
             fp8_recipe_override
@@ -603,6 +615,7 @@ def main(argv: list[str] | None = None) -> int:
         compile_mode_override=args.compile_mode,
         fsdp_reshard_after_forward_override=args.fsdp_reshard_after_forward,
         fp8_recipe_override=args.fp8_recipe,
+        use_accelerate_override=args.use_accelerate,
     )
     tokenizer = None
     if args.tokenizer_dir is not None:

@@ -593,6 +593,7 @@ class TrainLMTrainingArguments:
     graceful_sigterm_checkpoint: bool = True
     distributed_strategy: Literal["auto", "ddp", "fsdp2", "none"] = "auto"
     ddp_bucket_cap_mb: int = 64
+    use_accelerate: bool = False
     torch_compile_mode: Literal[
         "default",
         "reduce-overhead",
@@ -702,6 +703,8 @@ class TrainLMTrainingArguments:
             object.__setattr__(self, "activation_checkpointing", "full")
         elif self.activation_checkpointing != "none" and not self.gradient_checkpointing:
             object.__setattr__(self, "gradient_checkpointing", True)
+        if not isinstance(self.use_accelerate, bool):
+            raise ValueError("use_accelerate must be a boolean.")
         if self.fp8_recipe not in {"none", "tensorwise", "rowwise", "mxfp8"}:
             raise ValueError(f"Unsupported fp8_recipe: {self.fp8_recipe}")
         if self.fp8_recipe != "none":
@@ -1988,10 +1991,10 @@ class TrainLMTrainer:
                 "load_best_model_at_end currently requires a single-device runtime."
             )
         self._kernel_plan = None
-        self._apply_kernel_and_attention_plan(optimizer_injected=optimizer is not None)
-        if optimizer is None:
-            self._place_model_on_runtime_device()
+        self._accelerator_bundle = None
+        self._accelerator = None
         from trainlm.runtime import prepare_distributed_model, resolve_distributed_strategy
+        from trainlm.runtime.distributed_overlap import DistributedWrapResult
 
         self._distributed_wrap_result = None
         resolved_dist_strategy = resolve_distributed_strategy(
@@ -2000,29 +2003,74 @@ class TrainLMTrainer:
             warn_on_looped_fsdp2=False,
         )
         self._resolved_distributed_strategy = resolved_dist_strategy
-        if self.args.distributed_strategy in {"ddp", "fsdp2"} or (
-            self.args.distributed_strategy == "auto"
-            and self.runtime.is_distributed
-            and getattr(self.runtime, "name", None) in {"torch", "pytorch", "torchtpu"}
+
+        if self.args.use_accelerate and (
+            self.runtime.is_distributed or self.args.fp8_recipe != "none"
         ):
-            self.model, self._distributed_wrap_result = prepare_distributed_model(
-                self.model,
-                strategy=self.args.distributed_strategy,
-                device=getattr(self.runtime, "device", None),
-                bucket_cap_mb=self.args.ddp_bucket_cap_mb,
-                mesh=getattr(self.runtime, "dp_mesh", None),
-                reshard_after_forward=bool(self.args.fsdp_reshard_after_forward),
-                mixed_precision_bf16=bool(
-                    self.args.bf16
-                    and getattr(getattr(self.runtime, "device", None), "type", "cpu") == "cuda"
-                ),
+            from trainlm.runtime.accelerate_runtime import build_accelerator
+
+            acc_strategy = (
+                resolved_dist_strategy
+                if self.runtime.is_distributed and resolved_dist_strategy in {"ddp", "fsdp2"}
+                else "none"
             )
+            self._accelerator_bundle = build_accelerator(
+                strategy=acc_strategy,  # type: ignore[arg-type]
+                gradient_accumulation_steps=max(1, int(self.args.gradient_accumulation_steps)),
+                precision=str(getattr(self.runtime, "precision", "fp32")),
+                fp8_recipe=str(self.args.fp8_recipe),
+                bucket_cap_mb=int(self.args.ddp_bucket_cap_mb),
+                cpu=(getattr(getattr(self.runtime, "device", None), "type", "cpu") == "cpu"),
+            )
+            self._accelerator = self._accelerator_bundle.accelerator
+            if hasattr(self.runtime, "_accelerator"):
+                self.runtime._accelerator = self._accelerator
             if (
                 getattr(self.runtime, "_distributed_strategy", None) == "auto"
-                and resolved_dist_strategy != "auto"
+                and acc_strategy != "auto"
             ):
-                self.runtime._distributed_strategy = resolved_dist_strategy
-        self.optimizer = optimizer or self._make_optimizer()
+                self.runtime._distributed_strategy = acc_strategy
+
+        self._apply_kernel_and_attention_plan(optimizer_injected=optimizer is not None)
+        if self._accelerator is not None:
+            if self._accelerator_bundle is not None and self._accelerator_bundle.fp8_via_accelerate:
+                self.model._trainlm_compute_precision = "fp8"
+            self._distributed_wrap_result = DistributedWrapResult(
+                strategy=self._accelerator_bundle.strategy,
+                wrapped=(self._accelerator_bundle.strategy != "none"),
+            )
+            self.optimizer = optimizer or self._make_optimizer()
+            self.scheduler = scheduler or self._make_scheduler()
+            self.model, self.optimizer, self.scheduler = self._accelerator.prepare(
+                self.model, self.optimizer, self.scheduler
+            )
+        else:
+            if optimizer is None:
+                self._place_model_on_runtime_device()
+            if self.args.distributed_strategy in {"ddp", "fsdp2"} or (
+                self.args.distributed_strategy == "auto"
+                and self.runtime.is_distributed
+                and getattr(self.runtime, "name", None) in {"torch", "pytorch", "torchtpu"}
+            ):
+                self.model, self._distributed_wrap_result = prepare_distributed_model(
+                    self.model,
+                    strategy=self.args.distributed_strategy,
+                    device=getattr(self.runtime, "device", None),
+                    bucket_cap_mb=self.args.ddp_bucket_cap_mb,
+                    mesh=getattr(self.runtime, "dp_mesh", None),
+                    reshard_after_forward=bool(self.args.fsdp_reshard_after_forward),
+                    mixed_precision_bf16=bool(
+                        self.args.bf16
+                        and getattr(getattr(self.runtime, "device", None), "type", "cpu") == "cuda"
+                    ),
+                )
+                if (
+                    getattr(self.runtime, "_distributed_strategy", None) == "auto"
+                    and resolved_dist_strategy != "auto"
+                ):
+                    self.runtime._distributed_strategy = resolved_dist_strategy
+            self.optimizer = optimizer or self._make_optimizer()
+            self.scheduler = scheduler or self._make_scheduler()
         if self.args.torch_compile and self.args.compile_scope == "regional":
             base_mod = getattr(self.model, "model", self.model)
             layers = getattr(base_mod, "layers", None)
@@ -2032,7 +2080,6 @@ class TrainLMTrainer:
                     layer.compile(mode=compile_mode)
             if hasattr(self.runtime, "_compile_enabled"):
                 self.runtime._compile_enabled = False
-        self.scheduler = scheduler or self._make_scheduler()
         train_loader = self._make_loader(
             train_dataset, self.args.per_device_train_batch_size, is_train=True
         )
@@ -2476,7 +2523,10 @@ class TrainLMTrainer:
                 if self.args.pack_gated_mlp is True or splash_runtime is not None:
                     raise
 
-        if self.args.quantized_training != "none":
+        if self.args.quantized_training != "none" and not (
+            getattr(self, "_accelerator_bundle", None) is not None
+            and self._accelerator_bundle.fp8_via_accelerate
+        ):
             from trainlm.optimization import apply_quantized_training
 
             self._quantized_training_result = apply_quantized_training(
@@ -3651,6 +3701,49 @@ class TrainLMTrainer:
             )
         )
 
+        if getattr(self, "_accelerator", None) is not None:
+            acc = self._accelerator
+            acc_dir = path / "accelerate_state"
+            acc.save_state(str(acc_dir))
+            if is_primary:
+                full_payload = self._training_checkpoint_payload(engine)
+                meta_payload = {
+                    k: v
+                    for k, v in full_payload.items()
+                    if k not in {"model", "optimizer"}
+                }
+                tmp_meta = path / "trainer_meta.pt.tmp"
+                torch.save(meta_payload, tmp_meta)
+                tmp_meta.replace(path / "trainer_meta.pt")
+                state_json = {
+                    "global_step": int(engine.state.step),
+                    "tokens_seen": int(engine.state.tokens_seen),
+                    "best_loss": getattr(engine.state, "best_loss", None),
+                }
+                tmp_json = path / "trainer_state.json.tmp"
+                tmp_json.write_text(json.dumps(state_json, indent=2), encoding="utf-8")
+                tmp_json.replace(path / "trainer_state.json")
+                unwrapped = acc.unwrap_model(engine.model)
+                unwrapped = getattr(unwrapped, "_orig_mod", unwrapped)
+                model_cfg = getattr(unwrapped, "config", None)
+                if callable(getattr(model_cfg, "to_json_file", None)):
+                    tmp_cfg = path / "config.json.tmp"
+                    model_cfg.to_json_file(str(tmp_cfg))
+                    tmp_cfg.replace(path / "config.json")
+                if pending_config is not None and manifest_path is not None:
+                    self._write_scratch_run_configuration(manifest_path, pending_config)
+                    self._run_configuration_manifest = pending_config
+                    self._pending_scratch_run_configuration = None
+                maintain_local_checkpoints(
+                    output_dir=root,
+                    just_saved=path,
+                    step=step,
+                    limit=limit,
+                    protected_steps=protected_steps,
+                )
+            acc.wait_for_everyone()
+            return path
+
         is_fsdp2 = (
             getattr(self, "_distributed_wrap_result", None) is not None
             and self._distributed_wrap_result.strategy == "fsdp2"
@@ -4295,9 +4388,42 @@ class TrainLMTrainer:
         self._validate_checkpoint_resume_data(engine)
         self._validate_native_resume_data(engine)
         src_path = Path(source)
+        acc_dir = src_path / "accelerate_state" if src_path.is_dir() else None
         dcp_dir = src_path / "dcp" if src_path.is_dir() else None
         meta_file = src_path / "trainer_meta.pt" if src_path.is_dir() else None
-        if dcp_dir is not None and meta_file is not None and dcp_dir.is_dir() and meta_file.is_file():
+        if (
+            getattr(self, "_accelerator", None) is not None
+            and acc_dir is not None
+            and acc_dir.is_dir()
+        ):
+            path = acc_dir
+            if meta_file is not None and meta_file.is_file():
+                payload = torch.load(meta_file, map_location="cpu", weights_only=False)
+                initial_state, dataset_state = self._preflight_training_checkpoint(
+                    engine, payload, is_dcp=True
+                )
+            else:
+                state_json_path = src_path / "trainer_state.json"
+                state_json = (
+                    json.loads(state_json_path.read_text(encoding="utf-8"))
+                    if state_json_path.is_file()
+                    else {}
+                )
+                payload = {
+                    "trainer": {
+                        "step": int(state_json.get("global_step", 0)),
+                        "tokens_seen": int(state_json.get("tokens_seen", 0)),
+                        "best_loss": state_json.get("best_loss"),
+                    },
+                    "scheduler": engine.scheduler.state_dict()
+                    if hasattr(engine.scheduler, "state_dict")
+                    else {},
+                }
+                initial_state, dataset_state = self._preflight_training_checkpoint(
+                    engine, payload, is_dcp=True
+                )
+            self._accelerator.load_state(str(acc_dir))
+        elif dcp_dir is not None and meta_file is not None and dcp_dir.is_dir() and meta_file.is_file():
             import inspect
             import torch.distributed as dist
             import torch.distributed.checkpoint as dcp  # type: ignore[import-not-found]
@@ -4537,15 +4663,20 @@ class TrainLMTrainer:
             raise NotImplementedError(
                 "TPU model export will be added with lifecycle parity."
             )
-        export_model = getattr(self.model, "_orig_mod", self.model)
-        export_model = getattr(export_model, "module", export_model)
+        if getattr(self, "_accelerator", None) is not None:
+            export_model = self._accelerator.unwrap_model(self.model)
+            export_model = getattr(export_model, "_orig_mod", export_model)
+        else:
+            export_model = getattr(self.model, "_orig_mod", self.model)
+            export_model = getattr(export_model, "module", export_model)
         if getattr(self, "_kernel_plan", None) is not None:
             self._kernel_plan.rollback(export_model)
             self._kernel_plan = None
         destination = Path(output_dir or self.args.output_dir)
         is_primary = getattr(self.runtime, "is_primary_process", True) if self.runtime is not None else True
         is_fsdp2 = (
-            getattr(self, "_distributed_wrap_result", None) is not None
+            getattr(self, "_accelerator", None) is None
+            and getattr(self, "_distributed_wrap_result", None) is not None
             and self._distributed_wrap_result.strategy == "fsdp2"
         )
         full_state_dict: dict[str, Any] | None = None

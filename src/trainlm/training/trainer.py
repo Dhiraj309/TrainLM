@@ -1003,18 +1003,26 @@ class Trainer:
                                 raise RuntimeError("Global token budget was not initialized.")
                             self._global_tokens_seen += global_microbatch_tokens
                             stop_after_microbatch = self._global_tokens_seen >= max_tokens
-                        if microbatch_limit > 1:
+                        is_last_microbatch = (
+                            (micro_idx == microbatch_limit - 1) or stop_after_microbatch
+                        )
+                        accelerator = getattr(self.runtime, "_accelerator", None)
+                        if microbatch_limit > 1 and accelerator is None:
                             from trainlm.runtime.distributed_overlap import (
                                 set_fsdp2_requires_gradient_sync,
                             )
 
                             set_fsdp2_requires_gradient_sync(
                                 self.model,
-                                (micro_idx == microbatch_limit - 1) or stop_after_microbatch,
+                                is_last_microbatch,
                             )
                         microbatch_fn = self._resolve_microbatch_step_fn(num_loops=active_loops)
                         task_batch = self.runtime.prepare_batch(task_batch)
-                        detached_weighted_loss = microbatch_fn(task_batch, counts)
+                        if accelerator is not None and not is_last_microbatch:
+                            with accelerator.no_sync(self.model):
+                                detached_weighted_loss = microbatch_fn(task_batch, counts)
+                        else:
+                            detached_weighted_loss = microbatch_fn(task_batch, counts)
                         total_tokens += token_count
                         total_sequences += counts.sequences
                         loss_numerator = (
@@ -1088,17 +1096,25 @@ class Trainer:
                 total_sequences = result.tokens.sequences
                 break
 
-            if microbatch_limit > 1:
+            is_last_microbatch = (
+                (micro_idx == microbatch_limit - 1) or stop_after_microbatch
+            )
+            accelerator = getattr(self.runtime, "_accelerator", None)
+            if microbatch_limit > 1 and accelerator is None:
                 from trainlm.runtime.distributed_overlap import (
                     set_fsdp2_requires_gradient_sync,
                 )
 
                 set_fsdp2_requires_gradient_sync(
                     self.model,
-                    (micro_idx == microbatch_limit - 1) or stop_after_microbatch,
+                    is_last_microbatch,
                 )
             weighted_loss = result.loss * token_count
-            self.runtime.backward(weighted_loss)
+            if accelerator is not None and not is_last_microbatch:
+                with accelerator.no_sync(self.model):
+                    self.runtime.backward(weighted_loss)
+            else:
+                self.runtime.backward(weighted_loss)
             total_tokens += token_count
             total_sequences += result.tokens.sequences
             detached_weighted_loss = weighted_loss.detach()
