@@ -58,7 +58,7 @@ def resolve_distributed_strategy(
     *,
     warn_on_looped_fsdp2: bool = True,
 ) -> Literal["ddp", "fsdp2", "none"]:
-    """Resolve ``distributed_strategy='auto'`` cleanly: ``fsdp2`` for dense, ``ddp`` for <=1B looped."""
+    """Resolve ``distributed_strategy='auto'`` to ``ddp`` (``fsdp2`` only when explicitly requested)."""
     if strategy == "none":
         return "none"
     if strategy not in {"auto", "ddp", "fsdp2"}:
@@ -80,7 +80,9 @@ def resolve_distributed_strategy(
     if is_looped and _unique_param_count(model) <= _LOOPED_MAX_DDP_PARAMS:
         return "ddp"
     ready, _ = _is_distributed_ready()
-    return "fsdp2" if ready else "none"
+    # Measured on 2x RTX 5090: DDP outperforms FSDP2 for models that fit per
+    # device, so ``auto`` selects DDP; FSDP2 is opt-in (``distributed_strategy="fsdp2"``).
+    return "ddp" if ready else "none"
 
 
 def _find_decoder_blocks(model: nn.Module) -> list[nn.Module]:
@@ -101,7 +103,7 @@ def apply_distributed_data_parallel(
     model: nn.Module,
     *,
     device: torch.device | None = None,
-    bucket_cap_mb: int = 50,
+    bucket_cap_mb: int = 64,
     gradient_as_bucket_view: bool = True,
     static_graph: bool = True,
 ) -> tuple[nn.Module, DistributedWrapResult]:
@@ -189,6 +191,25 @@ def apply_fsdp2_fully_shard(
     for block in blocks:
         fully_shard(block, **shard_kwargs)
         sharded_blocks += 1
+    # Wrap the inner base model (``model.model``) as its own FSDP group so that
+    # calling ``base_model(...)`` directly (e.g. task training views) still
+    # triggers the pre-forward all-gather of ``embed_tokens``. It keeps its
+    # parameters unsharded after forward (``reshard_after_forward=False``) so a
+    # tied ``lm_head`` that shares ``embed_tokens.weight`` in the outer root
+    # group keeps seeing a materialized weight.
+    inner = getattr(model, "model", None)
+    if isinstance(inner, nn.Module) and inner is not model and inner not in blocks:
+        inner_kwargs = dict(shard_kwargs)
+        if "reshard_after_forward" in fsdp_params:
+            inner_kwargs["reshard_after_forward"] = False
+        fully_shard(inner, **inner_kwargs)
+    # Untied lm_head gets its own group so direct lm_head(...) calls unshard.
+    lm_head = getattr(model, "lm_head", None)
+    if isinstance(lm_head, nn.Module) and isinstance(inner, nn.Module):
+        embed_w = getattr(getattr(inner, "embed_tokens", None), "weight", None)
+        head_w = getattr(lm_head, "weight", None)
+        if head_w is not None and head_w is not embed_w:
+            fully_shard(lm_head, **shard_kwargs)
     fully_shard(model, **shard_kwargs)
     return model, DistributedWrapResult(
         strategy="fsdp2",
@@ -224,7 +245,7 @@ def prepare_distributed_model(
     *,
     strategy: Literal["auto", "ddp", "fsdp2", "none"] = "auto",
     device: torch.device | None = None,
-    bucket_cap_mb: int = 50,
+    bucket_cap_mb: int = 64,
     mesh: Any | None = None,
     reshard_after_forward: bool = False,
     mixed_precision_bf16: bool = False,

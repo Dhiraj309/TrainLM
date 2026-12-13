@@ -12,6 +12,11 @@ import torch
 import torch.nn.functional as F
 import torch.utils.checkpoint as checkpoint_utils
 
+try:  # FSDP2 sharded parameters are DTensors.
+    from torch.distributed.tensor import DTensor
+except ImportError:  # pragma: no cover - torch build without DTensor
+    DTensor = None  # type: ignore[assignment,misc]
+
 RematerializationPolicy = Literal["disabled", "per_chunk"]
 
 _LIGER_FLCE_ENABLED: bool = False
@@ -208,6 +213,16 @@ def chunked_linear_aligned_cross_entropy(
         raise ValueError(
             "rematerialization must be 'disabled' or 'per_chunk'."
         )
+
+    # FSDP2: the head weight is read directly (not via lm_head(...)), so no
+    # pre-forward hook all-gathers it. Materialize once per call, outside the
+    # chunk loop; full_tensor() is differentiable and reduce-scatters grads
+    # back to the sharded parameter.
+    if DTensor is not None:
+        if isinstance(output_weight, DTensor):
+            output_weight = output_weight.full_tensor()
+        if bias is not None and isinstance(bias, DTensor):
+            bias = bias.full_tensor()
 
     supervised = shifted_labels.ne(ignore_index)
     denominator: torch.Tensor = supervised.sum()
