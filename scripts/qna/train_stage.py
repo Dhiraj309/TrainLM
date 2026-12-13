@@ -213,8 +213,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=None,
     )
-    parser.add_argument("--learning-rate", type=float, default=None)
+    parser.add_argument("--learning-rate", "--muon-lr", dest="learning_rate", type=float, default=None)
+    parser.add_argument("--adamw-lr", type=float, default=None, help="Optional explicit AdamW LR for 1D/embed/lm_head parameters under HybridMuonAdamW.")
+    parser.add_argument("--lr-scheduler-type", default=None, choices=("constant", "linear", "cosine", "wsd", "wso"))
     parser.add_argument("--warmup-steps", type=int, default=None)
+    parser.add_argument("--warmup-ratio", type=float, default=None, help="Optional warmup fraction (e.g. 0.025) when --warmup-steps is unset.")
+    parser.add_argument("--min-lr-ratio", type=float, default=None)
+    parser.add_argument("--weight-decay", type=float, default=None)
+    parser.add_argument("--z-loss-weight", type=float, default=None)
     parser.add_argument("--optim", default=None)
     parser.add_argument("--save-steps", type=int, default=None)
     parser.add_argument("--save-total-limit", type=int, default=None)
@@ -261,6 +267,13 @@ def build_stage_training_arguments(
     fsdp_reshard_after_forward_override: bool | None = None,
     fp8_recipe_override: str | None = None,
     use_accelerate_override: bool | None = None,
+    lr_scheduler_type_override: str | None = None,
+    warmup_ratio_override: float | None = None,
+    min_lr_ratio_override: float | None = None,
+    weight_decay_override: float | None = None,
+    z_loss_weight_override: float | None = None,
+    muon_adamw_lr_override: float | None = None,
+    world_size: int | None = None,
 ) -> Any:
     from trainlm import TrainLMTrainingArguments
 
@@ -326,19 +339,47 @@ def build_stage_training_arguments(
         else (preset_lr if preset_lr is not None else cfg.get("learning_rate", 3e-4))
     )
 
+    resolved_batch_size = int(
+        batch_size_override
+        if batch_size_override is not None
+        else cfg.get("per_device_train_batch_size", 8)
+    )
+    resolved_grad_accum = int(
+        grad_accum_override
+        if grad_accum_override is not None
+        else cfg.get("gradient_accumulation_steps", 1)
+    )
+    resolved_world = (
+        max(1, int(world_size))
+        if world_size is not None
+        else max(1, int(os.environ.get("WORLD_SIZE", "1") or 1))
+    )
+    resolved_warmup_ratio = (
+        warmup_ratio_override if warmup_ratio_override is not None else cfg.get("warmup_ratio")
+    )
+    if warmup_steps_override is not None:
+        resolved_warmup_steps = int(warmup_steps_override)
+    elif resolved_warmup_ratio is not None and (
+        warmup_ratio_override is not None or cfg.get("warmup_steps") is None
+    ):
+        if resolved_max_steps is not None:
+            horizon_steps_est = max(1, int(resolved_max_steps))
+        elif resolved_max_tokens is not None:
+            import math as _math
+
+            tok_per_step = max(1, resolved_batch_size * resolved_grad_accum * seq_len * resolved_world)
+            horizon_steps_est = max(1, _math.ceil(int(resolved_max_tokens) / tok_per_step))
+        else:
+            horizon_steps_est = 1
+        resolved_warmup_steps = max(1, int(round(horizon_steps_est * float(resolved_warmup_ratio))))
+    else:
+        resolved_warmup_steps = int(cfg.get("warmup_steps", 0))
+
     return TrainLMTrainingArguments(
         output_dir=str(output_dir),
         accelerator="native_tpu" if accel_kind == "tpu" else ("cuda" if accel_kind == "cuda" else "cpu"),
-        per_device_train_batch_size=int(
-            batch_size_override
-            if batch_size_override is not None
-            else cfg.get("per_device_train_batch_size", 8)
-        ),
-        gradient_accumulation_steps=int(
-            grad_accum_override
-            if grad_accum_override is not None
-            else cfg.get("gradient_accumulation_steps", 1)
-        ),
+        per_device_train_batch_size=resolved_batch_size,
+        gradient_accumulation_steps=resolved_grad_accum,
         sequence_length=seq_len,
         max_steps=resolved_max_steps,
         max_tokens=resolved_max_tokens,
@@ -347,18 +388,35 @@ def build_stage_training_arguments(
         num_train_epochs=resolved_epochs,
         optim=str(optim_override or cfg.get("optim", "muon")),
         learning_rate=resolved_lr,
-        weight_decay=float(cfg.get("weight_decay", 0.1)),
+        muon_adamw_lr=(
+            float(muon_adamw_lr_override)
+            if muon_adamw_lr_override is not None
+            else cfg.get("muon_adamw_lr")
+        ),
+        weight_decay=float(
+            weight_decay_override
+            if weight_decay_override is not None
+            else cfg.get("weight_decay", 0.1)
+        ),
         max_grad_norm=float(cfg.get("max_grad_norm", 1.0)),
-        lr_scheduler_type=str(cfg.get("lr_scheduler_type", "wso")),
+        lr_scheduler_type=str(
+            lr_scheduler_type_override
+            if lr_scheduler_type_override is not None
+            else cfg.get("lr_scheduler_type", "wso")
+        ),
         wsd_stable_fraction=cfg.get("wsd_stable_fraction"),
         wsd_decay_style=str(cfg.get("wsd_decay_style", "linear")),
-        warmup_steps=int(
-            warmup_steps_override
-            if warmup_steps_override is not None
-            else cfg.get("warmup_steps", 0)
+        warmup_steps=resolved_warmup_steps,
+        min_lr_ratio=float(
+            min_lr_ratio_override
+            if min_lr_ratio_override is not None
+            else cfg.get("min_lr_ratio", 0.0)
         ),
-        min_lr_ratio=float(cfg.get("min_lr_ratio", 0.0)),
-        z_loss_weight=float(cfg.get("z_loss_weight", 1e-4)),
+        z_loss_weight=float(
+            z_loss_weight_override
+            if z_loss_weight_override is not None
+            else cfg.get("z_loss_weight", 1e-4)
+        ),
         ema_decay=cfg.get("ema_decay"),
         loss_implementation=str(
             loss_implementation_override
@@ -616,6 +674,12 @@ def main(argv: list[str] | None = None) -> int:
         fsdp_reshard_after_forward_override=args.fsdp_reshard_after_forward,
         fp8_recipe_override=args.fp8_recipe,
         use_accelerate_override=args.use_accelerate,
+        lr_scheduler_type_override=args.lr_scheduler_type,
+        warmup_ratio_override=args.warmup_ratio,
+        min_lr_ratio_override=args.min_lr_ratio,
+        weight_decay_override=args.weight_decay,
+        z_loss_weight_override=args.z_loss_weight,
+        muon_adamw_lr_override=args.adamw_lr,
     )
     tokenizer = None
     if args.tokenizer_dir is not None:

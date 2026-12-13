@@ -3859,3 +3859,5 @@ remains pending.
 - Updated `notebooks/TrainLM_v5e1_MFU_Benchmark.ipynb` to remove `TRAINLM_SPLASH_PAD_HEAD_DIM=1` (`-16%` penalty on `head_dim=64`) and increase default `logits_chunk_size` (`2048` for SmolLM2, `1024` for Qwen). CPU/CI verified; live Colab `TPU v5e-1` re-benchmark pending merge.
 
 - PR #233 merged into `feat/rocm-multi-backend-and-attn-impl`; PR #234 (`perf/pr3-fast-ci-and-fp8`, in progress): two-tier CI (fast PR gate / full push matrix) and opt-in torchao `--fp8-recipe {none,tensorwise,rowwise,mxfp8}`. FP8 is unvalidated on GPU; CPU tests use a mocked torchao.
+
+- `feat/small-165m-quality-config`: Stage-1 7B-token quality profile (`configs/qna/stage1_small_165m_7b.yaml`), `cosine` `max_tokens` horizon derivation fix, `--warmup-ratio` / `--lr-scheduler-type` / `--min-lr-ratio` / `--adamw-lr` / `--z-loss-weight` CLI flags, and 10-step smoke test.

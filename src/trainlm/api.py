@@ -572,6 +572,7 @@ class TrainLMTrainingArguments:
     muon_rms_scale: float = 0.2
     muon_adjust_lr: Literal["match_rms_adamw", "spectral", "none"] = "match_rms_adamw"
     muon_ns_dtype: Literal["bfloat16", "float32"] = "bfloat16"
+    muon_adamw_lr: float | None = None
     cautious_weight_decay: bool = False
     ema_decay: float | None = None
     ema_start_step: int = 0
@@ -745,6 +746,12 @@ class TrainLMTrainingArguments:
             raise ValueError(f"Unsupported muon_adjust_lr: {self.muon_adjust_lr}")
         if self.muon_ns_dtype not in {"bfloat16", "float32"}:
             raise ValueError(f"Unsupported muon_ns_dtype: {self.muon_ns_dtype}")
+        if self.muon_adamw_lr is not None and (
+            isinstance(self.muon_adamw_lr, bool)
+            or not _is_finite_real(self.muon_adamw_lr)
+            or float(self.muon_adamw_lr) <= 0
+        ):
+            raise ValueError("muon_adamw_lr must be finite and positive when configured.")
         if not isinstance(self.cautious_weight_decay, bool):
             raise ValueError("cautious_weight_decay must be boolean.")
         if self.ema_decay is not None and (
@@ -2608,6 +2615,7 @@ class TrainLMTrainer:
             muon_rms_scale=float(self.args.muon_rms_scale),
             muon_adjust_lr=self.args.muon_adjust_lr,
             muon_ns_dtype=self.args.muon_ns_dtype,
+            muon_adamw_lr=self.args.muon_adamw_lr,
             cautious_weight_decay=bool(self.args.cautious_weight_decay),
         )
 
@@ -2619,8 +2627,19 @@ class TrainLMTrainer:
         )
 
     def _scheduler_config(self) -> SchedulerConfig:
+        tokens_per_step = (
+            self.args.per_device_train_batch_size
+            * self.args.gradient_accumulation_steps
+            * max(1, self.args.sequence_length)
+        )
+        world = max(1, int(getattr(getattr(self, "runtime", None), "world_size", 1) or 1))
+        derived_horizon_steps = self._effective_max_steps
+        if derived_horizon_steps is None and self.args.max_tokens is not None:
+            derived_horizon_steps = max(
+                1, math.ceil(self.args.max_tokens / max(1, tokens_per_step * world))
+            )
         horizon_steps = (
-            (self._effective_max_steps or 1)
+            (derived_horizon_steps or 1)
             if self.args.lr_scheduler_type not in {"constant", "wso"}
             else None
         )
@@ -2635,17 +2654,11 @@ class TrainLMTrainer:
         )
         decay_style = self.args.wsd_decay_style
         if self.args.lr_scheduler_type in {"wsd", "wso"}:
-            tokens_per_step = (
-                self.args.per_device_train_batch_size
-                * self.args.gradient_accumulation_steps
-                * max(1, self.args.sequence_length)
-            )
             if self.args.max_tokens is not None:
                 horizon_tokens = self.args.max_tokens
             else:
                 steps = self._effective_max_steps or 1
                 horizon_tokens = max(1, steps * tokens_per_step)
-            world = max(1, int(getattr(getattr(self, "runtime", None), "world_size", 1) or 1))
             effective_horizon_steps = (
                 self._effective_max_steps
                 if self._effective_max_steps is not None
