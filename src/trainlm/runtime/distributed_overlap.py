@@ -189,6 +189,18 @@ def apply_fsdp2_fully_shard(
     for block in blocks:
         fully_shard(block, **shard_kwargs)
         sharded_blocks += 1
+    # Wrap the inner base model (``model.model``) as its own FSDP group so that
+    # calling ``base_model(...)`` directly (e.g. task training views) still
+    # triggers the pre-forward all-gather of ``embed_tokens``. It keeps its
+    # parameters unsharded after forward (``reshard_after_forward=False``) so a
+    # tied ``lm_head`` that shares ``embed_tokens.weight`` in the outer root
+    # group keeps seeing a materialized weight.
+    inner = getattr(model, "model", None)
+    if isinstance(inner, nn.Module) and inner is not model and inner not in blocks:
+        inner_kwargs = dict(shard_kwargs)
+        if "reshard_after_forward" in fsdp_params:
+            inner_kwargs["reshard_after_forward"] = False
+        fully_shard(inner, **inner_kwargs)
     fully_shard(model, **shard_kwargs)
     return model, DistributedWrapResult(
         strategy="fsdp2",

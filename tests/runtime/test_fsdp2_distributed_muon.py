@@ -358,3 +358,46 @@ def test_fsdp2_dcp_topology_reshard_2_to_1(tmp_path: Path) -> None:
         signal.alarm(0)
         faulthandler.cancel_dump_traceback_later()
         signal.signal(signal.SIGALRM, prev_handler)
+
+
+def _worker_base_model_direct(rank: int, world_size: int, port: int):
+    from torch.distributed.tensor import DTensor
+    from trainlm.model.trainlm.modeling_trainlm import TrainLMForCausalLM
+    from trainlm.runtime import TorchRuntime, prepare_distributed_model, set_fsdp2_requires_gradient_sync
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+
+    runtime = TorchRuntime(device="cpu", precision="fp32", distributed_strategy="fsdp2")
+    try:
+        model = TrainLMForCausalLM(_tiny_qna_config())
+        model.train()
+        model, res = prepare_distributed_model(
+            model, strategy="fsdp2", mesh=runtime.dp_mesh, reshard_after_forward=False
+        )
+        assert res.wrapped
+        assert all(isinstance(p, DTensor) for p in model.parameters())
+        set_fsdp2_requires_gradient_sync(model, True)
+        x = torch.randint(0, 128, (2, 12))
+        # Bypass the outer wrapper's pre-forward hook, as task training views do.
+        out = model.model(input_ids=x)
+        hidden = out[0] if isinstance(out, (tuple, list)) else out.last_hidden_state
+        hidden.float().pow(2).mean().backward()
+        assert any(p.grad is not None for p in model.parameters())
+        runtime.barrier("base-direct-done")
+    finally:
+        runtime.finalize()
+
+
+def test_fsdp2_base_model_direct_forward_backward() -> None:
+    if not hasattr(dist, "is_available") or not dist.is_available():
+        pytest.skip("torch.distributed unavailable")
+    try:
+        from torch.distributed.fsdp import fully_shard  # noqa: F401
+    except ImportError:
+        pytest.skip("FSDP2 unavailable")
+    port = _find_free_port()
+    _spawn_with_timeout(_worker_base_model_direct, args=(2, port), nprocs=2)
