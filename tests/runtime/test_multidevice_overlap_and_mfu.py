@@ -29,7 +29,7 @@ class _TinyDenseLM(nn.Module):
 def test_distributed_strategy_argument_validation() -> None:
     args = TrainLMTrainingArguments(output_dir="out")
     assert args.distributed_strategy == "auto"
-    assert args.ddp_bucket_cap_mb == 50
+    assert args.ddp_bucket_cap_mb == 64
 
     args_fsdp = TrainLMTrainingArguments(
         output_dir="out",

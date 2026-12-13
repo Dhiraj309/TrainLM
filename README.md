@@ -65,6 +65,40 @@ Next milestone ([ROADMAP.md](docs/ROADMAP.md)): building a standalone high-reaso
 - **`Dhiraj309/DataClean` (`qna-dataclean-v2`):** Owns raw dataset streaming, quality scrubbing, Python `compile()` filtering, 13-gram decontamination, `32k` BPE tokenizer training (`tokenizer_32k/`), and `explicit_v1` `zstd`-compressed shard packing (`stage1_21b/`, `stage2_4b/`, `stage3_sft/`, `stage4_data/`).
 - **`Dhiraj309/TrainLM` (`qna-25b-ready-v4`):** Owns model architectures, `scripts/qna/pull_assets.py` (HF `hf_xet` + `zstd` pull & manifest verification), `scripts/qna/train_stage.py` (Stages 1–3), `scripts/qna/posttrain_stage.py` (SimPO / DPO / APO-zero / GRPO / OPD), `scripts/qna/eval_qna.py`, and `notebooks/qna/00_qna_gpu_smoke_test.ipynb`. Legacy `scripts/qna/build_tokenizer.py` and `scripts/qna/prepare_data.py` remain only for offline `--dry-run` smoke tests and backward compatibility.
 
+## Multi-Backend Installation & AMD ROCm (MI350X)
+
+`torch` is an optional backend dependency so installing inside pre-built containers does not overwrite the container's PyTorch/Triton stack:
+
+```bash
+# CUDA (pip or uv with automatic cu126 wheel index)
+pip install -e ".[cuda]"
+uv pip install -e ".[cuda]"
+
+# AMD ROCm 7.2 (pip with ROCm index, or uv with automatic rocm7.2 wheel index)
+pip install -e ".[rocm]" --extra-index-url https://download.pytorch.org/whl/rocm7.2
+uv pip install -e ".[rocm]"
+
+# Google Cloud TPU
+pip install -e ".[tpu]"
+
+# Pre-built Docker container (e.g. rocm/pytorch:latest): preserve container PyTorch/Triton
+pip install --no-deps -e .
+```
+
+### Running on AMD MI350X (`rocm/pytorch`)
+
+Launch an interactive container (or pass a command directly) with [`scripts/rocm/run_docker.sh`](scripts/rocm/run_docker.sh):
+
+```bash
+./scripts/rocm/run_docker.sh
+# Inside the container:
+pip install --no-deps -e .
+python3 scripts/qna/train_stage.py --stage stage1 --arch-preset trainlm_big_1b \
+  --per-device-train-batch-size 64 --gradient-accumulation-steps 1 ...
+```
+
+For debugging or bypassing `flex_attention` / `torch.compile` on ROCm or CUDA, pass `--attn-impl sdpa` (or set `TORCH_COMPILE_DISABLE=1`, which automatically falls back to native SDPA when `--attn-impl auto` is active).
+
 ## License, Citation & Acknowledgments
 
 - **License:** [Apache License 2.0](LICENSE) (matches [`pyproject.toml`](pyproject.toml)).

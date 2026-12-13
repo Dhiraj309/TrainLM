@@ -6,6 +6,8 @@ import torch.nn.functional as F
 
 from trainlm.config import TrainLMConfig
 
+from .fused_ops import apply_fused_silu_mul
+
 
 class TrainLMSwiGLU(nn.Module):
     """
@@ -83,18 +85,12 @@ class TrainLMSwiGLU(nn.Module):
 
         if self.gate_up_proj is not None:
             gate, up = self.gate_up_proj(hidden_states).chunk(2, dim=-1)
-            hidden_states = F.silu(gate) * up
+            hidden_states = apply_fused_silu_mul(gate, up)
         else:
             assert self.gate_proj is not None and self.up_proj is not None
-            gate = F.silu(
-                self.gate_proj(hidden_states)
-            )
-
-            up = self.up_proj(
-                hidden_states
-            )
-
-            hidden_states = gate * up
+            gate = self.gate_proj(hidden_states)
+            up = self.up_proj(hidden_states)
+            hidden_states = apply_fused_silu_mul(gate, up)
 
         hidden_states = self.down_proj(
             hidden_states

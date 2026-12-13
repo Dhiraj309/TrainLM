@@ -61,9 +61,12 @@ class InstallPreflightTests(unittest.TestCase):
         provider = FakeMetadata(versions, ["torch==2.14.1", "libtpu==0.0.50"])
         report = INSPECT(ROOT, provider=provider, pip_runner=pip_ok)
         self.assertEqual(report["status"], "metadata_compatible")
-        torch_check = next(item for item in report["source_requirements"]
+        self.assertTrue(
+            all(item["package"] != "torch" for item in report["source_requirements"])
+        )
+        torch_check = next(item for item in report["torch_tpu_requirements"]
                            if item["package"] == "torch")
-        self.assertEqual(torch_check["required"], "<2.15,>=2.9")
+        self.assertEqual(torch_check["required"], "==2.14.1")
         self.assertEqual(torch_check["status"], "matched")
 
     def test_unrelated_ipython_conflict_is_visible_but_not_blocking(self):

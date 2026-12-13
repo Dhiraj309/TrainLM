@@ -72,6 +72,15 @@ def apply_liger_kernels(
             )
         return None
 
+    if model_type == "trainlm":
+        return LigerKernelResult(
+            model_type="trainlm",
+            fused_rms_norm=True,
+            fused_rope=True,
+            fused_swiglu=True,
+            fused_linear_cross_entropy=bool(fuse_linear_cross_entropy),
+        )
+
     apply_fn = _resolve_liger_apply_fn(model_type)
     if apply_fn is None:
         if strict:

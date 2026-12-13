@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import shutil
 import sys
 import tempfile
 from typing import Any
+
+# torchrun defaults OMP_NUM_THREADS to 1; give host-side work a few threads.
+os.environ.setdefault("OMP_NUM_THREADS", "4")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -79,6 +83,54 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Enable/disable EOS doc-boundary masking on packed sequences.",
+    )
+    parser.add_argument(
+        "--attn-impl",
+        choices=("auto", "flex", "sdpa", "varlen"),
+        default="auto",
+        help="Attention backend: auto (default), flex (require compiled flex_attention), sdpa (force native SDPA), or varlen (PyTorch varlen_attn).",
+    )
+    parser.add_argument(
+        "--use-liger-kernels",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Opt in to Liger-Kernel Triton ops and LigerFusedLinearCrossEntropyLoss (default: False).",
+    )
+    parser.add_argument(
+        "--loss-implementation",
+        choices=("auto", "chunked_linear", "model"),
+        default=None,
+        help="Override loss implementation (default: stage YAML config, typically chunked_linear).",
+    )
+    parser.add_argument(
+        "--activation-checkpointing",
+        choices=("none", "selective_op", "selective_layer", "full"),
+        default="none",
+        help="Activation checkpointing policy: none, selective_op (save GEMMs/attn, recompute pointwise), selective_layer, or full.",
+    )
+    parser.add_argument(
+        "--checkpoint-every-n-layers",
+        type=int,
+        default=2,
+        help="Layer stride for --activation-checkpointing selective_layer (default: 2).",
+    )
+    parser.add_argument(
+        "--compile-mode",
+        choices=("full", "regional", "none"),
+        default="full",
+        help="torch.compile scope: full (default), regional (per-layer compile), or none.",
+    )
+    parser.add_argument(
+        "--fp8-recipe",
+        choices=("none", "tensorwise", "rowwise", "mxfp8"),
+        default="none",
+        help="Opt-in torchao FP8 training recipe for Linear layers (embed_tokens/lm_head stay bf16). Requires torchao.",
+    )
+    parser.add_argument(
+        "--fsdp-reshard-after-forward",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable FSDP2 ZeRO-3 reshard_after_forward=True (default: False for ZeRO-2 overlap).",
     )
     parser.add_argument("--data-dir", default=None, help="Packed binary shard directory.")
     parser.add_argument("--tokenizer-dir", default=None, help="Tokenizer directory.")
@@ -195,6 +247,13 @@ def build_stage_training_arguments(
     logging_steps_override: int | None = None,
     pack_doc_boundary_override: bool | None = None,
     bf16_override: bool | None = None,
+    use_liger_kernels_override: bool | None = None,
+    loss_implementation_override: str | None = None,
+    activation_checkpointing_override: str | None = None,
+    checkpoint_every_n_layers_override: int | None = None,
+    compile_mode_override: str | None = None,
+    fsdp_reshard_after_forward_override: bool | None = None,
+    fp8_recipe_override: str | None = None,
 ) -> Any:
     from trainlm import TrainLMTrainingArguments
 
@@ -294,9 +353,37 @@ def build_stage_training_arguments(
         min_lr_ratio=float(cfg.get("min_lr_ratio", 0.0)),
         z_loss_weight=float(cfg.get("z_loss_weight", 1e-4)),
         ema_decay=cfg.get("ema_decay"),
-        loss_implementation=str(cfg.get("loss_implementation", "chunked_linear")),
+        loss_implementation=str(
+            loss_implementation_override
+            if loss_implementation_override is not None
+            else cfg.get("loss_implementation", "chunked_linear")
+        ),
         logits_chunk_size=chunk_size,
         loss_rematerialization=remat,
+        use_liger_kernel=bool(use_liger_kernels_override) if use_liger_kernels_override is not None else False,
+        activation_checkpointing=(
+            str(activation_checkpointing_override)
+            if activation_checkpointing_override is not None
+            else ("full" if grad_ckpt else "none")
+        ),
+        checkpoint_every_n_layers=int(
+            checkpoint_every_n_layers_override if checkpoint_every_n_layers_override is not None else 2
+        ),
+        compile_scope=(
+            "none"
+            if no_compile
+            else (str(compile_mode_override) if compile_mode_override is not None else "full")
+        ),
+        fsdp_reshard_after_forward=bool(
+            fsdp_reshard_after_forward_override
+            if fsdp_reshard_after_forward_override is not None
+            else cfg.get("fsdp_reshard_after_forward", False)
+        ),
+        fp8_recipe=str(
+            fp8_recipe_override
+            if fp8_recipe_override is not None
+            else cfg.get("fp8_recipe", "none")
+        ),
         packing=packing,
         gradient_checkpointing=grad_ckpt,
         distributed_strategy=str(
@@ -309,7 +396,7 @@ def build_stage_training_arguments(
             )
         ),
         bf16=use_bf16,
-        torch_compile=(not no_compile) and accel_kind in {"tpu", "cuda"},
+        torch_compile=(not no_compile) and (compile_mode_override != "none") and accel_kind in {"tpu", "cuda"},
         tpu_compile_cache_dir=str(cfg.get("tpu_compile_cache_dir", "auto")),
         save_strategy=save_strategy,
         save_steps=save_steps,
@@ -477,6 +564,7 @@ def main(argv: list[str] | None = None) -> int:
         pack_doc_boundary_mask=pack_doc_boundary,
         use_attn_output_gate=args.use_attn_output_gate,
         use_pallas_recurrent_norm=(not args.no_pallas_recurrent_norm) and accel_kind == "tpu",
+        attn_impl=args.attn_impl,
     )
     effective_seq_len = (
         int(args.max_seq_len)
@@ -508,6 +596,13 @@ def main(argv: list[str] | None = None) -> int:
         logging_steps_override=args.logging_steps,
         pack_doc_boundary_override=args.pack_doc_boundary_mask,
         bf16_override=args.bf16,
+        use_liger_kernels_override=args.use_liger_kernels,
+        loss_implementation_override=args.loss_implementation,
+        activation_checkpointing_override=args.activation_checkpointing,
+        checkpoint_every_n_layers_override=args.checkpoint_every_n_layers,
+        compile_mode_override=args.compile_mode,
+        fsdp_reshard_after_forward_override=args.fsdp_reshard_after_forward,
+        fp8_recipe_override=args.fp8_recipe,
     )
     tokenizer = None
     if args.tokenizer_dir is not None:
@@ -515,9 +610,22 @@ def main(argv: list[str] | None = None) -> int:
 
         tokenizer = AutoTokenizer.from_pretrained(str(args.tokenizer_dir))
 
+    dp_rank = int(os.environ.get("RANK", "0"))
+    dp_world_size = max(1, int(os.environ.get("WORLD_SIZE", "1")))
+    try:
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized():
+            dp_rank = int(dist.get_rank())
+            dp_world_size = max(1, int(dist.get_world_size()))
+    except Exception:
+        pass
+
     train_dataset = PackedBinDataset.from_directory(
         args.data_dir,
         sequence_length=effective_seq_len,
+        rank=dp_rank,
+        world_size=dp_world_size,
     )
 
     trainer_holder: dict[str, Any] = {}
@@ -597,10 +705,17 @@ def main(argv: list[str] | None = None) -> int:
     barrier = getattr(runtime, "barrier", None)
     if is_dist and callable(barrier):
         barrier("before-final-model")
-    if rank_zero:
+    is_fsdp2 = (
+        getattr(trainer, "_distributed_wrap_result", None) is not None
+        and trainer._distributed_wrap_result.strategy == "fsdp2"
+    )
+    if is_fsdp2:
+        final_dir = trainer.save_model(final_dir)
+    elif rank_zero:
         final_dir = atomic_save_model_snapshot(
             trainer.model, tokenizer, final_dir
         )
+    if rank_zero:
         if args.hf_checkpoint_repo is not None:
             metrics_src = out_root / "metrics.jsonl"
             if metrics_src.is_file():

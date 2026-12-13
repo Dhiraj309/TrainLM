@@ -91,7 +91,25 @@ class DocumentIndex:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "DocumentIndex":
-        return cls(**data)
+        values = dict(data)
+        if (
+            values.get("storage") == "uint64_offsets"
+            and values.get("document_count") is None
+            and isinstance(values.get("size_bytes"), int)
+            and values["size_bytes"] >= 16
+        ):
+            values["document_count"] = (values["size_bytes"] // 8) - 1
+        return cls(**values)
+
+
+def infer_document_count_from_offsets(document_index_file: str | Path) -> int:
+    """Infer document count from a uint64 offsets file (``(size_bytes // 8) - 1``)."""
+    size_bytes = Path(document_index_file).stat().st_size
+    if size_bytes < 16 or size_bytes % 8 != 0:
+        raise ValueError(
+            f"Invalid uint64 document-offset file size ({size_bytes} bytes): {document_index_file}"
+        )
+    return (size_bytes // 8) - 1
 
 
 @dataclass(frozen=True, slots=True)

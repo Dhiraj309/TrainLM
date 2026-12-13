@@ -41,11 +41,19 @@ def test_core_dependencies_are_portable_and_transformers_v5():
     assert set(project["dependencies"]) == {
         "PyYAML>=6,<7",
         "huggingface-hub>=1.5,<2",
-        "torch>=2.9,<2.15",
         "transformers>=5.15,<6",
     }
     assert all("xla" not in dependency.lower() for dependency in project["dependencies"])
     assert all("jax" not in dependency.lower() for dependency in project["dependencies"])
+    assert all("torch" not in dependency.lower() for dependency in project["dependencies"])
+
+
+def test_backend_optional_extras_define_cuda_rocm_and_tpu():
+    extras = _pyproject()["project"]["optional-dependencies"]
+
+    assert extras["cuda"] == ["torch>=2.5.0"]
+    assert extras["rocm"] == ["torch>=2.5.0"]
+    assert extras["tpu"] == ["torch>=2.5.0", "torch_xla[tpu]>=2.5.0"]
 
 
 def test_tpu_extras_lock_matched_xla_and_pallas_release_families():
@@ -71,11 +79,10 @@ def test_matrix_profiles_match_their_constraint_files():
     assert matrix["core_contract"] == {
         "python": ">=3.10",
         "huggingface-hub": ">=1.5,<2",
-        "torch": ">=2.9,<2.15",
         "transformers": ">=5.15,<6",
         "policy": (
             "CPU compatibility CI covers the minimum and current profiles. "
-            "TPU certification uses exact backend profiles."
+            "Backend PyTorch wheels are installed via optional extras (cuda, rocm, tpu) or pre-built containers."
         ),
     }
     for profile in matrix["profiles"].values():

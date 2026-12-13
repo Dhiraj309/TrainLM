@@ -47,6 +47,7 @@ def verify_pulled_asset_dir(asset: str, asset_dir: str | Path) -> dict[str, Any]
         raise FileNotFoundError(f"Expected *.manifest.json shards under {root}.")
 
     checked_files = 0
+    total_documents = 0
     for manifest_path in manifests:
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
         if isinstance(payload, dict):
@@ -69,6 +70,14 @@ def verify_pulled_asset_dir(asset: str, asset_dir: str | Path) -> dict[str, Any]
                                 f"Manifest {manifest_path.name} references missing '{section_key}.path' file: {target}"
                             )
                         checked_files += 1
+                        if section_key == "documents":
+                            doc_cnt = section.get("document_count")
+                            if doc_cnt is None and target.suffix == ".u64":
+                                size_bytes = target.stat().st_size
+                                if size_bytes >= 16 and size_bytes % 8 == 0:
+                                    doc_cnt = (size_bytes // 8) - 1
+                            if isinstance(doc_cnt, int) and doc_cnt > 0:
+                                total_documents += doc_cnt
         file_refs = payload.get("files") if isinstance(payload, dict) else None
         if isinstance(file_refs, dict):
             for key, rel in file_refs.items():
@@ -100,6 +109,7 @@ def verify_pulled_asset_dir(asset: str, asset_dir: str | Path) -> dict[str, Any]
         "dir": str(root),
         "manifest_count": len(manifests),
         "verified_files": checked_files,
+        "total_documents": total_documents,
     }
 
 

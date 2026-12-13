@@ -345,6 +345,7 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
                     segment_ids,
                     head_dim=int(head_dim),
                     dropout_p=attn_dropout if self.training else 0.0,
+                    attn_impl=str(getattr(self.config, "attn_impl", "auto")),
                 )
 
         use_v_res = bool(getattr(self.config, "use_value_residual", False))

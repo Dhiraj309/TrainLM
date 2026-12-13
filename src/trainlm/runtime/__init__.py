@@ -24,6 +24,7 @@ from .distributed_overlap import (
     apply_fsdp2_fully_shard,
     prepare_distributed_model,
     resolve_distributed_strategy,
+    set_fsdp2_requires_gradient_sync,
 )
 from .async_checkpoint import AsyncCheckpointWriter
 from .prefetch import AsyncBatchPrefetcher
@@ -57,4 +58,5 @@ __all__ = [
     "apply_fsdp2_fully_shard",
     "prepare_distributed_model",
     "resolve_distributed_strategy",
+    "set_fsdp2_requires_gradient_sync",
 ]

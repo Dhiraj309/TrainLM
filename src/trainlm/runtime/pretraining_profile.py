@@ -20,8 +20,10 @@ from packaging.version import InvalidVersion, Version
 _BASE_REQUIREMENTS = (
     "huggingface-hub>=1.5,<2",
     "PyYAML>=6,<7",
-    "torch>=2.9,<2.15",
     "transformers>=5.15,<6",
+)
+_TORCH_RUNTIME_REQUIREMENTS = (
+    "torch>=2.9,<2.15",
 )
 _PRETRAINING_REQUIREMENTS = (
     "datasets>=3,<5",
@@ -102,7 +104,7 @@ def inspect_pretraining_profile(
     metadata_provider = metadata if provider is None else provider
     checks = [
         result
-        for raw in (*_BASE_REQUIREMENTS, *_PRETRAINING_REQUIREMENTS)
+        for raw in (*_BASE_REQUIREMENTS, *_TORCH_RUNTIME_REQUIREMENTS, *_PRETRAINING_REQUIREMENTS)
         if (result := _check_requirement(raw, metadata_provider)) is not None
     ]
 

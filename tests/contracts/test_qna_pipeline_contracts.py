@@ -512,3 +512,18 @@ def test_ephemeral_hf_checkpoint_resume_and_retention_contracts(tmp_path: Path) 
     guards_src = (REPO_ROOT / "src" / "trainlm" / "qna" / "guards.py").read_text(encoding="utf-8")
     assert "metrics.jsonl" in guards_src
 
+
+def test_rocm_multi_backend_and_attn_impl_contracts() -> None:
+    train_stage_src = (REPO_ROOT / "scripts" / "qna" / "train_stage.py").read_text(encoding="utf-8")
+    assert "--attn-impl" in train_stage_src
+    assert '"auto", "flex", "sdpa", "varlen"' in train_stage_src
+
+    docker_script = REPO_ROOT / "scripts" / "rocm" / "run_docker.sh"
+    assert docker_script.is_file()
+    docker_text = docker_script.read_text(encoding="utf-8")
+    assert "rocm/pytorch:latest" in docker_text
+    assert "--device=/dev/kfd" in docker_text
+    assert "--device=/dev/dri" in docker_text
+    assert "--shm-size 16G" in docker_text
+
+
