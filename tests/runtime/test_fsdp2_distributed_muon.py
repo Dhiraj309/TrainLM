@@ -401,3 +401,53 @@ def test_fsdp2_base_model_direct_forward_backward() -> None:
         pytest.skip("FSDP2 unavailable")
     port = _find_free_port()
     _spawn_with_timeout(_worker_base_model_direct, args=(2, port), nprocs=2)
+
+
+def _worker_chunked_loss(rank: int, world_size: int, port: int, tie: bool):
+    from torch.distributed.tensor import DTensor
+    from trainlm.model.trainlm.modeling_trainlm import TrainLMForCausalLM
+    from trainlm.runtime import TorchRuntime, prepare_distributed_model
+    from trainlm.tasks.chunked_loss import chunked_linear_causal_cross_entropy
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+
+    runtime = TorchRuntime(device="cpu", precision="fp32", distributed_strategy="fsdp2")
+    try:
+        cfg = _tiny_qna_config()
+        cfg.tie_word_embeddings = tie
+        model = TrainLMForCausalLM(cfg)
+        model.train()
+        model, _ = prepare_distributed_model(
+            model, strategy="fsdp2", mesh=runtime.dp_mesh, reshard_after_forward=False
+        )
+        x = torch.randint(0, 128, (2, 12))
+        out = model.model(input_ids=x)
+        hidden = out[0] if isinstance(out, (tuple, list)) else out.last_hidden_state
+        loss, _ = chunked_linear_causal_cross_entropy(
+            hidden, model.lm_head.weight, x, chunk_size=8
+        )
+        assert torch.isfinite(loss)
+        loss.backward()
+        head_grad = model.lm_head.weight.grad
+        assert head_grad is not None
+        if not tie:
+            assert isinstance(head_grad, DTensor)
+        runtime.barrier("chunked-loss-done")
+    finally:
+        runtime.finalize()
+
+
+@pytest.mark.parametrize("tie", [True, False])
+def test_fsdp2_chunked_loss_with_sharded_lm_head(tie: bool) -> None:
+    if not hasattr(dist, "is_available") or not dist.is_available():
+        pytest.skip("torch.distributed unavailable")
+    try:
+        from torch.distributed.fsdp import fully_shard  # noqa: F401
+    except ImportError:
+        pytest.skip("FSDP2 unavailable")
+    port = _find_free_port()
+    _spawn_with_timeout(_worker_chunked_loss, args=(2, port, tie), nprocs=2)

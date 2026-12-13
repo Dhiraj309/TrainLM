@@ -201,6 +201,13 @@ def apply_fsdp2_fully_shard(
         if "reshard_after_forward" in fsdp_params:
             inner_kwargs["reshard_after_forward"] = False
         fully_shard(inner, **inner_kwargs)
+    # Untied lm_head gets its own group so direct lm_head(...) calls unshard.
+    lm_head = getattr(model, "lm_head", None)
+    if isinstance(lm_head, nn.Module) and isinstance(inner, nn.Module):
+        embed_w = getattr(getattr(inner, "embed_tokens", None), "weight", None)
+        head_w = getattr(lm_head, "weight", None)
+        if head_w is not None and head_w is not embed_w:
+            fully_shard(lm_head, **shard_kwargs)
     fully_shard(model, **shard_kwargs)
     return model, DistributedWrapResult(
         strategy="fsdp2",
