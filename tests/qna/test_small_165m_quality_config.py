@@ -119,6 +119,7 @@ def test_cosine_scheduler_derives_horizon_from_max_tokens_and_10step_smoke(
         per_device_train_batch_size=8,
         gradient_accumulation_steps=2,
         sequence_length=2048,
+        max_steps=None,
         max_tokens=7_000_000_000,
         lr_scheduler_type="cosine",
         warmup_steps=1335,
@@ -134,6 +135,7 @@ def test_cosine_scheduler_derives_horizon_from_max_tokens_and_10step_smoke(
     sched_cfg = trainer_sched._scheduler_config()
     # Single-process 8 * 2 * 2048 = 32,768 tok/step -> ceil(7B / 32768) = 213,624
     assert sched_cfg.horizon_steps == 213624
+    assert sched_cfg.horizon_tokens == 7_000_000_000
     assert sched_cfg.warmup_steps == 1335
     assert sched_cfg.min_lr_ratio == pytest.approx(0.1)
 
@@ -183,3 +185,104 @@ def test_cosine_scheduler_derives_horizon_from_max_tokens_and_10step_smoke(
     trainer2 = TrainLMTrainer(model=model2, args=args_resume, train_dataset=ds)
     state2 = trainer2.train(resume_from_checkpoint="latest")
     assert state2.step == 12
+
+
+def test_cli_warmup_steps_overrides_yaml_warmup_ratio_and_stage1b_yaml() -> None:
+    mod = _load_train_stage()
+    cfg_7b = mod.load_stage_yaml(ROOT / "configs" / "qna" / "stage1_small_165m_7b.yaml")
+    args = mod.build_stage_training_arguments(
+        cfg_7b,
+        output_dir="/tmp/test_override",
+        accel_kind="cuda",
+        arch_preset="trainlm_small_165m",
+        stage="stage1",
+        max_steps_override=51788,
+        warmup_steps_override=300,
+        world_size=3,
+    )
+    assert args.max_steps == 51788
+    assert args.warmup_steps == 300
+
+    cfg_14b = mod.load_stage_yaml(ROOT / "configs" / "qna" / "stage1b_small_165m_14b.yaml")
+    args_14b = mod.build_stage_training_arguments(
+        cfg_14b,
+        output_dir="/tmp/test_14b",
+        accel_kind="cuda",
+        arch_preset="trainlm_small_165m",
+        stage="stage1",
+        world_size=3,
+    )
+    assert args_14b.learning_rate == pytest.approx(0.001)
+    assert args_14b.warmup_steps == 500
+    assert args_14b.lr_scheduler_type == "cosine"
+    assert args_14b.min_lr_ratio == pytest.approx(0.1)
+    assert args_14b.max_tokens == 7_000_000_000
+
+
+def test_cosine_scheduler_lr_ceiling_and_warmup_with_hybrid_muon() -> None:
+    torch = pytest.importorskip("torch")
+    from trainlm.config import SchedulerConfig
+    from trainlm.optimization.optimizers import HybridMuonAdamW
+    from trainlm.training.scheduler import create_scheduler
+
+    p_2d = torch.nn.Parameter(torch.randn(8, 8))
+    p_1d = torch.nn.Parameter(torch.randn(8))
+    opt = HybridMuonAdamW(
+        [p_2d, p_1d],
+        lr=0.0025,
+        adamw_lr=0.0003,
+    )
+    sched = create_scheduler(
+        opt,
+        SchedulerConfig(
+            name="cosine",
+            horizon_steps=51788,
+            warmup_steps=300,
+            min_lr_ratio=0.1,
+        ),
+    )
+    # Step 0 starts at 0.0 (linear warmup)
+    assert opt.param_groups[0]["lr"] == pytest.approx(0.0)
+    assert opt.param_groups[1]["lr"] == pytest.approx(0.0)
+
+    checkpoints: dict[int, tuple[float, float]] = {}
+    for step in range(1, 51789):
+        opt.step()
+        sched.step()
+        muon_lr = opt.param_groups[0]["lr"]
+        adamw_lr = opt.param_groups[1]["lr"]
+        assert muon_lr <= 0.0025 + 1e-12, f"Muon LR exceeded peak at step {step}: {muon_lr}"
+        assert adamw_lr <= 0.0003 + 1e-12, f"AdamW LR exceeded peak at step {step}: {adamw_lr}"
+        if step in {150, 300, 1350, 2600, 3275, 51788}:
+            checkpoints[step] = (muon_lr, adamw_lr)
+
+    assert checkpoints[150][0] == pytest.approx(0.00125)
+    assert checkpoints[300][0] == pytest.approx(0.0025)
+    assert checkpoints[300][1] == pytest.approx(0.0003)
+    assert checkpoints[3275][0] < 0.0025
+    assert checkpoints[51788][0] == pytest.approx(0.00025)
+    assert checkpoints[51788][1] == pytest.approx(0.00003)
+
+
+def test_subset_shards_00145_to_00147_with_full_manifest_json(tmp_path: Path) -> None:
+    import json
+    from trainlm.data import PackedBinDataset
+    from trainlm.data.writer import write_packed_binary_shard
+
+    for idx in (145, 146, 147):
+        docs = [[(idx * 11 + j) % 64 for j in range(16)] for _ in range(4)]
+        write_packed_binary_shard(
+            docs,
+            tmp_path,
+            shard_id=f"stage1_{idx:05d}",
+            vocab_size=64,
+        )
+    # Top-level manifest.json from a full 21B download does not match *.manifest.json
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"shards": [f"stage1_{i:05d}.bin" for i in range(300)]}),
+        encoding="utf-8",
+    )
+
+    ds = PackedBinDataset.from_directory(tmp_path, sequence_length=16)
+    shard_ids = [s.shard_id for s in ds._shards]
+    assert shard_ids == ["stage1_00145", "stage1_00146", "stage1_00147"]

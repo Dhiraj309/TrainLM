@@ -2643,7 +2643,7 @@ class TrainLMTrainer:
             if self.args.lr_scheduler_type not in {"constant", "wso"}
             else None
         )
-        horizon_tokens = None
+        horizon_tokens = self.args.max_tokens if self.args.max_tokens is not None else None
         warmup_fraction = 0.0
         stable_fraction = 1.0
         decay_steps = self.args.wsd_decay_steps

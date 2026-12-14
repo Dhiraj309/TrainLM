@@ -455,19 +455,35 @@ class SchedulerFactory:
         if config.name == "linear":
             if config.horizon_steps is None:
                 raise ValueError("Linear scheduler requires horizon_steps.")
-            return LinearLR(
-                optimizer,
-                start_factor=1.0,
-                end_factor=config.min_lr_ratio,
-                total_iters=config.horizon_steps,
-            )
+            horizon = max(1, int(config.horizon_steps))
+            warmup = max(0, int(config.warmup_steps))
+            min_ratio = float(config.min_lr_ratio)
+
+            def _linear_mult(step_num: int) -> float:
+                if warmup > 0 and step_num < warmup:
+                    return max(0, step_num) / warmup
+                if horizon <= warmup or step_num >= horizon:
+                    return min_ratio
+                progress = (step_num - warmup) / (horizon - warmup)
+                return min_ratio + (1.0 - progress) * (1.0 - min_ratio)
+
+            return LambdaLR(optimizer, lr_lambda=_linear_mult)
         if config.horizon_steps is None:
             raise ValueError("Cosine scheduler requires horizon_steps.")
-        return CosineAnnealingLR(
-            optimizer,
-            T_max=config.horizon_steps,
-            eta_min=config.min_lr_ratio,
-        )
+        horizon = max(1, int(config.horizon_steps))
+        warmup = max(0, int(config.warmup_steps))
+        min_ratio = float(config.min_lr_ratio)
+
+        def _cosine_mult(step_num: int) -> float:
+            if warmup > 0 and step_num < warmup:
+                return max(0, step_num) / warmup
+            if horizon <= warmup or step_num >= horizon:
+                return min_ratio
+            progress = (step_num - warmup) / (horizon - warmup)
+            factor = 0.5 * (1.0 + math.cos(math.pi * progress))
+            return min_ratio + factor * (1.0 - min_ratio)
+
+        return LambdaLR(optimizer, lr_lambda=_cosine_mult)
 
 
 def create_scheduler(optimizer: Optimizer, config: SchedulerConfig) -> LRScheduler:
