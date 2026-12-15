@@ -3861,3 +3861,5 @@ remains pending.
 - PR #233 merged into `feat/rocm-multi-backend-and-attn-impl`; PR #234 (`perf/pr3-fast-ci-and-fp8`, in progress): two-tier CI (fast PR gate / full push matrix) and opt-in torchao `--fp8-recipe {none,tensorwise,rowwise,mxfp8}`. FP8 is unvalidated on GPU; CPU tests use a mocked torchao.
 
 - `feat/small-165m-quality-config`: Stage-1 7B-token quality profile (`configs/qna/stage1_small_165m_7b.yaml`), `cosine` `max_tokens` horizon derivation fix, `--warmup-ratio` / `--lr-scheduler-type` / `--min-lr-ratio` / `--adamw-lr` / `--z-loss-weight` CLI flags, and 10-step smoke test.
+
+- `feat/small-165m-quality-config` export & eval: self-contained HF `final_model/` export (bundled tokenizer, standalone `configuration_trainlm.py`/`modeling_trainlm.py` + `auto_map`, `generation_config.json`, `README.md`, `metrics.jsonl`, root HF push via `--hf-repo-id`), `scripts/qna/infer.py`, and `ds.shards` test fix.

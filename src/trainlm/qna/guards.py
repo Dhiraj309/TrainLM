@@ -137,7 +137,12 @@ def upload_checkpoint_directory(
     src_dir = Path(local_dir).expanduser().resolve()
     if not src_dir.is_dir():
         raise FileNotFoundError(f"Checkpoint directory does not exist: {src_dir}")
-    repo_subdir = path_in_repo.strip("/") if path_in_repo else src_dir.name
+    if path_in_repo is None:
+        repo_subdir: str | None = src_dir.name
+    elif path_in_repo.strip("/") in {"", "."}:
+        repo_subdir = None
+    else:
+        repo_subdir = path_in_repo.strip("/")
     msg = commit_message or f"Sync checkpoint {src_dir.name}"
     _enable_hf_xet_if_installed()
 
@@ -159,13 +164,15 @@ def upload_checkpoint_directory(
                 private=bool(private),
                 exist_ok=True,
             )
-            api.upload_folder(
-                folder_path=str(src_dir),
-                path_in_repo=repo_subdir,
-                repo_id=hf_repo,
-                repo_type="model",
-                commit_message=msg,
-            )
+            upload_kwargs: dict[str, Any] = {
+                "folder_path": str(src_dir),
+                "repo_id": hf_repo,
+                "repo_type": "model",
+                "commit_message": msg,
+            }
+            if repo_subdir is not None:
+                upload_kwargs["path_in_repo"] = repo_subdir
+            api.upload_folder(**upload_kwargs)
         else:
             hf_api.create_repo(
                 repo_id=hf_repo,

@@ -157,8 +157,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", default=None)
     parser.add_argument(
         "--hf-checkpoint-repo",
+        "--hf-repo-id",
+        dest="hf_checkpoint_repo",
         default=None,
-        help="Optional HF model repo ID to sync saved checkpoints and final_model on rank 0.",
+        help="Optional HF model repo ID to sync saved checkpoints and upload self-contained final_model on rank 0.",
     )
     parser.add_argument("--hf-checkpoint-prefix", default=None)
     parser.add_argument(
@@ -686,6 +688,21 @@ def main(argv: list[str] | None = None) -> int:
         from transformers import AutoTokenizer
 
         tokenizer = AutoTokenizer.from_pretrained(str(args.tokenizer_dir))
+    else:
+        for tok_cand in (
+            Path(args.init_checkpoint) if args.init_checkpoint else None,
+            Path(args.init_checkpoint).parent if args.init_checkpoint else None,
+            Path(args.data_dir) if args.data_dir else None,
+            Path(args.data_dir).parent if args.data_dir else None,
+        ):
+            if tok_cand is not None and (tok_cand / "tokenizer.json").is_file():
+                try:
+                    from transformers import AutoTokenizer
+
+                    tokenizer = AutoTokenizer.from_pretrained(str(tok_cand))
+                    break
+                except Exception:
+                    pass
 
     dp_rank = int(os.environ.get("RANK", "0"))
     dp_world_size = max(1, int(os.environ.get("WORLD_SIZE", "1")))
@@ -793,15 +810,31 @@ def main(argv: list[str] | None = None) -> int:
             trainer.model, tokenizer, final_dir
         )
     if rank_zero:
+        from trainlm.qna.export import finalize_hf_export_dir
+
+        unwrapped_model = getattr(trainer.model, "_orig_mod", trainer.model)
+        unwrapped_model = getattr(unwrapped_model, "module", unwrapped_model)
+        finalize_hf_export_dir(
+            final_dir,
+            model_config=getattr(unwrapped_model, "config", None),
+            tokenizer=tokenizer,
+            tokenizer_dir=args.tokenizer_dir,
+            init_checkpoint=args.init_checkpoint,
+            data_dir=args.data_dir,
+            metrics_jsonl_path=out_root / "metrics.jsonl",
+            arch_preset=arch_preset,
+            stage=args.stage,
+            step=int(state.step),
+            tokens_seen=getattr(state, "tokens_seen", None),
+            loss=getattr(state, "loss", None),
+            hf_repo_id=args.hf_checkpoint_repo,
+        )
         if args.hf_checkpoint_repo is not None:
-            metrics_src = out_root / "metrics.jsonl"
-            if metrics_src.is_file():
-                shutil.copy2(metrics_src, final_dir / "metrics.jsonl")
             prefix = args.hf_checkpoint_prefix.strip("/") if args.hf_checkpoint_prefix else ""
             upload_checkpoint_directory(
                 final_dir,
                 hf_repo=args.hf_checkpoint_repo,
-                path_in_repo=f"{prefix}/final_model" if prefix else "final_model",
+                path_in_repo=prefix if prefix else ".",
                 private=args.hf_private,
                 hf_token=args.hf_token,
                 commit_message=f"Upload final_model at step {state.step}",

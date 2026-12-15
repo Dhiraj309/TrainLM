@@ -284,5 +284,5 @@ def test_subset_shards_00145_to_00147_with_full_manifest_json(tmp_path: Path) ->
     )
 
     ds = PackedBinDataset.from_directory(tmp_path, sequence_length=16)
-    shard_ids = [s.shard_id for s in ds._shards]
+    shard_ids = [s.shard_id for s in ds.shards]
     assert shard_ids == ["stage1_00145", "stage1_00146", "stage1_00147"]
