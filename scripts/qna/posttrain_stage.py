@@ -83,7 +83,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dedup-prompts", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--hf-token", default=None)
     parser.add_argument("--output-dir", default=None)
-    parser.add_argument("--hf-checkpoint-repo", default=None)
+    parser.add_argument("--hf-checkpoint-repo", "--hf-repo-id", dest="hf_checkpoint_repo", default=None)
     parser.add_argument("--hf-checkpoint-prefix", default=None)
     parser.add_argument("--hf-private", action="store_true")
     parser.add_argument("--max-steps", type=int, default=None)
@@ -413,6 +413,22 @@ def main(argv: list[str] | None = None) -> int:
         summary = trainer.train(pairs)
 
     final_dir = atomic_save_model_snapshot(trainer.model, tokenizer, output_dir / "final_model")
+    from trainlm.qna.export import finalize_hf_export_dir
+
+    unwrapped_model = getattr(trainer.model, "_orig_mod", trainer.model)
+    unwrapped_model = getattr(unwrapped_model, "module", unwrapped_model)
+    finalize_hf_export_dir(
+        final_dir,
+        model_config=getattr(unwrapped_model, "config", None),
+        tokenizer=tokenizer,
+        tokenizer_dir=args.tokenizer_dir,
+        init_checkpoint=args.init_checkpoint,
+        arch_preset=arch_preset,
+        stage=f"posttrain_{mode}",
+        step=int(summary.get("steps", 0)),
+        loss=summary.get("loss"),
+        hf_repo_id=args.hf_checkpoint_repo,
+    )
     if args.hf_checkpoint_repo is not None:
         from trainlm.qna.guards import upload_checkpoint_directory
 
@@ -420,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
         upload_checkpoint_directory(
             final_dir,
             hf_repo=args.hf_checkpoint_repo,
-            path_in_repo=f"{prefix}/final_model" if prefix else "final_model",
+            path_in_repo=prefix if prefix else ".",
             private=args.hf_private,
             hf_token=args.hf_token,
             commit_message=f"Upload posttrain {mode} final_model ({summary['steps']} steps)",

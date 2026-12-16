@@ -118,6 +118,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Maximum token count for Stage 2 SmolTalk2 Mid documents inside a 4K window.",
     )
     parser.add_argument(
+        "--emit-cu-seqlens",
+        action="store_true",
+        default=False,
+        help="Emit int32 cu_seq_q / cu_seq_k offset arrays (*.cu_seq_q.i32) alongside packed binary shards.",
+    )
+    parser.add_argument(
         "--smoltalk2-include-think",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -688,6 +694,9 @@ def main(argv: list[str] | None = None) -> int:
                 total_documents=summary.total_documents,
             )
 
+    if args.emit_cu_seqlens:
+        emit_cu_seqlens_sidecars(summary.output_dir)
+
     print(
         f"[qna-data:{summary.stage}] shards={len(summary.manifest_paths)} "
         f"tokens={summary.total_tokens:,} docs={summary.total_documents:,} "
@@ -695,6 +704,26 @@ def main(argv: list[str] | None = None) -> int:
         flush=True,
     )
     return 0
+
+
+def emit_cu_seqlens_sidecars(shard_dir: str | Path) -> list[Path]:
+    """Write ``int32`` ``cu_seq_q`` / ``cu_seq_k`` offset arrays from each shard's ``*.documents.u64``."""
+    from array import array
+
+    root = Path(shard_dir).expanduser().resolve()
+    emitted: list[Path] = []
+    for doc_file in sorted(root.glob("*.documents.u64")):
+        u64_arr = array("Q")
+        u64_arr.frombytes(doc_file.read_bytes())
+        i32_arr = array("i", (int(x) for x in u64_arr))
+        stem = doc_file.name[: -len(".documents.u64")]
+        out_q = root / f"{stem}.cu_seq_q.i32"
+        out_k = root / f"{stem}.cu_seq_k.i32"
+        raw = i32_arr.tobytes()
+        out_q.write_bytes(raw)
+        out_k.write_bytes(raw)
+        emitted.append(out_q)
+    return emitted
 
 
 if __name__ == "__main__":

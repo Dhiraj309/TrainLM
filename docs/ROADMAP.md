@@ -3863,3 +3863,5 @@ remains pending.
 - `feat/small-165m-quality-config`: Stage-1 7B-token quality profile (`configs/qna/stage1_small_165m_7b.yaml`), `cosine` `max_tokens` horizon derivation fix, `--warmup-ratio` / `--lr-scheduler-type` / `--min-lr-ratio` / `--adamw-lr` / `--z-loss-weight` CLI flags, and 10-step smoke test.
 
 - `feat/small-165m-quality-config` export & eval: self-contained HF `final_model/` export (bundled tokenizer, standalone `configuration_trainlm.py`/`modeling_trainlm.py` + `auto_map`, `generation_config.json`, `README.md`, `metrics.jsonl`, root HF push via `--hf-repo-id`), `scripts/qna/infer.py`, and `ds.shards` test fix.
+
+- `feat/small-165m-quality-config` SLM coding POC (Stages 1-3): wired `finalize_hf_export_dir` + root upload into `posttrain_stage.py`, added `test_doc_isolation.py`, `scripts/qna/eval_baseline.py`, `scripts/qna/benchmark_teacher.py`, `scripts/qna/dataclean_pipeline.py`, `--emit-cu-seqlens` in `prepare_data.py`, `configs/qna/poc_165m_warmstart.yaml`, `configs/qna/poc_385m_scratch.yaml`, `scripts/qna/run_poc_gates.sh`, and `tests/qna/test_dataclean_and_poc_gates.py`.
