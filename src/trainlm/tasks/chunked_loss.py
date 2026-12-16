@@ -487,11 +487,66 @@ def build_mtp_targets(
     return mtp_labels
 
 
+def chunked_topk_kl_loss(
+    hidden_states: torch.Tensor,
+    output_weight: torch.Tensor,
+    top_k_ids: torch.Tensor,
+    top_k_logprobs: torch.Tensor,
+    tail_mass: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    chunk_size: int = 1024,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute chunked Forward-KL ``KL(p_T || q_S)`` using Top-K teacher logprobs + lumped tail mass.
+
+    Never materializes full ``[B, T, V]`` logits; only ``[chunk_size, V]`` is computed per chunk.
+    """
+    if DTensor is not None:
+        if isinstance(output_weight, DTensor):
+            output_weight = output_weight.full_tensor()
+        if bias is not None and isinstance(bias, DTensor):
+            bias = bias.full_tensor()
+
+    flat_hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
+    flat_ids = top_k_ids.reshape(-1, top_k_ids.shape[-1]).to(dtype=torch.long)
+    flat_lp = top_k_logprobs.reshape(-1, top_k_logprobs.shape[-1]).to(dtype=torch.float32)
+    flat_tail = tail_mass.reshape(-1).to(dtype=torch.float32).clamp(min=0.0)
+    flat_mask = (
+        mask.reshape(-1).to(dtype=torch.float32)
+        if mask is not None
+        else torch.ones(flat_hidden.shape[0], device=flat_hidden.device, dtype=torch.float32)
+    )
+
+    kl_sum = flat_hidden.new_zeros((), dtype=torch.float32)
+    denom = flat_mask.sum().clamp(min=1.0)
+    for start in range(0, flat_hidden.shape[0], max(1, int(chunk_size))):
+        stop = min(start + max(1, int(chunk_size)), flat_hidden.shape[0])
+        logits_c = F.linear(flat_hidden[start:stop], output_weight, bias).float()
+        log_z = torch.logsumexp(logits_c, dim=-1, keepdim=True)
+        q_lp_k = logits_c.gather(-1, flat_ids[start:stop]) - log_z
+        p_lp_k = flat_lp[start:stop]
+        p_k = p_lp_k.exp()
+        q_k = q_lp_k.exp()
+
+        kl_k = (p_k * (p_lp_k - q_lp_k)).sum(dim=-1)
+        p_tail = flat_tail[start:stop]
+        q_tail = (1.0 - q_k.sum(dim=-1)).clamp(min=1e-8)
+        kl_tail = torch.where(
+            p_tail > 0.0,
+            p_tail * (p_tail.clamp(min=1e-8).log() - q_tail.log()),
+            torch.zeros_like(p_tail),
+        )
+        kl_sum = kl_sum + ((kl_k + kl_tail) * flat_mask[start:stop]).sum()
+    return kl_sum / denom
+
+
 __all__ = [
     "RematerializationPolicy",
     "build_mtp_targets",
     "chunked_linear_aligned_cross_entropy",
     "chunked_linear_causal_cross_entropy",
+    "chunked_topk_kl_loss",
     "compute_packed_doc_ids",
     "resolve_packed_doc_ids",
 ]

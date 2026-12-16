@@ -379,6 +379,32 @@ class TrainLMConfig(PretrainedConfig):
         }
         return cls._build_dense_preset(defaults, **overrides)
 
+    @classmethod
+    def trainlm_coder_4b(cls, **overrides) -> "TrainLMConfig":
+        """~4.0B 128-aligned dense TrainLM coder preset (36L, H=3072, I=9216, 24Q/4KV)."""
+        defaults = {
+            "vocab_size": 32768,
+            "pad_token_id": 0,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+            "tie_word_embeddings": True,
+            "hidden_size": 3072,
+            "num_hidden_layers": 36,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 4,
+            "head_dim": 128,
+            "intermediate_size": 9216,
+            "use_qk_norm": True,
+            "use_value_residual": True,
+            "use_attn_output_gate": True,
+            "deep_init_scale": True,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 100000.0,
+            "max_position_embeddings": 4096,
+            "use_cache": False,
+        }
+        return cls._build_dense_preset(defaults, **overrides)
+
 
 class LaughLMLoopConfig(TrainLMConfig):
     """Configuration for looped-depth Prelude + Recurrent Core + Coda Causal LM."""

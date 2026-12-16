@@ -5,12 +5,21 @@ set -euo pipefail
 DATA_DIR="${DATA_DIR:-./data/poc_300m_1b}"
 TOKENIZER_DIR="${TOKENIZER_DIR:-./artifacts/tokenizer_32k}"
 
-echo "=== Gate 1: Controlled Baseline (7B vs 14B) ==="
+echo "=== Gate 1: Controlled Baseline (7B vs 14B) & Data Generation ==="
 cat <<'EOF'
 python3 scripts/qna/eval_baseline.py \
   --checkpoints Dhiraj45/trainlm-stage1-165m-7b Dhiraj45/trainlm-stage1-165m-14b \
   --output-json runs/gate1_baseline.json \
   --output-md runs/gate1_baseline.md
+
+python3 scripts/qna/generate_distill_data.py \
+  --output-jsonl runs/poc_raw.jsonl \
+  --api-base http://localhost:8000/v1 \
+  --teacher-model Qwen/Qwen3-32B
+
+python3 scripts/qna/dataclean_pipeline.py \
+  --input-jsonl runs/poc_raw.jsonl \
+  --output-jsonl runs/poc_cleaned.jsonl
 EOF
 
 echo "=== Gate 2: Model 1 POC Training (165M Warm-Start / 385M Scratch + SFT) ==="
@@ -51,7 +60,12 @@ echo "=== Gate 4: Throughput-Calibrated Scaling & Serving Validation ==="
 cat <<'EOF'
 # Compute budget sizing from Gate 2 measured tok/s:
 #   wall_hours = target_tokens / (measured_tok_per_s * 3600)
-#   e.g. 1B @ 100B tokens or 4B @ 200B tokens scaled by (165M / target_params)
+#   e.g. 1B @ 100B tokens or 4B (configs/qna/coder_4b_dense.yaml) @ 100B tokens
+
+python3 scripts/qna/verify_serving_targets.py \
+  --checkpoint runs/poc_165m_sft/final_model \
+  --targets all \
+  --output-json runs/gate4_serving_report.json
 
 # Serving validation matrix:
 # 1) 1x H200 (BF16):

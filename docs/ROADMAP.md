@@ -3865,3 +3865,5 @@ remains pending.
 - `feat/small-165m-quality-config` export & eval: self-contained HF `final_model/` export (bundled tokenizer, standalone `configuration_trainlm.py`/`modeling_trainlm.py` + `auto_map`, `generation_config.json`, `README.md`, `metrics.jsonl`, root HF push via `--hf-repo-id`), `scripts/qna/infer.py`, and `ds.shards` test fix.
 
 - `feat/small-165m-quality-config` SLM coding POC (Stages 1-3): wired `finalize_hf_export_dir` + root upload into `posttrain_stage.py`, added `test_doc_isolation.py`, `scripts/qna/eval_baseline.py`, `scripts/qna/benchmark_teacher.py`, `scripts/qna/dataclean_pipeline.py`, `--emit-cu-seqlens` in `prepare_data.py`, `configs/qna/poc_165m_warmstart.yaml`, `configs/qna/poc_385m_scratch.yaml`, `scripts/qna/run_poc_gates.sh`, and `tests/qna/test_dataclean_and_poc_gates.py`.
+
+- `feat/small-165m-quality-config` Track 1/2 completion: updated `benchmark_teacher.py` (Dec 2026 Qwen presets), added `generate_distill_data.py`, `prune_dense_qwen.py`, `cache_topk_logits.py`, `chunked_topk_kl_loss`, `trainlm_coder_4b` (`configs/qna/coder_4b_dense.yaml`), `verify_serving_targets.py`, and `tests/qna/test_e2e_poc_smoke.py`.
