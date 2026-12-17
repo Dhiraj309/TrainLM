@@ -100,7 +100,13 @@ def test_benchmark_teacher_dry_run_and_prepare_cu_seqlens(tmp_path: Path) -> Non
     rc = bt.main(["--dry-run", "--output-json", str(out_json)])
     assert rc == 0
     rows = json.loads(out_json.read_text(encoding="utf-8"))
-    assert len(rows) == 3
+    assert len(rows) == 4
+    assert [r["repo_id"] for r in rows] == [
+        "Qwen/Qwen3-8B",
+        "Qwen/Qwen3-32B",
+        "Qwen/Qwen3.8-27B",
+        "Qwen/Qwen4-35B-A3B",
+    ]
     assert all("tokens_per_dollar" in r and "verifier_pass_rate" in r for r in rows)
 
     from trainlm.data.writer import write_packed_binary_shard

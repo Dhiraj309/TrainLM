@@ -834,7 +834,7 @@ def main(argv: list[str] | None = None) -> int:
             upload_checkpoint_directory(
                 final_dir,
                 hf_repo=args.hf_checkpoint_repo,
-                path_in_repo=prefix if prefix else ".",
+                path_in_repo=f"{prefix}/final_model" if prefix else ".",
                 private=args.hf_private,
                 hf_token=args.hf_token,
                 commit_message=f"Upload final_model at step {state.step}",

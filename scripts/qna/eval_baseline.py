@@ -75,6 +75,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-repeat-ngram-size", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default=None)
+    parser.add_argument(
+        "--dtype",
+        choices=("auto", "float32", "float16", "bfloat16"),
+        default="auto",
+        help="Model dtype override (use --dtype float16 on T4 sm_75).",
+    )
     parser.add_argument("--python-timeout", type=float, default=3.0)
     parser.add_argument("--output-json", default=None)
     parser.add_argument("--output-md", default=None)
@@ -93,7 +99,14 @@ def _resolve_tokenizer_source(checkpoint: str, tokenizer_dir: str | None) -> str
     return checkpoint
 
 
-def _load_model_and_tokenizer(checkpoint: str, *, revision: str | None, tokenizer_dir: str | None, device: str):
+def _load_model_and_tokenizer(
+    checkpoint: str,
+    *,
+    revision: str | None,
+    tokenizer_dir: str | None,
+    device: str,
+    dtype_name: str = "auto",
+):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -105,7 +118,14 @@ def _load_model_and_tokenizer(checkpoint: str, *, revision: str | None, tokenize
     if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    dtype = torch.bfloat16 if device.startswith("cuda") and torch.cuda.is_bf16_supported() else torch.float32
+    if dtype_name == "float32":
+        dtype = torch.float32
+    elif dtype_name == "float16":
+        dtype = torch.float16
+    elif dtype_name == "bfloat16":
+        dtype = torch.bfloat16
+    else:
+        dtype = torch.bfloat16 if device.startswith("cuda") and torch.cuda.is_bf16_supported() else torch.float32
     model_kwargs: dict[str, Any] = {"trust_remote_code": True, "torch_dtype": dtype}
     if revision is not None and not Path(checkpoint).expanduser().is_dir():
         model_kwargs["revision"] = revision
@@ -219,7 +239,11 @@ def evaluate_checkpoint(checkpoint: str, args: argparse.Namespace, device: str) 
     from trainlm.qna.tool_loop import ToolLoopRunner
 
     model, tokenizer = _load_model_and_tokenizer(
-        checkpoint, revision=args.revision, tokenizer_dir=args.tokenizer_dir, device=device
+        checkpoint,
+        revision=args.revision,
+        tokenizer_dir=args.tokenizer_dir,
+        device=device,
+        dtype_name=str(getattr(args, "dtype", "auto")),
     )
     samples_by_domain = _load_domain_samples(args.eval_jsonl)
     domain_metrics = _eval_domain_loss(model, tokenizer, samples_by_domain, device)

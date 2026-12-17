@@ -36,7 +36,8 @@ def _check_bf16_or_fp8(model: Any, *, fp8: bool = False) -> dict[str, Any]:
     x = torch.randint(0, vocab, (1, 16), device=dev)
     with torch.no_grad():
         out = m(input_ids=x, use_cache=True)
-    assert out.logits.dtype == torch.bfloat16
+    assert m.lm_head.weight.dtype == torch.bfloat16
+    assert out.logits.dtype in {torch.bfloat16, torch.float32}
     assert torch.isfinite(out.logits).all()
     if fp8:
         try:
@@ -45,8 +46,8 @@ def _check_bf16_or_fp8(model: Any, *, fp8: bool = False) -> dict[str, Any]:
             fp8_ready = True
         except ImportError:
             fp8_ready = False
-        return {"status": "ok", "dtype": "bfloat16", "torchao_available": fp8_ready}
-    return {"status": "ok", "dtype": "bfloat16"}
+        return {"status": "ok", "dtype": "bfloat16", "logits_dtype": str(out.logits.dtype), "torchao_available": fp8_ready}
+    return {"status": "ok", "dtype": "bfloat16", "logits_dtype": str(out.logits.dtype)}
 
 
 def _check_t4_fp16_or_int4(model: Any, *, int4: bool = False) -> dict[str, Any]:
@@ -63,8 +64,8 @@ def _check_t4_fp16_or_int4(model: Any, *, int4: bool = False) -> dict[str, Any]:
     x = torch.randint(0, vocab, (1, 16), device=dev)
     with torch.no_grad():
         out = m(input_ids=x, use_cache=True)
-    if out.logits.dtype != torch.float16:
-        raise AssertionError(f"Expected float16 logits on T4, got {out.logits.dtype}")
+    if out.logits.dtype not in {torch.float16, torch.float32}:
+        raise AssertionError(f"Expected float16 (or float32 stability-upcast) logits on T4, got {out.logits.dtype}")
     assert torch.isfinite(out.logits).all()
     if int4:
         try:
@@ -73,8 +74,8 @@ def _check_t4_fp16_or_int4(model: Any, *, int4: bool = False) -> dict[str, Any]:
             int4_hook = "torchao.int4_weight_only"
         except ImportError:
             int4_hook = "unavailable_optional"
-        return {"status": "ok", "dtype": "float16", "int4_hook": int4_hook}
-    return {"status": "ok", "dtype": "float16"}
+        return {"status": "ok", "dtype": "float16", "logits_dtype": str(out.logits.dtype), "int4_hook": int4_hook}
+    return {"status": "ok", "dtype": "float16", "logits_dtype": str(out.logits.dtype)}
 
 
 def _check_tpu_v5e1_static_shapes(model: Any) -> dict[str, Any]:

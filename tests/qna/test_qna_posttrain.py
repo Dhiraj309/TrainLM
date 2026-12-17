@@ -110,6 +110,8 @@ def test_preference_stage_trainer_modes_and_cpu_ref_offload(
         max_steps=3,
         optim="adamw_torch",
         ref_offload_to_cpu=True,
+        device="cpu",
+        dtype="fp32",
     )
     trainer = PreferenceStageTrainer(policy, posttrain_tokenizer, config=cfg, ref_model=ref)
     summary = trainer.train(build_builtin_preference_pairs())
@@ -203,7 +205,12 @@ def test_grpo_scoring_advantages_and_mock_rollout_step(posttrain_tokenizer: Any)
             tid = script[self._idx] if self._idx < len(script) else self.end_id
             if self._idx < len(script):
                 self._idx += 1
-            steered = torch.full((1, 1, out.logits.shape[-1]), -100.0, dtype=out.logits.dtype)
+            steered = torch.full(
+                (1, 1, out.logits.shape[-1]),
+                -100.0,
+                dtype=out.logits.dtype,
+                device=out.logits.device,
+            )
             steered[0, 0, tid] = 100.0
             out.logits = steered
             return out
@@ -213,10 +220,26 @@ def test_grpo_scoring_advantages_and_mock_rollout_step(posttrain_tokenizer: Any)
     grpo = ToolGRPOTrainer(
         wrapped_policy,
         posttrain_tokenizer,
-        config=GRPOConfig(group_size=2, max_new_tokens=64, max_tool_hops=1, temperature=0.0, max_steps=1, kl_beta=0.02),
+        config=GRPOConfig(
+            group_size=2,
+            max_new_tokens=64,
+            max_tool_hops=1,
+            temperature=0.0,
+            max_steps=1,
+            kl_beta=0.02,
+            device="cpu",
+            dtype="fp32",
+        ),
         ref_model=ref_model,
     )
-    runner = ToolLoopRunner(wrapped_policy, posttrain_tokenizer, max_new_tokens=64, max_tool_hops=1, temperature=0.0)
+    runner = ToolLoopRunner(
+        wrapped_policy,
+        posttrain_tokenizer,
+        max_new_tokens=64,
+        max_tool_hops=1,
+        temperature=0.0,
+        device="cpu",
+    )
     opt = torch.optim.AdamW(inner.parameters(), lr=1e-3)
     metrics = grpo.step([straw_item], opt, runner=runner)
     assert metrics["rollouts"] == 2.0

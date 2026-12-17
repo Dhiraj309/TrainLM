@@ -571,6 +571,48 @@ def bundle_tokenizer_artifacts(
                 tok_cfg[key] = val or fallback
         tok_cfg_path.write_text(json.dumps(tok_cfg, indent=2) + "\n", encoding="utf-8")
 
+    # Under transformers v5, PreTrainedTokenizerFast.save_pretrained() may omit
+    # special_tokens_map.json; synthesize one defensively if missing.
+    special_map_path = target / "special_tokens_map.json"
+    if not special_map_path.is_file() and (
+        (target / "tokenizer.json").is_file()
+        or tok_cfg_path.is_file()
+        or (target / "qna_special_tokens.json").is_file()
+    ):
+        qna_special: dict[str, Any] = {}
+        qna_special_path = target / "qna_special_tokens.json"
+        if qna_special_path.is_file():
+            try:
+                qna_special = json.loads(qna_special_path.read_text(encoding="utf-8"))
+            except Exception:
+                qna_special = {}
+        synthesized: dict[str, Any] = {}
+        for key in ("bos_token", "eos_token", "pad_token", "unk_token"):
+            val = None
+            if tokenizer is not None:
+                val = getattr(tokenizer, key, None)
+            if not val:
+                val = tok_cfg.get(key) or qna_special.get(key)
+            if isinstance(val, dict):
+                val = val.get("content")
+            if val:
+                synthesized[key] = str(val)
+        add_special = None
+        if tokenizer is not None:
+            add_special = getattr(tokenizer, "additional_special_tokens", None)
+        if not add_special:
+            add_special = tok_cfg.get("additional_special_tokens") or qna_special.get(
+                "additional_special_tokens"
+            )
+        if isinstance(add_special, (list, tuple)) and add_special:
+            synthesized["additional_special_tokens"] = [
+                str(t.get("content") if isinstance(t, dict) else t) for t in add_special
+            ]
+        if synthesized:
+            special_map_path.write_text(
+                json.dumps(synthesized, indent=2) + "\n", encoding="utf-8"
+            )
+
     return target
 
 
