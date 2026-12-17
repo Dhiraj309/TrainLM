@@ -136,7 +136,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         from transformers import AutoModelForCausalLM
 
-        model = AutoModelForCausalLM.from_pretrained(args.checkpoint, trust_remote_code=True)
+        try:
+            model = AutoModelForCausalLM.from_pretrained(args.checkpoint, trust_remote_code=True)
+        except Exception:
+            from trainlm.model.trainlm.modeling_trainlm import TrainLMForCausalLM
+
+            model = TrainLMForCausalLM.from_pretrained(args.checkpoint)
 
     report = verify_targets(model, args.targets)
     print(json.dumps(report, indent=2), flush=True)

@@ -238,7 +238,6 @@ def test_grpo_scoring_advantages_and_mock_rollout_step(posttrain_tokenizer: Any)
         max_new_tokens=64,
         max_tool_hops=1,
         temperature=0.0,
-        device="cpu",
     )
     opt = torch.optim.AdamW(inner.parameters(), lr=1e-3)
     metrics = grpo.step([straw_item], opt, runner=runner)
