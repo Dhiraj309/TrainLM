@@ -276,7 +276,7 @@ def evaluate_checkpoint(checkpoint: str, args: argparse.Namespace, device: str) 
         t0 = time.perf_counter()
         res = runner.run(task["prompt"])
         total_time += max(1e-6, time.perf_counter() - t0)
-        if _extract_last_number(res.text) == task["answer"]:
+        if _extract_last_number(res.answer) == task["answer"]:
             tool_math_passed += 1
 
     return {

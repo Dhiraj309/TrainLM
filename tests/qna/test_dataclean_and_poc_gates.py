@@ -146,3 +146,57 @@ def test_poc_stage3_configs_and_eval_baseline_cli() -> None:
     )
     assert len(args.checkpoints) == 2
     assert eval_mod.run_python_assertion("def sq(x):\n    return x * x", "assert sq(5) == 25") is True
+
+
+def test_eval_baseline_evaluate_checkpoint_with_real_tool_loop_trace(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+    from trainlm.qna.tool_loop import ToolLoopRunner, ToolLoopTrace
+
+    eval_mod = _load_script("eval_baseline_e2e_mod", "scripts/qna/eval_baseline.py")
+
+    class _StubTokenizer:
+        pad_token_id = 0
+        eos_token_id = 1
+
+        def __call__(self, text: str, return_tensors: str = "pt", **_kwargs):
+            return {"input_ids": torch.tensor([[2, 3, 4]], dtype=torch.long)}
+
+        def decode(self, ids, skip_special_tokens: bool = True) -> str:
+            return "def add(a, b):\n    return a + b\n289"
+
+    class _StubModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, input_ids=None, labels=None, use_cache=False):
+            return SimpleNamespace(loss=torch.tensor(1.5))
+
+        def generate(self, input_ids=None, **_kwargs):
+            return torch.cat([input_ids, torch.tensor([[5, 6]], dtype=torch.long)], dim=-1)
+
+    stub_model = _StubModel()
+    stub_tok = _StubTokenizer()
+
+    monkeypatch.setattr(eval_mod, "_load_model_and_tokenizer", lambda *_args, **_kwargs: (stub_model, stub_tok))
+    monkeypatch.setattr(
+        ToolLoopRunner,
+        "run",
+        lambda self, prompt, **_kwargs: ToolLoopTrace(
+            prompt=prompt,
+            answer="289",
+            raw_assistant_text="289",
+            generated_tokens=2,
+        ),
+    )
+
+    args = eval_mod.parse_args(["--checkpoints", "stub/ckpt", "--max-new-tokens", "8"])
+    result = eval_mod.evaluate_checkpoint("stub/ckpt", args, "cpu")
+    assert result["checkpoint"] == "stub/ckpt"
+    assert "domain_validation" in result
+    assert result["system_tool_loop"]["math_exact_match"] >= 0.0
+    md = eval_mod.format_markdown_report([result])
+    assert "TrainLM Controlled Baseline Report" in md
+    assert "System (Model + ToolLoopRunner)" in md
+
