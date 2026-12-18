@@ -126,7 +126,7 @@ def _load_model_and_tokenizer(
         dtype = torch.bfloat16
     else:
         dtype = torch.bfloat16 if device.startswith("cuda") and torch.cuda.is_bf16_supported() else torch.float32
-    model_kwargs: dict[str, Any] = {"trust_remote_code": True, "torch_dtype": dtype}
+    model_kwargs: dict[str, Any] = {"trust_remote_code": True, "dtype": dtype}
     if revision is not None and not Path(checkpoint).expanduser().is_dir():
         model_kwargs["revision"] = revision
     try:
@@ -134,7 +134,7 @@ def _load_model_and_tokenizer(
     except Exception:
         from trainlm.model.trainlm.modeling_trainlm import TrainLMForCausalLM
 
-        model = TrainLMForCausalLM.from_pretrained(checkpoint, torch_dtype=dtype)
+        model = TrainLMForCausalLM.from_pretrained(checkpoint, dtype=dtype)
     model = model.to(device)
     model.eval()
     return model, tokenizer
@@ -270,7 +270,7 @@ def evaluate_checkpoint(checkpoint: str, args: argparse.Namespace, device: str) 
             math_passed += 1
 
     # (c) System accuracy: Model + ToolLoopRunner
-    runner = ToolLoopRunner(model, tokenizer, max_new_tokens=args.max_new_tokens, device=device)
+    runner = ToolLoopRunner(model, tokenizer, max_new_tokens=args.max_new_tokens)
     tool_math_passed = 0
     for task in DEFAULT_MATH_TASKS:
         t0 = time.perf_counter()
