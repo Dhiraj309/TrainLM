@@ -788,16 +788,21 @@ def main(argv: list[str] | None = None) -> int:
         if "muon" in optim_name:
             from trainlm.optimization.optimizers import HybridMuonAdamW
 
-            optimizer = HybridMuonAdamW(student.parameters(), lr=lr, weight_decay=wd)
+            optimizer = HybridMuonAdamW(
+                [p for p in student.parameters() if p.requires_grad], lr=lr, weight_decay=wd
+            )
         else:
-            optimizer = torch.optim.AdamW(student.parameters(), lr=lr, weight_decay=wd)
+            optimizer = torch.optim.AdamW(
+                [p for p in student.parameters() if p.requires_grad], lr=lr, weight_decay=wd
+            )
 
         kd_alpha = float(args.kd_alpha)
         max_steps = int(args.max_steps or cfg.get("max_steps", 100))
         batch_size = int(args.per_device_train_batch_size or cfg.get("per_device_train_batch_size", 1))
         grad_accum = max(1, int(args.gradient_accumulation_steps or cfg.get("gradient_accumulation_steps", 1)))
         save_every = int(getattr(t_args, "save_steps", 0) or 0)
-        save_limit = int(getattr(t_args, "save_total_limit", 2) or 2)
+        raw_save_lim = getattr(t_args, "save_total_limit", None)
+        save_limit = 2 if raw_save_lim is None else int(raw_save_lim)
         chunk_sz = int(getattr(t_args, "logits_chunk_size", 1024))
         data_iter = iter(train_dataset)
         rank_zero = bool(runtime.is_primary_process)

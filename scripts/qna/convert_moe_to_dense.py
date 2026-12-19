@@ -40,8 +40,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--reap-weight",
         type=float,
-        default=0.5,
-        help="Weighting exponent for REAP importance in gld_reap (DO-ACP).",
+        default=1.0,
+        help="Weighting exponent for REAP importance in gld_reap (DO-ACP; 1.0 matches upstream sqrt(I)).",
     )
     parser.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default="bf16")
     parser.add_argument(

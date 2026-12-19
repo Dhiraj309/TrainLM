@@ -43,7 +43,9 @@ def test_aimer_scoring_sign_all_zero_and_nan() -> None:
 def test_gld_reap_pure_pruning_and_down_proj_scaling() -> None:
     torch = pytest.importorskip("torch")
     from trainlm.qna.moe_convert import (
+        build_importance_weighted_gram,
         compute_down_proj_scale,
+        compute_reap_from_gram,
         select_experts_gld_reap,
         select_experts_gram_logdet,
     )
@@ -58,12 +60,26 @@ def test_gld_reap_pure_pruning_and_down_proj_scaling() -> None:
         ]
     )
     selected_gd = select_experts_gram_logdet(gram, keep_k=3)
-    # Must pick both orthogonal experts (2, 3) and exactly one of (0, 1).
+    # Must pick both orthogonal experts (2, 3) and exactly one of (0, 1) in selection order.
     assert 2 in selected_gd and 3 in selected_gd and len(selected_gd) == 3
 
     reap_scores = [0.2, 1.0, 0.9, 0.8]
-    selected_gld = select_experts_gld_reap(reap_scores, gram, keep_k=3, reap_weight=0.5)
-    assert 1 in selected_gld and 2 in selected_gld and 3 in selected_gld
+    # Exact upstream K_{ij} = sqrt(I_i * I_j) * G_{ij} symmetrized in FP64.
+    k_mat = build_importance_weighted_gram(gram, reap_scores)
+    assert k_mat.dtype == torch.float64
+    assert torch.allclose(k_mat, k_mat.T)
+    assert k_mat[1, 1].item() == pytest.approx(1.0)
+    assert k_mat[0, 1].item() == pytest.approx((0.2 * 1.0) ** 0.5)
+
+    selected_gld = select_experts_gld_reap(reap_scores, gram, keep_k=3, reap_weight=1.0)
+    # First picked expert must be highest K diagonal (index 1: 1.0*1.0=1.0), then 2 (0.9), then 3 (0.8).
+    assert selected_gld == [1, 2, 3]
+
+    # Exact upstream compute_reap_scores(importance, gram) -> normalized conditional_prob * sqrt(diag(G)).
+    reap_proxy = compute_reap_from_gram([1.0, 2.0, 1.0, 0.0], torch.diag(torch.tensor([1.0, 4.0, 9.0, 16.0])))
+    assert sum(reap_proxy) == pytest.approx(1.0, abs=1e-6)
+    assert reap_proxy[1] == pytest.approx(4.0 / 8.0, abs=1e-6)
+    assert reap_proxy[3] == 0.0
 
     scale_norm = compute_down_proj_scale(num_experts_per_tok=8, keep_k=8, norm_topk_prob=True)
     assert scale_norm == pytest.approx(1.0 / 8.0)
@@ -143,6 +159,7 @@ def test_olmoe_to_single_expert_dense_round_trip(tmp_path: Path) -> None:
         num_experts_per_tok=2,
         norm_topk_prob=False,
         max_position_embeddings=64,
+        eos_token_id=2,
     )
     src_model = OlmoeForCausalLM(src_cfg)
     src_dir = tmp_path / "olmoe_src"
@@ -177,17 +194,28 @@ def test_safetensors_index_reader_streaming(tmp_path: Path) -> None:
     save_file = pytest.importorskip("safetensors.torch").save_file
     from trainlm.qna.moe_convert import SafetensorsIndexReader
 
-    s1 = tmp_path / "model-00001-of-00002.safetensors"
-    s2 = tmp_path / "model-00002-of-00002.safetensors"
+    sharded_dir = tmp_path / "sharded"
+    sharded_dir.mkdir()
+    s1 = sharded_dir / "model-00001-of-00002.safetensors"
+    s2 = sharded_dir / "model-00002-of-00002.safetensors"
     save_file({"a": torch.arange(4, dtype=torch.float32)}, str(s1))
     save_file({"b": torch.ones(2, 2, dtype=torch.float32)}, str(s2))
-    (tmp_path / "model.safetensors.index.json").write_text(
+    (sharded_dir / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {"a": s1.name, "b": s2.name}}),
         encoding="utf-8",
     )
 
-    reader = SafetensorsIndexReader(tmp_path)
+    reader = SafetensorsIndexReader(sharded_dir)
     assert reader.has_key("a") and reader.has_key("b")
     assert torch.equal(reader.get_tensor("a"), torch.arange(4, dtype=torch.float32))
     assert reader.get_tensor("b").shape == (2, 2)
     reader.release_shard_handles()
+
+    # Single-file model.safetensors path
+    single_dir = tmp_path / "single"
+    single_dir.mkdir()
+    save_file({"solo": torch.tensor([1.0, 2.0], dtype=torch.float32)}, str(single_dir / "model.safetensors"))
+    single_reader = SafetensorsIndexReader(single_dir)
+    assert single_reader.has_key("solo")
+    assert torch.equal(single_reader.get_tensor("solo"), torch.tensor([1.0, 2.0], dtype=torch.float32))
+    single_reader.release_shard_handles()

@@ -82,6 +82,8 @@ def test_override_moe_teacher_top_k_restores_routing() -> None:
         def __init__(self) -> None:
             super().__init__()
             self.top_k = 8
+            self.top_k_experts = 8
+            self.flag = True
 
     class _DummyMoE(torch.nn.Module):
         def __init__(self) -> None:
@@ -93,5 +95,16 @@ def test_override_moe_teacher_top_k_restores_routing() -> None:
     with override_moe_teacher_top_k(moe, 16):
         assert moe.config.num_experts_per_tok == 16
         assert moe.router.top_k == 16
+        assert moe.router.top_k_experts == 16
     assert moe.config.num_experts_per_tok == 8
     assert moe.router.top_k == 8
+    assert moe.router.top_k_experts == 8
+
+    # Ensure restore runs cleanly even on exception.
+    with pytest.raises(RuntimeError, match="boom"):
+        with override_moe_teacher_top_k(moe, 16):
+            assert moe.router.top_k == 16
+            raise RuntimeError("boom")
+    assert moe.config.num_experts_per_tok == 8
+    assert moe.router.top_k == 8
+    assert moe.router.top_k_experts == 8

@@ -113,7 +113,12 @@ def test_sdpo_leakage_guard_and_step_smoke() -> None:
     trainer = NativeSDPOTrainer(model, tok, config=cfg)
     before_teacher = trainer.teacher_model.head.weight.detach().clone()
     opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
-    item = {"prompt": "Divide 1 by 0 safely.", "category": "python_trap", "expected_answer": "cannot_divide"}
+    item = {
+        "id": "sdpo-smoke-1",
+        "prompt": "Divide 1 by 0 safely.",
+        "category": "python_trap",
+        "expected_answer": "cannot_divide",
+    }
     metrics = trainer.step([item], opt, runner=_FakeRunner())
     assert metrics["empty_success_groups"] == 1.0
     assert metrics["fallback_used"] == 1.0

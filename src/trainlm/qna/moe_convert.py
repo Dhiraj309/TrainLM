@@ -130,70 +130,137 @@ def compute_reap_scores(
 ) -> list[float]:
     """Compute REAP (routing-weighted activation norm) importance per expert.
 
-    # TODO(verify-against-upstream): confirm exact REAP denominator
-    # (mean over routed tokens vs total tokens) against krafton-ai/moe-to-dense
-    # modules/expert_importance.py.
+    Matches upstream ``krafton-ai/moe-to-dense`` ``modules/expert_importance.py``
+    conditional-mean convention: divides accumulated routed signal by per-expert
+    ``selected_count`` (returning ``0.0`` when an expert was never routed).
     """
     import torch
 
     r_sum = router_weight_sum.detach().float()
     a_sum = activation_norm_weighted_sum.detach().float()
-    counts = token_counts.detach().float().clamp(min=1.0)
-    # Default: mean routing-weighted activation norm when routed, scaled by activation frequency proxy.
-    scores = torch.where(token_counts.detach().float() > 0, a_sum / counts, torch.zeros_like(r_sum))
+    raw_counts = token_counts.detach().float()
+    counts = raw_counts.clamp(min=1.0)
+    scores = torch.where(raw_counts > 0, a_sum / counts, torch.zeros_like(r_sum))
     if not torch.isfinite(scores).all():
         raise ValueError("Non-finite REAP score encountered.")
     return [float(x) for x in scores.cpu().tolist()]
+
+
+def compute_reap_from_gram(
+    importance_scores: Any,
+    gram_matrix: Any,
+    *,
+    normalize: bool = True,
+) -> list[float]:
+    """Compute upstream REAP proxy: ``conditional_prob * sqrt(diag(G))``.
+
+    Directly mirrors ``modules/gram_logdet.py:compute_reap_scores`` in
+    ``krafton-ai/moe-to-dense`` (normalizing to sum to 1 when ``normalize=True``).
+    """
+    import torch
+
+    imp = torch.as_tensor(importance_scores, dtype=torch.float32).detach().cpu()
+    g = gram_matrix.detach().float().cpu()
+    if g.ndim != 2 or g.shape[0] != g.shape[1] or g.shape[0] != imp.numel():
+        raise ValueError(
+            f"Incompatible shapes: importance {tuple(imp.shape)}, gram {tuple(g.shape)}."
+        )
+    if not torch.isfinite(imp).all() or not torch.isfinite(g).all():
+        raise ValueError("Non-finite values in importance_scores or gram_matrix.")
+    act_norm = torch.diag(g).clamp(min=0.0).sqrt()
+    scores = imp.clamp(min=0.0) * act_norm
+    if normalize:
+        total = float(scores.sum().item())
+        scores = scores / total if total > 0.0 else torch.ones_like(scores) / max(1, scores.numel())
+    return [float(x) for x in scores.tolist()]
+
+
+def build_importance_weighted_gram(
+    gram_matrix: Any,
+    importance_scores: Sequence[float] | Any,
+    *,
+    reap_weight: float = 1.0,
+) -> Any:
+    """Build upstream DO-ACP importance-weighted Gram matrix ``K_{ij} = sqrt(I_i * I_j) * G_{ij}``.
+
+    Mirrors ``modules/gram_logdet.py:build_importance_weighted_gram`` in
+    ``krafton-ai/moe-to-dense`` (symmetrized ``(K + K.T) / 2``, PSD in FP64).
+    ``reap_weight=1.0`` (default) matches exact upstream ``sqrt(I)``.
+    """
+    import torch
+
+    g = gram_matrix.detach().double().cpu()
+    imp = torch.as_tensor(importance_scores, dtype=torch.float64).detach().cpu()
+    if g.ndim != 2 or g.shape[0] != g.shape[1] or g.shape[0] != imp.numel():
+        raise ValueError(
+            f"Gram matrix shape {tuple(g.shape)} must match len(importance_scores)={imp.numel()}."
+        )
+    if not torch.isfinite(imp).all() or not torch.isfinite(g).all():
+        raise ValueError("Non-finite values in importance_scores or gram_matrix.")
+    w = imp.clamp(min=0.0).pow(0.5 * float(reap_weight))
+    k_mat = g * w.unsqueeze(0) * w.unsqueeze(1)
+    return (k_mat + k_mat.T) * 0.5
 
 
 def select_experts_gram_logdet(
     gram_matrix: Any,
     keep_k: int,
     *,
-    eps: float = 1e-6,
+    lambda_reg: float | None = None,
+    eps: float | None = None,
 ) -> list[int]:
-    """Greedy submodular D-optimal expert selection maximizing ``log det(G_S + eps * I)``.
+    """Greedy Schur-complement maximization of ``log det(K_S + lambda_reg * I)``.
 
-    # TODO(verify-against-upstream): verify exact ridge ``eps``, centering/normalization,
-    # and tie-break order against krafton-ai/moe-to-dense modules/gram_logdet*.py.
+    Aligned with upstream ``krafton-ai/moe-to-dense`` ``modules/gram_logdet.py:gram_logdet_greedy``:
+    - Computes in ``float64`` for numerical stability.
+    - Defaults ``lambda_reg = max(mean(diag(K)) / keep_k, 1e-10)`` when unset.
+    - Uses Schur complement ``K[e,e] + lambda_reg - K_eS (K_SS + lambda_reg I)^{-1} K_Se``.
+    - Returns the ``keep_k`` selected expert indices in **selection order** (first = most valuable).
     """
     import torch
 
-    g = gram_matrix.detach().float().cpu()
-    if g.ndim != 2 or g.shape[0] != g.shape[1]:
-        raise ValueError(f"Expected square Gram matrix [E, E], got {tuple(g.shape)}.")
-    num_experts = int(g.shape[0])
+    k_mat = gram_matrix.detach().double().cpu()
+    if k_mat.ndim != 2 or k_mat.shape[0] != k_mat.shape[1]:
+        raise ValueError(f"Expected square Gram matrix [E, E], got {tuple(k_mat.shape)}.")
+    num_experts = int(k_mat.shape[0])
     if keep_k <= 0 or keep_k > num_experts:
         raise ValueError(f"keep_k={keep_k} must be in [1, {num_experts}].")
-    if not torch.isfinite(g).all():
+    if not torch.isfinite(k_mat).all():
         raise ValueError("Non-finite values in Gram matrix.")
+
+    reg = lambda_reg if lambda_reg is not None else eps
+    if reg is None:
+        reg = float(k_mat.diag().mean().item()) / float(keep_k)
+    reg = max(float(reg), 1e-10)
 
     selected: list[int] = []
     remaining = set(range(num_experts))
-    eye_cache = torch.eye(num_experts, dtype=torch.float32)
-    g_reg = g + float(eps) * eye_cache
 
-    current_logdet = 0.0
     for _ in range(keep_k):
-        best_idx = -1
         best_gain = -float("inf")
-        for cand in sorted(remaining):
-            trial = selected + [cand]
-            sub = g_reg[trial][:, trial]
-            sign, ld = torch.linalg.slogdet(sub)
-            val = float(ld.item()) if float(sign.item()) > 0 else -float("inf")
-            gain = val - current_logdet
-            if gain > best_gain:
-                best_gain = gain
-                best_idx = cand
-        if best_idx < 0:
-            best_idx = min(remaining)
-        selected.append(best_idx)
-        remaining.remove(best_idx)
-        sub = g_reg[selected][:, selected]
-        sign, ld = torch.linalg.slogdet(sub)
-        current_logdet = float(ld.item()) if float(sign.item()) > 0 else current_logdet
-    return sorted(selected)
+        best_e = -1
+        if not selected:
+            for e in sorted(remaining):
+                gain = float(torch.log((k_mat[e, e] + reg).clamp(min=1e-30)).item())
+                if gain > best_gain:
+                    best_gain = gain
+                    best_e = e
+        else:
+            s_idx = selected
+            k_ss = k_mat[s_idx][:, s_idx] + reg * torch.eye(len(s_idx), dtype=k_mat.dtype)
+            k_ss_inv = torch.linalg.inv(k_ss)
+            for e in sorted(remaining):
+                k_es = k_mat[e, s_idx]
+                schur = k_mat[e, e] + reg - k_es @ k_ss_inv @ k_es
+                gain = float(torch.log(schur.clamp(min=1e-30)).item())
+                if gain > best_gain:
+                    best_gain = gain
+                    best_e = e
+        if best_e < 0:
+            best_e = min(remaining)
+        selected.append(best_e)
+        remaining.remove(best_e)
+    return selected
 
 
 def select_experts_gld_reap(
@@ -201,38 +268,19 @@ def select_experts_gld_reap(
     gram_matrix: Any,
     keep_k: int,
     *,
-    eps: float = 1e-6,
-    reap_weight: float = 0.5,
+    eps: float | None = None,
+    reap_weight: float = 1.0,
 ) -> list[int]:
-    """DO-ACP (``gld_reap``): greedy submodular selection combining Gram log-det and REAP.
+    """DO-ACP (``gld_reap``): greedy D-optimal selection on ``K_{ij} = sqrt(I_i * I_j) * G_{ij}``.
 
-    # TODO(verify-against-upstream): verify exact combination formula (additive log-gain
-    # + weighted REAP vs multiplicative scaling ``G = diag(s) G_norm diag(s)``) and default
-    # ``reap_weight`` against krafton-ai/moe-to-dense modules/gram_logdet*.py.
+    Aligned with upstream ``krafton-ai/moe-to-dense`` ``modules/gram_logdet.py``:
+    builds the symmetrized importance-weighted Gram matrix without correlation
+    normalization and runs FP64 Schur-complement greedy selection.
     """
-    import torch
-
-    g = gram_matrix.detach().float().cpu()
-    num_experts = len(reap_scores)
-    if g.shape != (num_experts, num_experts):
-        raise ValueError(
-            f"Gram matrix shape {tuple(g.shape)} must match len(reap_scores)={num_experts}."
-        )
-    if keep_k <= 0 or keep_k > num_experts:
-        raise ValueError(f"keep_k={keep_k} must be in [1, {num_experts}].")
-
-    s = torch.tensor(reap_scores, dtype=torch.float32)
-    if not torch.isfinite(s).all() or not torch.isfinite(g).all():
-        raise ValueError("Non-finite values in reap_scores or gram_matrix.")
-    s_max = float(s.max().item())
-    s_norm = s / s_max if s_max > 0.0 else torch.ones_like(s)
-
-    diag = torch.diag(g).clamp(min=eps).sqrt()
-    g_corr = g / (diag.unsqueeze(1) * diag.unsqueeze(0))
-    # Weight each expert's Gram row/column by normalized REAP importance proxy.
-    w = s_norm.clamp(min=eps).pow(float(reap_weight))
-    g_weighted = g_corr * (w.unsqueeze(1) * w.unsqueeze(0))
-    return select_experts_gram_logdet(g_weighted, keep_k, eps=eps)
+    k_mat = build_importance_weighted_gram(
+        gram_matrix, reap_scores, reap_weight=reap_weight
+    )
+    return select_experts_gram_logdet(k_mat, keep_k, lambda_reg=eps)
 
 
 def select_experts(
@@ -242,8 +290,8 @@ def select_experts(
     reap_scores: Sequence[float] | None = None,
     gram_matrix: Any | None = None,
     aimer_scores: Sequence[float] | None = None,
-    reap_weight: float = 0.5,
-    eps: float = 1e-6,
+    reap_weight: float = 1.0,
+    eps: float | None = None,
 ) -> tuple[list[int], list[float]]:
     """Dispatch expert selection by scoring method and return ``(selected_ids, score_list)``."""
     if scoring == "aimer":
@@ -258,7 +306,7 @@ def select_experts(
     if scoring == "gram_logdet":
         if gram_matrix is None:
             raise ValueError("gram_matrix required for scoring='gram_logdet'.")
-        sel = select_experts_gram_logdet(gram_matrix, keep_k, eps=eps)
+        sel = select_experts_gram_logdet(gram_matrix, keep_k, lambda_reg=eps)
         diag_scores = [float(x) for x in gram_matrix.detach().float().diag().cpu().tolist()]
         return sel, diag_scores
     if scoring == "gld_reap":
@@ -277,15 +325,20 @@ def compute_down_proj_scale(
     keep_k: int,
     norm_topk_prob: bool,
     mean_routing_weight_sum: float | None = None,
+    scaling: Literal["uniform", "proportional"] = "uniform",
 ) -> float:
     """Scale concatenated pure-pruned expert ``down_proj`` weights to approximate MoE routing.
 
-    # TODO(verify-against-upstream): confirm exact scaling rule for ``norm_topk_prob=True``
-    # vs ``False`` (e.g. ``1.0 / keep_k`` vs ``mean_routing_weight_sum / keep_k``) against
-    # krafton-ai/moe-to-dense modules/expert_merger.py.
+    Aligned with upstream ``krafton-ai/moe-to-dense`` ``modules/expert_merger.py``:
+    - ``scaling="uniform"`` scales each of the ``G = keep_k`` groups by ``1 / keep_k``
+      (or ``mean_routing_weight_sum / keep_k`` when unnormalized routing mass is supplied).
+    - When ``norm_topk_prob=False`` and no ``mean_routing_weight_sum`` is provided,
+      falls back to ``1 / num_experts_per_tok``.
     """
     if keep_k <= 0:
         raise ValueError(f"keep_k must be positive, got {keep_k}.")
+    if scaling not in {"uniform", "proportional"}:
+        raise ValueError(f"Unsupported scaling={scaling!r}; expected 'uniform' or 'proportional'.")
     if mean_routing_weight_sum is not None and mean_routing_weight_sum > 0.0:
         return float(mean_routing_weight_sum) / float(keep_k)
     if norm_topk_prob:
@@ -310,6 +363,64 @@ def _concat_pure_pruned_experts(
     return gate, up, down
 
 
+def _copy_expert_weights_into_module(
+    experts_mod: Any,
+    expert_idx: int,
+    gate_w: Any,
+    up_w: Any,
+    down_w: Any,
+) -> None:
+    """Copy concatenated ``(gate, up, down)`` weights into legacy ModuleList or v5 batched experts."""
+    import torch
+
+    # Legacy transformers <=4.x: nn.ModuleList of per-expert SwiGLU modules
+    if hasattr(experts_mod, "__getitem__"):
+        try:
+            exp = experts_mod[expert_idx]
+        except TypeError:
+            exp = None
+        if exp is not None and hasattr(exp, "gate_proj"):
+            exp.gate_proj.weight.copy_(gate_w)
+            exp.up_proj.weight.copy_(up_w)
+            exp.down_proj.weight.copy_(down_w)
+            return
+
+    # transformers 5.x batched OlmoeExperts: fused gate_up_proj [E, 2*I, H] (or [E, H, 2*I]) + down_proj
+    if hasattr(experts_mod, "gate_up_proj") and hasattr(experts_mod, "down_proj"):
+        gu_target = experts_mod.gate_up_proj[expert_idx]
+        d_target = experts_mod.down_proj[expert_idx]
+        gate_up = torch.cat([gate_w, up_w], dim=0)
+        if tuple(gu_target.shape) == tuple(gate_up.shape):
+            gu_target.copy_(gate_up)
+        elif tuple(gu_target.shape) == (gate_up.shape[1], gate_up.shape[0]):
+            gu_target.copy_(gate_up.T)
+        else:
+            raise ValueError(
+                f"Incompatible gate_up_proj shape: target {tuple(gu_target.shape)} vs {tuple(gate_up.shape)}."
+            )
+        if tuple(d_target.shape) == tuple(down_w.shape):
+            d_target.copy_(down_w)
+        elif tuple(d_target.shape) == (down_w.shape[1], down_w.shape[0]):
+            d_target.copy_(down_w.T)
+        else:
+            raise ValueError(
+                f"Incompatible down_proj shape: target {tuple(d_target.shape)} vs {tuple(down_w.shape)}."
+            )
+        return
+
+    # Fallback: separate batched 3D gate_proj / up_proj / down_proj tensors
+    if all(hasattr(experts_mod, attr) for attr in ("gate_proj", "up_proj", "down_proj")):
+        experts_mod.gate_proj[expert_idx].copy_(gate_w)
+        experts_mod.up_proj[expert_idx].copy_(up_w)
+        experts_mod.down_proj[expert_idx].copy_(down_w)
+        return
+
+    raise TypeError(
+        f"Unsupported experts module type {type(experts_mod).__name__!r}; "
+        "expected subscriptable ModuleList or batched gate_up_proj/down_proj parameters."
+    )
+
+
 def convert_qwen3_moe_to_dense(
     source_config: Any,
     reader: SafetensorsIndexReader,
@@ -318,7 +429,7 @@ def convert_qwen3_moe_to_dense(
     scoring: ScoringMethod = "gld_reap",
     keep_k: int | None = None,
     layer_stats: Mapping[int, Mapping[str, Any]] | None = None,
-    reap_weight: float = 0.5,
+    reap_weight: float = 1.0,
     dtype: Any | None = None,
     pre_distill_ppl: float | None = None,
 ) -> dict[str, Any]:
@@ -467,7 +578,7 @@ def convert_olmoe_to_dense(
     scoring: ScoringMethod = "gld_reap",
     keep_k: int | None = None,
     layer_stats: Mapping[int, Mapping[str, Any]] | None = None,
-    reap_weight: float = 0.5,
+    reap_weight: float = 1.0,
     dtype: Any | None = None,
     pre_distill_ppl: float | None = None,
 ) -> dict[str, Any]:
@@ -580,9 +691,7 @@ def convert_olmoe_to_dense(
                 for e in selected
             ]
             gate_w, up_w, down_w = _concat_pure_pruned_experts(triples, down_proj_scale=scale)
-            layer.mlp.experts[0].gate_proj.weight.copy_(gate_w)
-            layer.mlp.experts[0].up_proj.weight.copy_(up_w)
-            layer.mlp.experts[0].down_proj.weight.copy_(down_w)
+            _copy_expert_weights_into_module(layer.mlp.experts, 0, gate_w, up_w, down_w)
             del triples, gate_w, up_w, down_w
             records.append(
                 {
@@ -624,7 +733,7 @@ def convert_moe_checkpoint(
     scoring: ScoringMethod = "gld_reap",
     keep_k: int | None = None,
     layer_stats: Mapping[int, Mapping[str, Any]] | None = None,
-    reap_weight: float = 0.5,
+    reap_weight: float = 1.0,
     dtype: Any | None = None,
     pre_distill_ppl: float | None = None,
 ) -> dict[str, Any]:
@@ -667,8 +776,10 @@ __all__ = [
     "LayerConversionRecord",
     "SafetensorsIndexReader",
     "ScoringMethod",
+    "build_importance_weighted_gram",
     "compute_aimer_score",
     "compute_down_proj_scale",
+    "compute_reap_from_gram",
     "compute_reap_scores",
     "convert_moe_checkpoint",
     "convert_olmoe_to_dense",

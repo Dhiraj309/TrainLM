@@ -749,9 +749,10 @@ class override_moe_teacher_top_k:
             self._saved.append((cfg, "num_experts_per_tok", getattr(cfg, "num_experts_per_tok")))
             setattr(cfg, "num_experts_per_tok", self.teacher_top_k)
         for mod in self.teacher_model.modules():
-            for attr in ("top_k", "num_experts_per_tok"):
-                if hasattr(mod, attr) and isinstance(getattr(mod, attr), int):
-                    self._saved.append((mod, attr, getattr(mod, attr)))
+            for attr in ("top_k", "num_experts_per_tok", "top_k_experts"):
+                val = getattr(mod, attr, None)
+                if isinstance(val, int) and not isinstance(val, bool):
+                    self._saved.append((mod, attr, val))
                     setattr(mod, attr, self.teacher_top_k)
         return self.teacher_model
 

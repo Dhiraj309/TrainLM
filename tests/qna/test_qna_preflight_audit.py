@@ -166,7 +166,7 @@ def test_grpo_disjointness_eval_leak_rejection_and_stage3_4_mixing(tmp_path: Pat
         assert not has_ngram_overlap(item["prompt"], eval_ngrams, exact_prompts=exact_prompts)
 
     # Explicit eval benchmark passed to --grpo-dataset must raise ValueError unless --allow-eval-as-grpo
-    with pytest.raises(ValueError, match="Refusing to train GRPO/OPD directly on eval benchmark"):
+    with pytest.raises(ValueError, match=r"Refusing to train GRPO/OPD(?:/SDPO)? directly on eval benchmark"):
         posttrain_stage.main(["--mode", "grpo", "--grpo-dataset", str(eval_path), "--dry-run"])
 
     # prepare_data --stage grpo and --stage stage4 dry-run exports
