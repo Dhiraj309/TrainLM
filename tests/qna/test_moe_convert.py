@@ -177,10 +177,33 @@ def test_olmoe_to_single_expert_dense_round_trip(tmp_path: Path) -> None:
     # OLMoE q_norm/k_norm remain full-dim [hidden_size].
     assert dense.model.layers[0].self_attn.q_norm.weight.shape == (32,)
     assert dense.model.layers[0].self_attn.k_norm.weight.shape == (32,)
-    # Single-expert router softmax must output 1.0 cleanly.
-    gate_logits = dense.model.layers[0].mlp.gate(torch.randn(2, 32))
-    probs = torch.softmax(gate_logits, dim=-1)
-    assert torch.allclose(probs, torch.ones_like(probs), atol=1e-6)
+    # Single-expert OlmoeTopKRouter returns (router_logits, router_scores, router_indices).
+    router_out = dense.model.layers[0].mlp.gate(torch.randn(2, 32))
+    if isinstance(router_out, tuple):
+        assert len(router_out) == 3
+        router_logits, router_scores, router_indices = router_out
+        assert router_logits.shape == (2, 1) and torch.isfinite(router_logits).all()
+        assert torch.allclose(
+            torch.softmax(router_logits.float(), dim=-1),
+            torch.ones(2, 1),
+            atol=1e-6,
+        )
+        assert router_scores.shape == (2, 1)
+        assert torch.allclose(router_scores.float(), torch.ones(2, 1), atol=1e-6)
+        assert router_indices.shape == (2, 1)
+        assert torch.equal(router_indices, torch.zeros_like(router_indices))
+    else:
+        assert router_out.shape == (2, 1) and torch.isfinite(router_out).all()
+        assert torch.allclose(
+            torch.softmax(router_out.float(), dim=-1),
+            torch.ones(2, 1),
+            atol=1e-6,
+        )
+
+    with torch.no_grad():
+        det_out = dense(torch.tensor([[1, 2, 3, 4]]), output_router_logits=False)
+    assert det_out.logits.shape == (1, 4, 64)
+    assert torch.isfinite(det_out.logits).all()
 
     x = torch.randint(0, 64, (1, 6))
     with torch.no_grad():
