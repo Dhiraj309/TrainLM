@@ -60,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("--input-jsonl is required unless --dry-run is set.")
     tok = AutoTokenizer.from_pretrained(args.teacher_model, trust_remote_code=True)
     model = AutoModelForCausalLM.from_pretrained(
-        args.teacher_model, torch_dtype=torch.bfloat16, device_map="auto", trust_remote_code=True
+        args.teacher_model, dtype=torch.bfloat16, device_map="auto", trust_remote_code=True
     )
     model.eval()
 

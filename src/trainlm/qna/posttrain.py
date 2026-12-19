@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 from typing import Any, Literal
+import warnings
 
 from .data_prep import encode_sft_trajectory
 from .eval_harness import QnAItemGrade, build_mock_search_backend_for_item, grade_qna_prediction
@@ -14,7 +15,7 @@ from .presets import prepare_qna_model_for_device
 from .tool_loop import ToolLoopRunner, ToolLoopTrace
 
 PreferenceMode = Literal["simpo", "dpo", "apo_zero"]
-PostTrainMode = Literal["simpo", "dpo", "apo_zero", "grpo", "opd"]
+PostTrainMode = Literal["simpo", "dpo", "apo_zero", "grpo", "opd", "sdpo"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,12 +100,66 @@ class OPDConfig:
     gradient_checkpointing: bool = False
     teacher_offload_to_cpu: bool = False
     compile_decode: bool = False
+    exopd_lambda: float = 1.0
+    kl_chunk_size: int = 1024
+    kl_mode: Literal["reverse_kl", "forward_kl", "jsd"] = "reverse_kl"
+    jsd_alpha: float = 0.5
+    kd_top_k: int | None = None
 
     def __post_init__(self) -> None:
         if self.max_new_tokens < 4:
             raise ValueError("max_new_tokens must be >= 4.")
         if self.max_steps < 1:
             raise ValueError("max_steps must be >= 1.")
+        if self.kl_chunk_size < 1:
+            raise ValueError("kl_chunk_size must be >= 1.")
+        if self.kl_mode not in {"reverse_kl", "forward_kl", "jsd"}:
+            raise ValueError(f"Unsupported kl_mode={self.kl_mode!r}.")
+        if self.exopd_lambda >= 1.5:
+            warnings.warn(
+                f"exopd_lambda={self.exopd_lambda} >= 1.5 can destabilize on-policy distillation; "
+                "recommended ExOPD value is 1.25 (1.0 for standard OPD).",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class SDPOConfig:
+    group_size: int = 4
+    max_new_tokens: int = 160
+    max_tool_hops: int = 2
+    temperature: float = 0.7
+    learning_rate: float = 1e-6
+    weight_decay: float = 0.0
+    max_grad_norm: float = 1.0
+    optim: str = "adamw_torch"
+    max_steps: int = 100
+    device: str = "auto"
+    dtype: str = "auto"
+    gradient_checkpointing: bool = False
+    compile_decode: bool = False
+    teacher_model_kind: Literal["ema", "live", "base"] = "ema"
+    teacher_update_rate: float = 0.05
+    teacher_sync_steps: int = 1
+    top_k: int = 64
+    jsd_alpha: float = 0.5
+    kl_chunk_size: int = 1024
+    empty_success_fallback: Literal["traceback_teacher", "grpo", "skip"] = "traceback_teacher"
+    include_environment_feedback: bool = True
+    overlong_penalty: float = 0.25
+
+    def __post_init__(self) -> None:
+        if self.group_size < 2:
+            raise ValueError("SDPO group_size must be >= 2.")
+        if self.teacher_model_kind not in {"ema", "live", "base"}:
+            raise ValueError(f"Unsupported teacher_model_kind={self.teacher_model_kind!r}.")
+        if not (0.0 <= self.jsd_alpha <= 1.0):
+            raise ValueError("jsd_alpha must be in [0, 1].")
+        if self.empty_success_fallback not in {"traceback_teacher", "grpo", "skip"}:
+            raise ValueError(f"Unsupported empty_success_fallback={self.empty_success_fallback!r}.")
+        if self.kl_chunk_size < 1:
+            raise ValueError("kl_chunk_size must be >= 1.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -741,8 +796,108 @@ class ToolGRPOTrainer:
         }
 
 
+def assert_no_privileged_leak(
+    student_prompt: str,
+    privileged_context: str,
+    *,
+    gold_answer: str | None = None,
+) -> None:
+    """Guard hook ensuring privileged feedback / gold answers never leak into student inputs."""
+    ctx = privileged_context.strip()
+    if ctx and ctx in student_prompt:
+        raise ValueError(
+            "SDPO leakage guard: privileged_context appeared inside student_prompt."
+        )
+    if gold_answer is not None:
+        gold = str(gold_answer).strip()
+        if len(gold) >= 6 and gold in student_prompt:
+            raise ValueError(
+                "SDPO leakage guard: gold answer appeared inside student_prompt."
+            )
+
+
+def _chunked_exopd_loss(
+    s_logits: Any,
+    t_logits: Any,
+    valid_mask: Any,
+    *,
+    ref_logits: Any | None = None,
+    exopd_lambda: float = 1.0,
+    kl_mode: str = "reverse_kl",
+    jsd_alpha: float = 0.5,
+    chunk_size: int = 1024,
+) -> tuple[Any, float]:
+    """Compute chunked OPD / ExOPD loss without materializing full ``[B, T, V]`` FP32 tensors.
+
+    Implements per-token ExOPD cost:
+        ``C_t = (log pi_theta - log pi_T) - (lambda - 1) * (log pi_T - log pi_ref)``
+    Under ``kl_mode='reverse_kl'`` (default), returns ``E_{pi_theta}[C_t]`` averaged over
+    valid supervised tokens and the mean reward correction ``E_{pi_theta}[log pi_T - log pi_ref]``.
+    """
+    import torch
+    import torch.nn.functional as F
+    from trainlm.tasks.chunked_loss import _topk_divergence_terms
+
+    s_flat = s_logits[:, :-1, :].reshape(-1, s_logits.shape[-1])
+    t_flat = t_logits[:, :-1, :].reshape(-1, t_logits.shape[-1])
+    r_flat = ref_logits[:, :-1, :].reshape(-1, ref_logits.shape[-1]) if ref_logits is not None else None
+    m_flat = valid_mask.reshape(-1).to(dtype=torch.float32)
+
+    lam = float(exopd_lambda)
+    if abs(lam - 1.0) > 1e-12 and r_flat is None:
+        raise ValueError("ref_model (ref_logits) is required when exopd_lambda != 1.0.")
+
+    step = max(1, int(chunk_size))
+    loss_sum = s_flat.new_zeros((), dtype=torch.float32)
+    reward_sum = 0.0
+    zeros_cache: dict[int, Any] = {}
+
+    for start in range(0, s_flat.shape[0], step):
+        stop = min(start + step, s_flat.shape[0])
+        m_c = m_flat[start:stop]
+        if float(m_c.sum().item()) == 0.0:
+            continue
+        s_c = s_flat[start:stop].float()
+        t_c = t_flat[start:stop].to(device=s_c.device).float()
+        s_logp = F.log_softmax(s_c, dim=-1)
+        with torch.no_grad():
+            t_logp = F.log_softmax(t_c, dim=-1)
+            p_k = t_logp.exp()
+        q_k = s_logp.exp()
+        z = zeros_cache.get(stop - start)
+        if z is None:
+            z = s_c.new_zeros((stop - start,), dtype=torch.float32)
+            zeros_cache[stop - start] = z
+
+        tok_div = _topk_divergence_terms(
+            p_k,
+            t_logp,
+            q_k,
+            s_logp,
+            z,
+            z,
+            kl_mode=kl_mode,
+            alpha=jsd_alpha,
+            beta=1.0,
+        )
+        if abs(lam - 1.0) > 1e-12 and r_flat is not None:
+            with torch.no_grad():
+                r_c = r_flat[start:stop].to(device=s_c.device).float()
+                ref_logp = F.log_softmax(r_c, dim=-1)
+                reward_diff = t_logp - ref_logp
+            tok_r = (q_k * reward_diff).sum(dim=-1)
+            tok_cost = tok_div - (lam - 1.0) * tok_r
+            reward_sum += float((tok_r.detach() * m_c).sum().item())
+        else:
+            tok_cost = tok_div
+        loss_sum = loss_sum + (tok_cost * m_c).sum()
+
+    denom = float(m_flat.sum().clamp(min=1.0).item())
+    return loss_sum, reward_sum / denom
+
+
 class OnPolicyDistillationTrainer:
-    """On-policy reverse-KL distillation from a frozen teacher over student ToolLoopRunner rollouts."""
+    """On-policy chunked KL / ExOPD distillation from a frozen teacher over student ToolLoopRunner rollouts."""
 
     def __init__(
         self,
@@ -751,6 +906,7 @@ class OnPolicyDistillationTrainer:
         tokenizer: Any,
         *,
         config: OPDConfig | None = None,
+        ref_model: Any | None = None,
     ) -> None:
         import torch
 
@@ -762,12 +918,19 @@ class OnPolicyDistillationTrainer:
             gradient_checkpointing=self.config.gradient_checkpointing,
         )
         self.teacher_model = teacher_model
+        self.ref_model = ref_model
         self.tokenizer = tokenizer
         if isinstance(self.teacher_model, torch.nn.Module):
             self.teacher_model.eval()
             teacher_dev = torch.device("cpu") if self.config.teacher_offload_to_cpu else self.device
             self.teacher_model = self.teacher_model.to(device=teacher_dev, dtype=self.dtype)
             for p in self.teacher_model.parameters():
+                p.requires_grad_(False)
+        if isinstance(self.ref_model, torch.nn.Module):
+            self.ref_model.eval()
+            ref_dev = torch.device("cpu") if self.config.teacher_offload_to_cpu else self.device
+            self.ref_model = self.ref_model.to(device=ref_dev, dtype=self.dtype)
+            for p in self.ref_model.parameters():
                 p.requires_grad_(False)
 
     def _model_device(self) -> Any:
@@ -778,11 +941,11 @@ class OnPolicyDistillationTrainer:
         except StopIteration:
             return getattr(self, "device", torch.device("cpu"))
 
-    def _teacher_device(self) -> Any:
+    def _module_device(self, mod: Any) -> Any:
         import torch
 
         try:
-            return next(self.teacher_model.parameters()).device
+            return next(mod.parameters()).device
         except StopIteration:
             return torch.device("cpu")
 
@@ -793,9 +956,8 @@ class OnPolicyDistillationTrainer:
         *,
         runner: ToolLoopRunner | None = None,
     ) -> dict[str, float]:
-        """Generate student rollouts and minimize token-level reverse KL against frozen teacher."""
+        """Generate student rollouts and minimize chunked KL / ExOPD objective against teacher."""
         import torch
-        import torch.nn.functional as F
 
         active_runner = runner or ToolLoopRunner(
             self.model,
@@ -806,7 +968,8 @@ class OnPolicyDistillationTrainer:
             compile_decode=self.config.compile_decode,
         )
         device = self._model_device()
-        teacher_device = self._teacher_device()
+        teacher_device = self._module_device(self.teacher_model)
+        ref_device = self._module_device(self.ref_model) if self.ref_model is not None else device
 
         encoded_rollouts: list[tuple[Any, Any, Any, int]] = []
         total_supervised_tokens = 0
@@ -826,32 +989,45 @@ class OnPolicyDistillationTrainer:
         self.model.train()
         optimizer.zero_grad(set_to_none=True)
         total_kl = 0.0
+        total_reward_corr = 0.0
         if total_supervised_tokens > 0:
             for inp, lbl, msk, _cnt in encoded_rollouts:
                 s_out = self.model(input_ids=inp, use_cache=False)
                 s_logits = s_out.logits if hasattr(s_out, "logits") else s_out[0]
                 with torch.no_grad():
                     t_out = self.teacher_model(input_ids=inp.to(teacher_device), use_cache=False)
-                    t_logits = (t_out.logits if hasattr(t_out, "logits") else t_out[0]).to(device)
+                    t_logits = t_out.logits if hasattr(t_out, "logits") else t_out[0]
+                    ref_logits = None
+                    if self.ref_model is not None and abs(float(self.config.exopd_lambda) - 1.0) > 1e-12:
+                        r_out = self.ref_model(input_ids=inp.to(ref_device), use_cache=False)
+                        ref_logits = r_out.logits if hasattr(r_out, "logits") else r_out[0]
 
-                s_shift = s_logits[:, :-1, :].float()
-                t_shift = t_logits[:, :-1, :].float()
                 valid = (lbl[:, 1:].ne(-100)) & (msk[:, 1:].to(dtype=torch.bool))
-                s_logp = F.log_softmax(s_shift, dim=-1)
-                t_logp = F.log_softmax(t_shift, dim=-1)
-                s_prob = s_logp.exp()
-                tok_rkl = (s_prob * (s_logp - t_logp)).sum(dim=-1) * valid
-                loss = tok_rkl.sum() / float(total_supervised_tokens)
+                loss_sum, r_corr = _chunked_exopd_loss(
+                    s_logits,
+                    t_logits,
+                    valid,
+                    ref_logits=ref_logits,
+                    exopd_lambda=self.config.exopd_lambda,
+                    kl_mode=self.config.kl_mode,
+                    jsd_alpha=self.config.jsd_alpha,
+                    chunk_size=self.config.kl_chunk_size,
+                )
+                loss = loss_sum / float(total_supervised_tokens)
                 loss.backward()
                 total_kl += float(loss.detach().item())
+                total_reward_corr += r_corr
 
             if self.config.max_grad_norm > 0.0:
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
             optimizer.step()
 
+        denom = max(1, len(encoded_rollouts))
         return {
             "loss": total_kl,
             "reverse_kl": total_kl,
+            "exopd_lambda": float(self.config.exopd_lambda),
+            "mean_reward_correction": total_reward_corr / denom,
             "rollouts": float(len(encoded_rollouts)),
             "supervised_tokens": float(total_supervised_tokens),
         }
@@ -862,7 +1038,7 @@ class OnPolicyDistillationTrainer:
         *,
         runner: ToolLoopRunner | None = None,
     ) -> dict[str, Any]:
-        """Run ``config.max_steps`` on-policy distillation updates."""
+        """Run ``config.max_steps`` on-policy distillation / ExOPD updates."""
         if not items:
             raise ValueError("OPD requires at least one prompt item.")
         optimizer = _build_stage4_optimizer(
@@ -883,6 +1059,259 @@ class OnPolicyDistillationTrainer:
             "steps": len(history),
             "final_loss": history[-1]["loss"],
             "final_reverse_kl": history[-1]["reverse_kl"],
+            "exopd_lambda": float(self.config.exopd_lambda),
+            "history": history,
+        }
+
+
+class NativeSDPOTrainer:
+    """Native Self-Distillation Policy Optimization (SDPO) trainer reusing ToolLoopRunner tracebacks.
+
+    Uses an ``ema`` (default), ``live``, or ``base`` self-teacher conditioned on
+    privileged environment feedback (Python tracebacks / successful rollout hints),
+    distilled into the student via chunked Top-K + tail-bucket JSD.
+    """
+
+    def __init__(
+        self,
+        model: Any,
+        tokenizer: Any,
+        *,
+        config: SDPOConfig | None = None,
+    ) -> None:
+        from copy import deepcopy
+        import torch
+
+        self.config = config or SDPOConfig()
+        self.model, self.device, self.dtype = prepare_qna_model_for_device(
+            model,
+            device=self.config.device,
+            dtype=self.config.dtype,
+            gradient_checkpointing=self.config.gradient_checkpointing,
+        )
+        self.tokenizer = tokenizer
+        self._step_count = 0
+        if self.config.teacher_model_kind == "live":
+            self.teacher_model = self.model
+        else:
+            self.teacher_model = deepcopy(self.model).to(device=self.device, dtype=self.dtype)
+            self.teacher_model.eval()
+            for p in self.teacher_model.parameters():
+                p.requires_grad_(False)
+
+    def sync_ema_teacher(self) -> None:
+        """EMA-update self-teacher weights from student when ``teacher_model_kind='ema'``."""
+        import torch
+
+        if self.config.teacher_model_kind != "ema":
+            return
+        rate = float(self.config.teacher_update_rate)
+        with torch.no_grad():
+            for p_t, p_s in zip(self.teacher_model.parameters(), self.model.parameters(), strict=True):
+                p_t.data.mul_(1.0 - rate).add_(p_s.data, alpha=rate)
+
+    def _model_device(self) -> Any:
+        import torch
+
+        try:
+            return next(self.model.parameters()).device
+        except StopIteration:
+            return getattr(self, "device", torch.device("cpu"))
+
+    @staticmethod
+    def _build_privileged_feedback(
+        item: Mapping[str, Any],
+        traces: Sequence[ToolLoopTrace],
+        scores: Sequence[RolloutScore],
+    ) -> tuple[str, bool]:
+        """Collect privileged context from successful rollouts and/or sandbox tracebacks."""
+        success_idx = [i for i, s in enumerate(scores) if s.grade.passed]
+        has_success = len(success_idx) > 0
+        parts: list[str] = []
+        if has_success:
+            best = max(success_idx, key=lambda i: scores[i].reward)
+            parts.append(f"Reference successful attempt:\n{traces[best].raw_assistant_text}")
+        if item.get("privileged_context"):
+            parts.append(str(item["privileged_context"]))
+        for tr in traces:
+            for ev in tr.events:
+                if not ev.ok and ev.output:
+                    parts.append(f"Environment error ({ev.tool}):\n{ev.output}")
+        return "\n\n".join(parts).strip(), has_success
+
+    def step(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        optimizer: Any,
+        *,
+        runner: ToolLoopRunner | None = None,
+    ) -> dict[str, float]:
+        import torch
+        from trainlm.tasks.chunked_loss import chunked_teacher_student_kl_loss
+
+        active_runner = runner or ToolLoopRunner(
+            self.model,
+            self.tokenizer,
+            max_new_tokens=self.config.max_new_tokens,
+            max_tool_hops=self.config.max_tool_hops,
+            temperature=self.config.temperature,
+            compile_decode=self.config.compile_decode,
+        )
+        device = self._model_device()
+        self.model.train()
+        optimizer.zero_grad(set_to_none=True)
+
+        total_loss = 0.0
+        total_supervised_tokens = 0
+        empty_success_groups = 0
+        fallback_used = 0
+        reward_list: list[float] = []
+
+        for item in items:
+            student_prompt = str(item["prompt"])
+            backend = build_mock_search_backend_for_item(item)
+            traces: list[ToolLoopTrace] = []
+            scores: list[RolloutScore] = []
+            for _ in range(self.config.group_size):
+                tr = active_runner.run(student_prompt, search_backend=backend)
+                traces.append(tr)
+                scores.append(
+                    score_tool_rollout(item, tr, overlong_penalty=self.config.overlong_penalty)
+                )
+            rewards = [s.reward for s in scores]
+            reward_list.extend(rewards)
+
+            priv_ctx, has_success = self._build_privileged_feedback(item, traces, scores)
+            gold_ans = item.get("expected_answer") or item.get("gold_answer")
+            assert_no_privileged_leak(
+                student_prompt,
+                priv_ctx,
+                gold_answer=str(gold_ans) if gold_ans is not None else None,
+            )
+
+            if not has_success:
+                empty_success_groups += 1
+                if self.config.empty_success_fallback == "skip":
+                    continue
+                if self.config.empty_success_fallback == "grpo":
+                    fallback_used += 1
+                    advs = compute_grpo_advantages(rewards, group_size=self.config.group_size)
+                    for tr, adv in zip(traces, advs, strict=True):
+                        tensors = _encode_trace_tensors(tr, device)
+                        if tensors is None or abs(adv) < 1e-8:
+                            continue
+                        inp, lbl, msk = tensors
+                        out = self.model(input_ids=inp, use_cache=False)
+                        logits = out.logits if hasattr(out, "logits") else out[0]
+                        tok_logps, valid = _compute_masked_token_logps_and_mask(logits, lbl, msk)
+                        cnt = int(valid.sum().item())
+                        if cnt == 0:
+                            continue
+                        pg = -(tok_logps * float(adv)).sum() / float(cnt)
+                        pg.backward()
+                        total_loss += float(pg.detach().item())
+                        total_supervised_tokens += cnt
+                    continue
+                # default: "traceback_teacher" (proceed with traceback-reprompted self-teacher)
+                fallback_used += 1
+
+            reprompt_prefix = (
+                f"{student_prompt}\n\n[Feedback for self-correction]\n{priv_ctx}\n\n"
+                if priv_ctx and self.config.include_environment_feedback
+                else f"{student_prompt}\n\n"
+            )
+            prefix_ids = [int(t) for t in self.tokenizer.encode(reprompt_prefix, add_special_tokens=False)]
+
+            for tr in traces:
+                tensors = _encode_trace_tensors(tr, device)
+                if tensors is None:
+                    continue
+                inp, lbl, msk = tensors
+                valid = (lbl[:, 1:].ne(-100)) & (msk[:, 1:].to(dtype=torch.bool))
+                cnt = int(valid.sum().item())
+                if cnt == 0:
+                    continue
+                resp_len = len(tr.response_token_ids)
+                t_full_ids = prefix_ids + list(tr.response_token_ids)
+                t_inp = torch.tensor([t_full_ids], dtype=torch.long, device=device)
+
+                s_out = self.model(input_ids=inp, use_cache=False)
+                s_logits = s_out.logits if hasattr(s_out, "logits") else s_out[0]
+                with torch.no_grad():
+                    was_train = self.teacher_model.training
+                    if self.config.teacher_model_kind == "live":
+                        self.teacher_model.eval()
+                    t_out = self.teacher_model(input_ids=t_inp, use_cache=False)
+                    t_logits = t_out.logits if hasattr(t_out, "logits") else t_out[0]
+                    if self.config.teacher_model_kind == "live" and was_train:
+                        self.teacher_model.train()
+
+                # Align response completion token positions between student and reprompted teacher.
+                s_slice = s_logits[:, -(resp_len + 1) : -1, :]
+                t_slice = t_logits[:, -(resp_len + 1) : -1, :]
+                r_mask = torch.tensor([list(tr.response_loss_mask)], dtype=torch.float32, device=device)
+                # Run chunked Top-K + tail-bucket JSD directly on aligned logits (zero torch.eye allocation).
+                loss = chunked_teacher_student_kl_loss(
+                    s_slice,
+                    None,
+                    t_slice,
+                    teacher_weight=None,
+                    top_k=self.config.top_k,
+                    kl_mode="jsd",
+                    alpha=self.config.jsd_alpha,
+                    chunk_size=self.config.kl_chunk_size,
+                    mask=r_mask,
+                )
+                loss.backward()
+                total_loss += float(loss.detach().item())
+                total_supervised_tokens += cnt
+
+        if total_supervised_tokens > 0:
+            if self.config.max_grad_norm > 0.0:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+            optimizer.step()
+            self._step_count += 1
+            if (
+                self.config.teacher_model_kind == "ema"
+                and self._step_count % max(1, int(self.config.teacher_sync_steps)) == 0
+            ):
+                self.sync_ema_teacher()
+
+        return {
+            "loss": total_loss,
+            "mean_reward": sum(reward_list) / max(1, len(reward_list)),
+            "empty_success_groups": float(empty_success_groups),
+            "fallback_used": float(fallback_used),
+            "supervised_tokens": float(total_supervised_tokens),
+        }
+
+    def train(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        runner: ToolLoopRunner | None = None,
+    ) -> dict[str, Any]:
+        if not items:
+            raise ValueError("SDPO requires at least one prompt item.")
+        optimizer = _build_stage4_optimizer(
+            self.model,
+            optim=self.config.optim,
+            lr=self.config.learning_rate,
+            weight_decay=self.config.weight_decay,
+        )
+        history: list[dict[str, float]] = []
+        cursor = 0
+        for step_idx in range(1, self.config.max_steps + 1):
+            item = items[cursor % len(items)]
+            cursor += 1
+            metrics = self.step([item], optimizer, runner=runner)
+            history.append({"step": float(step_idx), **metrics})
+        return {
+            "mode": "sdpo",
+            "teacher_model_kind": self.config.teacher_model_kind,
+            "steps": len(history),
+            "final_loss": history[-1]["loss"],
+            "final_mean_reward": history[-1]["mean_reward"],
             "history": history,
         }
 
@@ -931,6 +1360,7 @@ def build_builtin_preference_pairs() -> list[dict[str, Any]]:
 
 __all__ = [
     "GRPOConfig",
+    "NativeSDPOTrainer",
     "OPDConfig",
     "OnPolicyDistillationTrainer",
     "PostTrainMode",
@@ -938,7 +1368,9 @@ __all__ = [
     "PreferenceMode",
     "PreferenceStageTrainer",
     "RolloutScore",
+    "SDPOConfig",
     "ToolGRPOTrainer",
+    "assert_no_privileged_leak",
     "build_builtin_preference_pairs",
     "collate_preference_batch",
     "compute_grpo_advantages",

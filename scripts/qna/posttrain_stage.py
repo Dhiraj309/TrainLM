@@ -37,7 +37,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Run Stage 4 post-training (SimPO, DPO, APO-zero, verifiable Tool-GRPO/DAPO, or OPD)."
     )
     parser.add_argument("--config", default=str(DEFAULT_STAGE4_CONFIG))
-    parser.add_argument("--mode", default=None, choices=("simpo", "dpo", "apo_zero", "grpo", "opd"))
+    parser.add_argument("--mode", default=None, choices=("simpo", "dpo", "apo_zero", "grpo", "opd", "sdpo"))
     parser.add_argument("--arch-preset", default="trainlm_qna_85m", choices=QNA_ARCH_PRESETS)
     parser.add_argument("--vocab-size", type=int, default=None)
     parser.add_argument(
@@ -47,9 +47,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Stage 3 SFT checkpoint (weights-only cross-device load).",
     )
-    parser.add_argument("--teacher-checkpoint", default=None, help="Frozen teacher checkpoint for --mode opd.")
+    parser.add_argument("--teacher-checkpoint", default=None, help="Frozen teacher checkpoint (HF or preset) for --mode opd.")
     parser.add_argument("--teacher-arch-preset", default=None, choices=QNA_ARCH_PRESETS)
     parser.add_argument("--teacher-offload-cpu", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--ref-checkpoint", default=None, help="Optional reference checkpoint (pre-RL teacher) for ExOPD reward correction.")
+    parser.add_argument("--exopd-lambda", type=float, default=1.0, help="ExOPD reward extrapolation factor (1.0=standard OPD, 1.25 recommended; warns >=1.5).")
+    parser.add_argument("--kl-chunk-size", type=int, default=1024, help="Token chunk size for chunked KL/JSD in OPD/SDPO.")
+    parser.add_argument("--kl-mode", default="reverse_kl", choices=("reverse_kl", "forward_kl", "jsd"))
+    parser.add_argument("--jsd-alpha", type=float, default=0.5, help="JSD mixing weight alpha (0=fwd KL, 0.5=symmetric JSD, 1=rev KL).")
+    parser.add_argument("--teacher-model-kind", default="ema", choices=("ema", "live", "base"), help="Self-teacher kind for --mode sdpo.")
+    parser.add_argument("--teacher-update-rate", type=float, default=0.05, help="EMA sync rate for --mode sdpo.")
+    parser.add_argument("--sdpo-top-k", type=int, default=64, help="Top-K support size for chunked JSD in --mode sdpo.")
+    parser.add_argument(
+        "--empty-success-fallback",
+        default="traceback_teacher",
+        choices=("traceback_teacher", "grpo", "skip"),
+        help="Handling when zero rollouts pass verification in --mode sdpo.",
+    )
     parser.add_argument("--tokenizer-dir", default=None)
     parser.add_argument(
         "--preference-jsonl",
@@ -65,18 +79,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--grpo-dataset",
         dest="grpo_dataset",
         default=None,
-        help="Optional GRPO/OPD prompts JSONL/JSON (defaults to disjoint 4-behavior prompt generator).",
+        help="Optional GRPO/OPD/SDPO prompts JSONL/JSON (defaults to disjoint 4-behavior prompt generator).",
     )
     parser.add_argument(
         "--allow-eval-as-grpo",
         action="store_true",
-        help="Explicitly allow training GRPO/OPD on --eval-benchmark (forbidden by default to avoid leakage).",
+        help="Explicitly allow training GRPO/OPD/SDPO on --eval-benchmark (forbidden by default to avoid leakage).",
     )
     parser.add_argument(
         "--max-grpo-prompts",
         type=int,
         default=80,
-        help="Maximum generated disjoint GRPO/OPD prompts when --grpo-prompts-jsonl is omitted.",
+        help="Maximum generated disjoint GRPO/OPD/SDPO prompts when --grpo-prompts-jsonl is omitted.",
     )
     parser.add_argument("--eval-benchmark", default=str(REPO_ROOT / "benchmarks" / "qna_eval_100.json"))
     parser.add_argument("--decontaminate-eval", action=argparse.BooleanOptionalAction, default=True)
@@ -135,15 +149,40 @@ def main(argv: list[str] | None = None) -> int:
     )
     from trainlm.qna.posttrain import (
         GRPOConfig,
+        NativeSDPOTrainer,
         OPDConfig,
         OnPolicyDistillationTrainer,
         PreferenceConfig,
         PreferenceStageTrainer,
+        SDPOConfig,
         ToolGRPOTrainer,
         build_builtin_preference_pairs,
         load_preference_jsonl,
     )
     from trainlm.qna.tokenizer import build_qna_bpe_tokenizer
+
+    def _load_hf_or_qna_model(ckpt_path: str, preset_fallback: str | None = None) -> Any:
+        import torch
+        from transformers import AutoModelForCausalLM
+
+        dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+        t_dtype = dtype_map.get(resolved_dtype, torch.bfloat16)
+        try:
+            return AutoModelForCausalLM.from_pretrained(
+                ckpt_path,
+                dtype=t_dtype,
+                low_cpu_mem_usage=True,
+                trust_remote_code=True,
+            )
+        except Exception:
+            if preset_fallback is None:
+                raise
+            return build_qna_model(
+                preset_fallback,
+                init_checkpoint=ckpt_path,
+                vocab_size=resolve_preset_vocab_size(preset_fallback, args.vocab_size),
+                use_pallas_recurrent_norm=False,
+            )
 
     def _load_grpo_or_opd_items(*, limit: int | None = None) -> list[dict[str, Any]]:
         if args.grpo_dataset is not None:
@@ -151,7 +190,7 @@ def main(argv: list[str] | None = None) -> int:
             eval_resolved = Path(args.eval_benchmark).expanduser().resolve()
             if grpo_resolved == eval_resolved and not args.allow_eval_as_grpo:
                 raise ValueError(
-                    f"Refusing to train GRPO/OPD directly on eval benchmark {eval_resolved}. "
+                    f"Refusing to train GRPO/OPD/SDPO directly on eval benchmark {eval_resolved}. "
                     "Omit --grpo-prompts-jsonl/--grpo-dataset to use disjoint prompts, "
                     "provide a decontaminated prompt file, or pass --allow-eval-as-grpo explicitly."
                 )
@@ -197,6 +236,19 @@ def main(argv: list[str] | None = None) -> int:
                     max_position_embeddings=256,
                     use_pallas_recurrent_norm=False,
                 )
+                ref_m = None
+                if abs(float(args.exopd_lambda) - 1.0) > 1e-12:
+                    ref_m = build_qna_model(
+                        args.arch_preset,
+                        vocab_size=len(tok),
+                        hidden_size=64,
+                        intermediate_size=128,
+                        num_attention_heads=4,
+                        num_key_value_heads=2,
+                        num_hidden_layers=2,
+                        max_position_embeddings=256,
+                        use_pallas_recurrent_norm=False,
+                    )
                 items = _load_grpo_or_opd_items(limit=2)
                 opd_cfg = OPDConfig(
                     max_new_tokens=24,
@@ -209,8 +261,34 @@ def main(argv: list[str] | None = None) -> int:
                     gradient_checkpointing=grad_ckpt,
                     teacher_offload_to_cpu=args.teacher_offload_cpu,
                     compile_decode=args.compile_decode,
+                    exopd_lambda=float(args.exopd_lambda),
+                    kl_chunk_size=int(args.kl_chunk_size),
+                    kl_mode=args.kl_mode,
+                    jsd_alpha=float(args.jsd_alpha),
                 )
-                trainer = OnPolicyDistillationTrainer(model, teacher, tok, config=opd_cfg)
+                trainer = OnPolicyDistillationTrainer(model, teacher, tok, config=opd_cfg, ref_model=ref_m)
+                summary = trainer.train(items)
+            elif mode == "sdpo":
+                items = _load_grpo_or_opd_items(limit=2)
+                sdpo_cfg = SDPOConfig(
+                    group_size=int(args.group_size or 2),
+                    max_new_tokens=24,
+                    max_tool_hops=1,
+                    temperature=0.0,
+                    max_steps=1,
+                    optim=str(args.optim or "adamw_torch"),
+                    device=args.device,
+                    dtype=resolved_dtype,
+                    gradient_checkpointing=grad_ckpt,
+                    compile_decode=args.compile_decode,
+                    teacher_model_kind=args.teacher_model_kind,
+                    teacher_update_rate=float(args.teacher_update_rate),
+                    top_k=int(args.sdpo_top_k),
+                    jsd_alpha=float(args.jsd_alpha),
+                    kl_chunk_size=int(args.kl_chunk_size),
+                    empty_success_fallback=args.empty_success_fallback,
+                )
+                trainer = NativeSDPOTrainer(model, tok, config=sdpo_cfg)
                 summary = trainer.train(items)
             elif mode == "grpo":
                 items = _load_grpo_or_opd_items(limit=2)
@@ -293,11 +371,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.teacher_checkpoint is None:
             raise ValueError("--teacher-checkpoint is required when --mode opd is selected.")
         teacher_preset = args.teacher_arch_preset or args.arch_preset
-        teacher_model = build_qna_model(
-            teacher_preset,
-            init_checkpoint=args.teacher_checkpoint,
-            vocab_size=resolve_preset_vocab_size(teacher_preset, args.vocab_size),
-            use_pallas_recurrent_norm=False,
+        teacher_model = _load_hf_or_qna_model(args.teacher_checkpoint, teacher_preset)
+        ref_model = (
+            _load_hf_or_qna_model(args.ref_checkpoint, args.arch_preset)
+            if args.ref_checkpoint is not None
+            else None
         )
         items = _load_grpo_or_opd_items()
         opd_cfg = OPDConfig(
@@ -312,8 +390,38 @@ def main(argv: list[str] | None = None) -> int:
             gradient_checkpointing=grad_ckpt,
             teacher_offload_to_cpu=args.teacher_offload_cpu,
             compile_decode=args.compile_decode,
+            exopd_lambda=float(args.exopd_lambda),
+            kl_chunk_size=int(args.kl_chunk_size),
+            kl_mode=args.kl_mode,
+            jsd_alpha=float(args.jsd_alpha),
         )
-        trainer = OnPolicyDistillationTrainer(model, teacher_model, tokenizer, config=opd_cfg)
+        trainer = OnPolicyDistillationTrainer(model, teacher_model, tokenizer, config=opd_cfg, ref_model=ref_model)
+        summary = trainer.train(items)
+    elif mode == "sdpo":
+        items = _load_grpo_or_opd_items()
+        sdpo_cfg = SDPOConfig(
+            group_size=int(args.group_size or cfg.get("group_size", 4)),
+            max_new_tokens=int(args.max_new_tokens or cfg.get("max_new_tokens", 160)),
+            max_tool_hops=int(args.max_tool_hops or cfg.get("max_tool_hops", 2)),
+            temperature=float(args.temperature if args.temperature is not None else cfg.get("temperature", 0.7)),
+            learning_rate=float(args.learning_rate or cfg.get("grpo_learning_rate", 1e-6)),
+            optim=str(args.optim or cfg.get("optim", "adamw_torch")),
+            max_steps=int(args.max_steps or cfg.get("max_steps", 100)),
+            device=args.device,
+            dtype=resolved_dtype,
+            gradient_checkpointing=grad_ckpt,
+            compile_decode=args.compile_decode,
+            teacher_model_kind=args.teacher_model_kind,
+            teacher_update_rate=float(args.teacher_update_rate),
+            top_k=int(args.sdpo_top_k),
+            jsd_alpha=float(args.jsd_alpha),
+            kl_chunk_size=int(args.kl_chunk_size),
+            empty_success_fallback=args.empty_success_fallback,
+            overlong_penalty=float(
+                args.overlong_penalty if args.overlong_penalty is not None else cfg.get("overlong_penalty", 0.25)
+            ),
+        )
+        trainer = NativeSDPOTrainer(model, tokenizer, config=sdpo_cfg)
         summary = trainer.train(items)
     elif mode == "grpo":
         items = _load_grpo_or_opd_items()

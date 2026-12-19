@@ -225,10 +225,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--z-loss-weight", type=float, default=None)
     parser.add_argument("--optim", default=None)
     parser.add_argument("--save-steps", type=int, default=None)
-    parser.add_argument("--save-total-limit", type=int, default=None)
+    parser.add_argument("--save-total-limit", type=int, default=None, help="Rolling checkpoint rotation limit (defaults to 2 for step saving).")
     parser.add_argument("--logging-steps", type=int, default=None)
     parser.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--distributed-strategy", default=None, choices=("auto", "ddp", "fsdp2", "none"))
+    parser.add_argument("--teacher-model", default=None, help="Optional frozen teacher HF model path/ID for online chunked KD.")
+    parser.add_argument("--teacher-top-k", type=int, default=None, help="Expand MoE teacher routing top-k (e.g. 16 = 2k) during online KD.")
+    parser.add_argument("--kd-top-k", type=int, default=None, help="Optional vocabulary Top-K truncation for chunked online KL/JSD.")
+    parser.add_argument("--kd-alpha", type=float, default=1.0, help="KD weight in kd_alpha * KL + (1 - kd_alpha) * CE (default 1.0).")
+    parser.add_argument("--kl-mode", default="forward_kl", choices=("forward_kl", "reverse_kl", "jsd"))
+    parser.add_argument("--jsd-alpha", type=float, default=0.5, help="JSD mixing parameter alpha (0=fwd KL, 0.5=JSD, 1=rev KL).")
+    parser.add_argument("--kd-temperature", type=float, default=1.0, help="Softmax temperature for online KD (default 1.0).")
     parser.add_argument("--compile-cache-dir", default=None)
     parser.add_argument("--no-compile", action="store_true")
     parser.add_argument("--no-pallas-recurrent-norm", action="store_true")
@@ -289,7 +296,7 @@ def build_stage_training_arguments(
     save_total_limit = (
         int(raw_save_total_limit)
         if raw_save_total_limit is not None and save_strategy == "steps"
-        else None
+        else (2 if save_strategy == "steps" else None)
     )
     remat = resolve_loss_rematerialization(
         str(cfg.get("loss_rematerialization", "auto")), accel_kind=accel_kind
@@ -721,6 +728,177 @@ def main(argv: list[str] | None = None) -> int:
         rank=dp_rank,
         world_size=dp_world_size,
     )
+
+    if args.teacher_model is not None:
+        from trainlm.tasks.chunked_loss import (
+            chunked_linear_causal_cross_entropy,
+            chunked_teacher_student_kl_loss,
+            override_moe_teacher_top_k,
+            resolve_packed_doc_ids,
+        )
+        from trainlm.model.trainlm.modeling_trainlm import configure_activation_checkpointing
+        from trainlm.runtime.distributed_overlap import apply_fsdp2_fully_shard
+        from trainlm.runtime.runtime import TorchRuntime
+        import torch
+        from transformers import AutoModelForCausalLM
+
+        runtime = TorchRuntime()
+        dev = runtime.device
+        use_bf16 = bool(getattr(t_args, "bf16", True) and dev.type == "cuda")
+        load_dtype = torch.bfloat16 if use_bf16 else torch.float32
+        dist_strategy = str(getattr(t_args, "distributed_strategy", "auto"))
+        use_fsdp2 = runtime.world_size > 1 and dist_strategy == "fsdp2"
+
+        # Host-RAM-safe teacher load (low_cpu_mem_usage=True; direct GPU or FSDP2 rank-sharded).
+        teacher = AutoModelForCausalLM.from_pretrained(
+            str(args.teacher_model),
+            dtype=load_dtype,
+            low_cpu_mem_usage=True,
+            trust_remote_code=True,
+        )
+        teacher.eval()
+        for p in teacher.parameters():
+            p.requires_grad_(False)
+        teacher = teacher.to(dev)
+
+        student = model.to(dev, dtype=load_dtype)
+        if args.activation_checkpointing != "none" and hasattr(student, "_set_gradient_checkpointing"):
+            configure_activation_checkpointing(
+                student,
+                mode=args.activation_checkpointing,
+                every_n_layers=int(args.checkpoint_every_n_layers),
+            )
+        if use_fsdp2:
+            teacher, _ = apply_fsdp2_fully_shard(
+                teacher,
+                mesh=runtime.dp_mesh,
+                reshard_after_forward=True,
+                mixed_precision_bf16=use_bf16,
+            )
+            student, _ = apply_fsdp2_fully_shard(
+                student,
+                mesh=runtime.dp_mesh,
+                reshard_after_forward=bool(args.fsdp_reshard_after_forward),
+                mixed_precision_bf16=use_bf16,
+            )
+
+        optim_name = str(getattr(t_args, "optim", "adamw_torch")).lower()
+        lr = float(getattr(t_args, "learning_rate", 1e-4))
+        wd = float(getattr(t_args, "weight_decay", 0.1))
+        if "muon" in optim_name:
+            from trainlm.optimization.optimizers import HybridMuonAdamW
+
+            optimizer = HybridMuonAdamW(student.parameters(), lr=lr, weight_decay=wd)
+        else:
+            optimizer = torch.optim.AdamW(student.parameters(), lr=lr, weight_decay=wd)
+
+        kd_alpha = float(args.kd_alpha)
+        max_steps = int(args.max_steps or cfg.get("max_steps", 100))
+        batch_size = int(args.per_device_train_batch_size or cfg.get("per_device_train_batch_size", 1))
+        grad_accum = max(1, int(args.gradient_accumulation_steps or cfg.get("gradient_accumulation_steps", 1)))
+        save_every = int(getattr(t_args, "save_steps", 0) or 0)
+        save_limit = int(getattr(t_args, "save_total_limit", 2) or 2)
+        chunk_sz = int(getattr(t_args, "logits_chunk_size", 1024))
+        data_iter = iter(train_dataset)
+        rank_zero = bool(runtime.is_primary_process)
+        out_root.mkdir(parents=True, exist_ok=True)
+        last_loss = 0.0
+        saved_ckpts: list[Path] = []
+
+        def _next_batch() -> dict[str, torch.Tensor]:
+            nonlocal data_iter
+            rows = []
+            for _ in range(batch_size):
+                try:
+                    sample = next(data_iter)
+                except StopIteration:
+                    data_iter = iter(train_dataset)
+                    sample = next(data_iter)
+                ids = sample["input_ids"] if isinstance(sample, dict) else sample
+                rows.append(torch.as_tensor(ids, dtype=torch.long))
+            stacked = torch.stack(rows, dim=0).to(dev)
+            return {"input_ids": stacked, "labels": stacked}
+
+        student.train()
+        import inspect
+        _s_base_params = set(inspect.signature(getattr(student, "model").forward).parameters.keys()) if hasattr(student, "model") else set()
+        with override_moe_teacher_top_k(teacher, args.teacher_top_k):
+            for step_idx in range(1, max_steps + 1):
+                optimizer.zero_grad(set_to_none=True)
+                step_loss = 0.0
+                for _ga in range(grad_accum):
+                    batch = _next_batch()
+                    inp = batch["input_ids"]
+                    s_base = getattr(student, "model", None)
+                    t_base = getattr(teacher, "model", None)
+                    if callable(s_base) and callable(t_base) and hasattr(student, "lm_head") and hasattr(teacher, "lm_head"):
+                        s_kwargs: dict[str, Any] = {"input_ids": inp, "use_cache": False}
+                        if pack_doc_boundary and "segment_ids" in _s_base_params:
+                            seg_ids = resolve_packed_doc_ids(getattr(student, "config", None), inp)
+                            if seg_ids is not None:
+                                s_kwargs["segment_ids"] = seg_ids
+                        s_hidden = s_base(**s_kwargs).last_hidden_state
+                        with torch.no_grad():
+                            t_hidden = t_base(input_ids=inp, use_cache=False).last_hidden_state
+                        kd_loss = chunked_teacher_student_kl_loss(
+                            s_hidden[:, :-1, :],
+                            student.lm_head.weight,
+                            t_hidden[:, :-1, :],
+                            teacher_weight=teacher.lm_head.weight,
+                            top_k=args.kd_top_k,
+                            kl_mode=args.kl_mode,
+                            alpha=float(args.jsd_alpha),
+                            temperature=float(args.kd_temperature),
+                            chunk_size=chunk_sz,
+                        )
+                        if kd_alpha < 1.0:
+                            ce_loss = chunked_linear_causal_cross_entropy(
+                                s_hidden,
+                                student.lm_head.weight,
+                                batch["labels"],
+                                chunk_size=chunk_sz,
+                            )
+                            micro_loss = kd_alpha * kd_loss + (1.0 - kd_alpha) * ce_loss
+                        else:
+                            micro_loss = kd_loss
+                    else:
+                        s_out = student(input_ids=inp, use_cache=False)
+                        with torch.no_grad():
+                            t_out = teacher(input_ids=inp, use_cache=False)
+                        kd_loss = chunked_teacher_student_kl_loss(
+                            s_out.logits[:, :-1, :],
+                            None,
+                            t_out.logits[:, :-1, :],
+                            top_k=args.kd_top_k,
+                            kl_mode=args.kl_mode,
+                            alpha=float(args.jsd_alpha),
+                            temperature=float(args.kd_temperature),
+                            chunk_size=chunk_sz,
+                        )
+                        micro_loss = kd_loss
+                    (micro_loss / float(grad_accum)).backward()
+                    step_loss += float(micro_loss.detach().item()) / float(grad_accum)
+                torch.nn.utils.clip_grad_norm_(student.parameters(), float(getattr(t_args, "max_grad_norm", 1.0)))
+                optimizer.step()
+                last_loss = step_loss
+                if rank_zero and step_idx % max(1, int(args.logging_steps or 10)) == 0:
+                    print(
+                        f"[qna-kd:{args.stage}] step={step_idx}/{max_steps} kl_mode={args.kl_mode} loss={last_loss:.4f}",
+                        flush=True,
+                    )
+                if rank_zero and save_every > 0 and step_idx % save_every == 0:
+                    ckpt_dir = out_root / f"checkpoint-{step_idx}"
+                    atomic_save_model_snapshot(student, tokenizer, ckpt_dir)
+                    saved_ckpts.append(ckpt_dir)
+                    while save_limit > 0 and len(saved_ckpts) > save_limit:
+                        old = saved_ckpts.pop(0)
+                        shutil.rmtree(old, ignore_errors=True)
+
+        final_dir = out_root / "final_model"
+        if rank_zero:
+            atomic_save_model_snapshot(student, tokenizer, final_dir)
+            print(f"[qna-kd:{args.stage}] completed step={max_steps} loss={last_loss:.4f} -> {final_dir}", flush=True)
+        return 0
 
     trainer_holder: dict[str, Any] = {}
     callbacks = []

@@ -29,6 +29,7 @@ class ToolExecutionResult:
     ok: bool
     timed_out: bool = False
     error: str | None = None
+    traceback: str | None = None
 
 
 class SearchBackend(Protocol):
@@ -39,6 +40,27 @@ class SearchBackend(Protocol):
         max_results: int = 3,
         timeout_s: float = 5.0,
     ) -> list[SearchResult]: ...
+
+
+def format_bounded_traceback(
+    stderr: str,
+    *,
+    max_lines: int = 40,
+    max_chars: int = 2000,
+) -> str:
+    """Keep the trailing ``max_lines`` / ``max_chars`` of a Python traceback (preserves exception + assertion line)."""
+    cleaned = stderr.strip()
+    if not cleaned:
+        return ""
+    lines = cleaned.splitlines()
+    if len(lines) > max_lines:
+        lines = ["..."] + lines[-max_lines:]
+    joined = "\n".join(lines)
+    if len(joined) > max_chars:
+        # Preserve the tail so the exception type and assertion line are never dropped.
+        tail = joined[-(max_chars - 4) :] if max_chars > 4 else joined[-max_chars:]
+        return f"...\n{tail.lstrip()}"
+    return joined
 
 
 def format_search_results(
@@ -478,13 +500,16 @@ def execute_python_sandbox(
     stderr = proc.stderr.strip()
     if proc.returncode != 0:
         err_msg = stderr.splitlines()[-1] if stderr else f"Exit code {proc.returncode}"
-        combined = err_msg[:max_output_chars]
+        bounded_tb = format_bounded_traceback(stderr) if stderr else err_msg
+        display_limit = max(int(max_output_chars), 2000)
+        display_tb = bounded_tb if len(bounded_tb) <= display_limit else ("...\n" + bounded_tb[-(display_limit - 4):])
         return ToolExecutionResult(
             tool="python",
             query=snippet,
-            output=f"Sandbox error: {combined}",
+            output=f"Sandbox error:\n{display_tb}",
             ok=False,
             error=err_msg,
+            traceback=bounded_tb,
         )
 
     text = stdout if stdout else "(no output)"

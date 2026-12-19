@@ -487,6 +487,77 @@ def build_mtp_targets(
     return mtp_labels
 
 
+def _topk_divergence_terms(
+    p_k: torch.Tensor,
+    p_lp_k: torch.Tensor,
+    q_k: torch.Tensor,
+    q_lp_k: torch.Tensor,
+    p_tail: torch.Tensor,
+    q_tail: torch.Tensor,
+    *,
+    kl_mode: str = "forward_kl",
+    alpha: float = 0.5,
+    beta: float = 1.0,
+) -> torch.Tensor:
+    """Compute per-token Top-K + lumped tail divergence for ``forward_kl``, ``reverse_kl``, or ``jsd``.
+
+    Conventions (matching TRL/SDPO for ``jsd``):
+    - ``forward_kl``: ``KL(p_T || q_S)`` (mode-covering, default for MoE-to-Dense KD).
+    - ``reverse_kl``: ``KL(q_S || p_T)`` (mode-seeking, default for OPD).
+    - ``jsd``: ``alpha * KL(q_S || m) + (1 - alpha) * KL(p_T || m)`` with
+      ``m = (1 - alpha) * p_T + alpha * q_S`` (``alpha=0`` -> Forward-KL,
+      ``alpha=1`` -> Reverse-KL, ``alpha=0.5`` -> symmetric JSD).
+    ``beta`` scales the resulting divergence scalar (default ``1.0``).
+    """
+    mode = str(kl_mode).lower()
+    eps = 1e-8
+    p_tail_safe = p_tail.clamp(min=eps)
+    q_tail_safe = q_tail.clamp(min=eps)
+
+    if mode == "forward_kl":
+        div_k = (p_k * (p_lp_k - q_lp_k)).sum(dim=-1)
+        div_tail = torch.where(
+            p_tail > 0.0,
+            p_tail * (p_tail_safe.log() - q_tail_safe.log()),
+            torch.zeros_like(p_tail),
+        )
+        return float(beta) * (div_k + div_tail)
+
+    if mode == "reverse_kl":
+        div_k = (q_k * (q_lp_k - p_lp_k)).sum(dim=-1)
+        div_tail = torch.where(
+            q_tail > 0.0,
+            q_tail * (q_tail_safe.log() - p_tail_safe.log()),
+            torch.zeros_like(q_tail),
+        )
+        return float(beta) * (div_k + div_tail)
+
+    if mode == "jsd":
+        a = float(alpha)
+        if not (0.0 <= a <= 1.0):
+            raise ValueError(f"jsd alpha must be in [0, 1], got {alpha}.")
+        m_k = ((1.0 - a) * p_k + a * q_k).clamp(min=eps)
+        m_lp_k = m_k.log()
+        m_tail = ((1.0 - a) * p_tail + a * q_tail).clamp(min=eps)
+        m_lp_tail = m_tail.log()
+
+        kl_p_m = (p_k * (p_lp_k - m_lp_k)).sum(dim=-1) + torch.where(
+            p_tail > 0.0,
+            p_tail * (p_tail_safe.log() - m_lp_tail),
+            torch.zeros_like(p_tail),
+        )
+        kl_q_m = (q_k * (q_lp_k - m_lp_k)).sum(dim=-1) + torch.where(
+            q_tail > 0.0,
+            q_tail * (q_tail_safe.log() - m_lp_tail),
+            torch.zeros_like(q_tail),
+        )
+        return float(beta) * ((1.0 - a) * kl_p_m + a * kl_q_m)
+
+    raise ValueError(
+        f"Unsupported kl_mode={kl_mode!r}; expected 'forward_kl', 'reverse_kl', or 'jsd'."
+    )
+
+
 def chunked_topk_kl_loss(
     hidden_states: torch.Tensor,
     output_weight: torch.Tensor,
@@ -497,11 +568,17 @@ def chunked_topk_kl_loss(
     bias: torch.Tensor | None = None,
     chunk_size: int = 1024,
     mask: torch.Tensor | None = None,
+    kl_mode: str = "forward_kl",
+    alpha: float = 0.5,
+    beta: float = 1.0,
+    temperature: float = 1.0,
 ) -> torch.Tensor:
-    """Compute chunked Forward-KL ``KL(p_T || q_S)`` using Top-K teacher logprobs + lumped tail mass.
+    """Compute chunked Top-K + tail-bucket divergence (``forward_kl``, ``reverse_kl``, or ``jsd``).
 
     Never materializes full ``[B, T, V]`` logits; only ``[chunk_size, V]`` is computed per chunk.
     """
+    if temperature <= 0.0:
+        raise ValueError(f"temperature must be > 0, got {temperature}.")
     if DTensor is not None:
         if isinstance(output_weight, DTensor):
             output_weight = output_weight.full_tensor()
@@ -518,27 +595,170 @@ def chunked_topk_kl_loss(
         else torch.ones(flat_hidden.shape[0], device=flat_hidden.device, dtype=torch.float32)
     )
 
-    kl_sum = flat_hidden.new_zeros((), dtype=torch.float32)
+    inv_t = 1.0 / float(temperature)
+    div_sum = flat_hidden.new_zeros((), dtype=torch.float32)
     denom = flat_mask.sum().clamp(min=1.0)
-    for start in range(0, flat_hidden.shape[0], max(1, int(chunk_size))):
-        stop = min(start + max(1, int(chunk_size)), flat_hidden.shape[0])
-        logits_c = F.linear(flat_hidden[start:stop], output_weight, bias).float()
+    step = max(1, int(chunk_size))
+    for start in range(0, flat_hidden.shape[0], step):
+        stop = min(start + step, flat_hidden.shape[0])
+        logits_c = F.linear(flat_hidden[start:stop], output_weight, bias).float() * inv_t
         log_z = torch.logsumexp(logits_c, dim=-1, keepdim=True)
         q_lp_k = logits_c.gather(-1, flat_ids[start:stop]) - log_z
         p_lp_k = flat_lp[start:stop]
         p_k = p_lp_k.exp()
         q_k = q_lp_k.exp()
-
-        kl_k = (p_k * (p_lp_k - q_lp_k)).sum(dim=-1)
         p_tail = flat_tail[start:stop]
-        q_tail = (1.0 - q_k.sum(dim=-1)).clamp(min=1e-8)
-        kl_tail = torch.where(
-            p_tail > 0.0,
-            p_tail * (p_tail.clamp(min=1e-8).log() - q_tail.log()),
-            torch.zeros_like(p_tail),
+        q_tail = (1.0 - q_k.sum(dim=-1)).clamp(min=0.0)
+
+        tok_div = _topk_divergence_terms(
+            p_k,
+            p_lp_k,
+            q_k,
+            q_lp_k,
+            p_tail,
+            q_tail,
+            kl_mode=kl_mode,
+            alpha=alpha,
+            beta=beta,
         )
-        kl_sum = kl_sum + ((kl_k + kl_tail) * flat_mask[start:stop]).sum()
-    return kl_sum / denom
+        div_sum = div_sum + (tok_div * flat_mask[start:stop]).sum()
+    return (div_sum / denom) * (float(temperature) ** 2 if temperature != 1.0 else 1.0)
+
+
+def chunked_teacher_student_kl_loss(
+    student_hidden: torch.Tensor,
+    student_weight: torch.Tensor | None,
+    teacher_hidden_or_logits: torch.Tensor,
+    *,
+    teacher_weight: torch.Tensor | None = None,
+    student_bias: torch.Tensor | None = None,
+    teacher_bias: torch.Tensor | None = None,
+    top_k: int | None = None,
+    kl_mode: str = "forward_kl",
+    alpha: float = 0.5,
+    beta: float = 1.0,
+    temperature: float = 1.0,
+    chunk_size: int = 1024,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute online chunked divergence from teacher hidden states (or logits) without full ``[B,T,V]`` FP32 buffers.
+
+    When ``student_weight`` is ``None``, ``student_hidden`` is treated as precomputed student logits.
+    When ``top_k`` is specified (and ``< vocab_size``), extracts teacher Top-K + lumped tail
+    mass per chunk on the fly so peak VRAM stays ``O(chunk_size * vocab_size)``.
+    """
+    if temperature <= 0.0:
+        raise ValueError(f"temperature must be > 0, got {temperature}.")
+    if DTensor is not None:
+        if student_weight is not None and isinstance(student_weight, DTensor):
+            student_weight = student_weight.full_tensor()
+        if student_bias is not None and isinstance(student_bias, DTensor):
+            student_bias = student_bias.full_tensor()
+        if teacher_weight is not None and isinstance(teacher_weight, DTensor):
+            teacher_weight = teacher_weight.full_tensor()
+        if teacher_bias is not None and isinstance(teacher_bias, DTensor):
+            teacher_bias = teacher_bias.full_tensor()
+
+    flat_s = student_hidden.reshape(-1, student_hidden.shape[-1])
+    flat_t = teacher_hidden_or_logits.reshape(-1, teacher_hidden_or_logits.shape[-1])
+    if flat_s.shape[0] != flat_t.shape[0]:
+        raise ValueError(
+            f"Student token count {flat_s.shape[0]} != teacher token count {flat_t.shape[0]}."
+        )
+    flat_mask = (
+        mask.reshape(-1).to(dtype=torch.float32)
+        if mask is not None
+        else torch.ones(flat_s.shape[0], device=flat_s.device, dtype=torch.float32)
+    )
+    denom = flat_mask.sum().clamp(min=1.0)
+    inv_t = 1.0 / float(temperature)
+    step = max(1, int(chunk_size))
+    div_sum = flat_s.new_zeros((), dtype=torch.float32)
+
+    for start in range(0, flat_s.shape[0], step):
+        stop = min(start + step, flat_s.shape[0])
+        if student_weight is not None:
+            s_logits = F.linear(flat_s[start:stop], student_weight, student_bias).float() * inv_t
+        else:
+            s_logits = flat_s[start:stop].float() * inv_t
+        with torch.no_grad():
+            if teacher_weight is not None:
+                t_logits = (
+                    F.linear(
+                        flat_t[start:stop].to(device=teacher_weight.device, dtype=teacher_weight.dtype),
+                        teacher_weight,
+                        teacher_bias,
+                    )
+                    .to(device=s_logits.device)
+                    .float()
+                    * inv_t
+                )
+            else:
+                t_logits = flat_t[start:stop].to(device=s_logits.device).float() * inv_t
+            t_log_probs = F.log_softmax(t_logits, dim=-1)
+
+        s_log_probs = F.log_softmax(s_logits, dim=-1)
+        vocab = int(s_logits.shape[-1])
+        use_topk = top_k is not None and 0 < int(top_k) < vocab
+
+        if use_topk:
+            k = int(top_k)
+            with torch.no_grad():
+                p_lp_k, top_ids = torch.topk(t_log_probs, k=k, dim=-1)
+                p_k = p_lp_k.exp()
+                p_tail = (1.0 - p_k.sum(dim=-1)).clamp(min=0.0)
+            q_lp_k = s_log_probs.gather(-1, top_ids)
+            q_k = q_lp_k.exp()
+            q_tail = (1.0 - q_k.sum(dim=-1)).clamp(min=0.0)
+        else:
+            p_lp_k = t_log_probs
+            p_k = p_lp_k.exp()
+            q_lp_k = s_log_probs
+            q_k = q_lp_k.exp()
+            p_tail = s_logits.new_zeros((stop - start,), dtype=torch.float32)
+            q_tail = s_logits.new_zeros((stop - start,), dtype=torch.float32)
+
+        tok_div = _topk_divergence_terms(
+            p_k,
+            p_lp_k,
+            q_k,
+            q_lp_k,
+            p_tail,
+            q_tail,
+            kl_mode=kl_mode,
+            alpha=alpha,
+            beta=beta,
+        )
+        div_sum = div_sum + (tok_div * flat_mask[start:stop]).sum()
+    return (div_sum / denom) * (float(temperature) ** 2 if temperature != 1.0 else 1.0)
+
+
+class override_moe_teacher_top_k:
+    """Context manager to temporarily expand MoE teacher routing ``k'`` (e.g. ``2k = 16``)."""
+
+    def __init__(self, teacher_model: Any, teacher_top_k: int | None) -> None:
+        self.teacher_model = teacher_model
+        self.teacher_top_k = int(teacher_top_k) if teacher_top_k is not None else None
+        self._saved: list[tuple[Any, str, Any]] = []
+
+    def __enter__(self) -> Any:
+        if self.teacher_top_k is None or self.teacher_top_k <= 0:
+            return self.teacher_model
+        cfg = getattr(self.teacher_model, "config", None)
+        if cfg is not None and hasattr(cfg, "num_experts_per_tok"):
+            self._saved.append((cfg, "num_experts_per_tok", getattr(cfg, "num_experts_per_tok")))
+            setattr(cfg, "num_experts_per_tok", self.teacher_top_k)
+        for mod in self.teacher_model.modules():
+            for attr in ("top_k", "num_experts_per_tok"):
+                if hasattr(mod, attr) and isinstance(getattr(mod, attr), int):
+                    self._saved.append((mod, attr, getattr(mod, attr)))
+                    setattr(mod, attr, self.teacher_top_k)
+        return self.teacher_model
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        for obj, attr, prev in reversed(self._saved):
+            setattr(obj, attr, prev)
+        self._saved.clear()
 
 
 __all__ = [
@@ -546,7 +766,9 @@ __all__ = [
     "build_mtp_targets",
     "chunked_linear_aligned_cross_entropy",
     "chunked_linear_causal_cross_entropy",
+    "chunked_teacher_student_kl_loss",
     "chunked_topk_kl_loss",
     "compute_packed_doc_ids",
+    "override_moe_teacher_top_k",
     "resolve_packed_doc_ids",
 ]
