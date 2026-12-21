@@ -117,9 +117,12 @@ def apply_context_extension_overrides(
     max_position_embeddings: int | None = None,
     rope_theta: float | None = None,
 ) -> Any:
-    """Update ``max_position_embeddings`` and live RoPE ``rope_theta`` modules cleanly."""
+    """Update ``max_position_embeddings`` (extending only) and live RoPE ``rope_theta`` modules cleanly."""
     if max_position_embeddings is not None:
-        model.config.max_position_embeddings = int(max_position_embeddings)
+        existing_max_pos = getattr(getattr(model, "config", None), "max_position_embeddings", None)
+        target_max_pos = int(max_position_embeddings)
+        if existing_max_pos is None or target_max_pos > int(existing_max_pos):
+            model.config.max_position_embeddings = target_max_pos
     effective_theta = (
         float(rope_theta)
         if rope_theta is not None

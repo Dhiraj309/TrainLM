@@ -791,11 +791,11 @@ def compute_sft_loss(
     log_probs = F.log_softmax(shift_logits, dim=-1)
     nll = -torch.gather(log_probs, dim=-1, index=safe_labels.unsqueeze(-1)).squeeze(-1)
     if loss_type == "dft":
-        per_tok = torch.exp(-nll).detach() * nll
+        per_tok = torch.exp(-nll.clamp(min=0.0, max=80.0)).detach() * nll
     else:
         per_tok = nll
-    mask_f = mask.float()
-    return (per_tok * mask_f).sum() / mask_f.sum().clamp(min=1.0)
+    safe_per_tok = torch.where(mask, per_tok, torch.zeros_like(per_tok))
+    return safe_per_tok.sum() / mask.float().sum().clamp(min=1.0)
 
 
 def _format_sft_example(
@@ -1031,12 +1031,16 @@ def _compute_grpo_surrogate_from_masks(
 ) -> Any:
     import torch
 
+    zeros = torch.zeros_like(cur_lp)
+    safe_cur = torch.where(base_mask, cur_lp, zeros)
+    safe_old = torch.where(base_mask, old_lp, zeros)
+
     m_f = active_mask.float()
     if int(active_mask.sum().item()) == 0:
-        return cur_lp.sum() * 0.0
+        return safe_cur.sum() * 0.0
 
     base_f = base_mask.float()
-    delta = (cur_lp - old_lp) * base_f
+    delta = torch.where(base_mask, safe_cur - safe_old, zeros)
     if importance_sampling_level == "sequence":
         seq_len = base_f.sum(dim=-1, keepdim=True).clamp(min=1.0)
         seq_log_ratio = delta.sum(dim=-1, keepdim=True) / seq_len
@@ -1064,12 +1068,12 @@ def _compute_grpo_surrogate_from_masks(
     if loss_type == "dapo":
         clipped = torch.clamp(ratio, clip_lo, clip_hi)
         tok_loss = -torch.minimum(ratio * adv_tok, clipped * adv_tok)
-        return (w_is * m_f * tok_loss).sum() / n_tok
+        return torch.where(active_mask, w_is * tok_loss, zeros).sum() / n_tok
     if loss_type == "grpo":
         clipped = torch.clamp(ratio, clip_lo, clip_hi)
         tok_loss = -torch.minimum(ratio * adv_tok, clipped * adv_tok)
-        per_seq = (w_is * m_f * tok_loss).sum(dim=-1) / seq_eff_len.clamp(min=1.0)
-        return (per_seq * active_seq_mask.float()).sum() / b_act
+        per_seq = torch.where(active_mask, w_is * tok_loss, zeros).sum(dim=-1) / seq_eff_len.clamp(min=1.0)
+        return torch.where(active_seq_mask, per_seq, torch.zeros_like(per_seq)).sum() / b_act
     if loss_type == "dr_grpo":
         clipped = torch.clamp(ratio, clip_lo, clip_hi)
         tok_loss = -torch.minimum(ratio * adv_tok, clipped * adv_tok)
@@ -1077,11 +1081,11 @@ def _compute_grpo_surrogate_from_masks(
         if max_len < 1:
             raise ValueError(f"max_completion_length must be >= 1, got {max_len}.")
         denom = max(1.0, float(b_act) * float(max_len)) if isinstance(b_act, float) else (b_act * float(max_len)).clamp(min=1.0)
-        return (w_is * m_f * tok_loss).sum() / denom
+        return torch.where(active_mask, w_is * tok_loss, zeros).sum() / denom
     if loss_type == "cispo":
         clipped_weight = torch.clamp(ratio, clip_lo, clip_hi).detach()
-        tok_loss = -clipped_weight * adv_tok * cur_lp
-        return (w_is * m_f * tok_loss).sum() / n_tok
+        tok_loss = -clipped_weight * adv_tok * safe_cur
+        return torch.where(active_mask, w_is * tok_loss, zeros).sum() / n_tok
     if loss_type == "sapo":
         tau = torch.where(
             adv_tok > 0.0,
@@ -1090,14 +1094,15 @@ def _compute_grpo_surrogate_from_masks(
         )
         soft_coef = (4.0 / tau) * torch.sigmoid(tau * (ratio - 1.0))
         tok_loss = -soft_coef * adv_tok
-        return (w_is * m_f * tok_loss).sum() / n_tok
+        return torch.where(active_mask, w_is * tok_loss, zeros).sum() / n_tok
     if loss_type == "luspo":
         assert s_seq is not None
         s_1d = s_seq.squeeze(-1)
         s_clipped = torch.clamp(s_1d, clip_lo, clip_hi)
         seq_surr = -torch.minimum(s_1d * adv_seq, s_clipped * adv_seq)
-        weighted_len = (w_is * m_f).sum(dim=-1)
-        return ((weighted_len * seq_surr) * active_seq_mask.float()).sum() / b_act
+        weighted_len = torch.where(active_mask, w_is, zeros).sum(dim=-1)
+        seq_term = weighted_len * seq_surr
+        return torch.where(active_seq_mask, seq_term, torch.zeros_like(seq_term)).sum() / b_act
     raise ValueError(f"Unsupported GRPO loss_type={loss_type!r}.")
 
 
@@ -1152,6 +1157,9 @@ def compute_grpo_policy_loss(
     cur_lp = cur_tok_logps.float()
     old_lp = old_tok_logps.detach().to(device=cur_lp.device, dtype=torch.float32)
     base_mask = valid_mask.to(device=cur_lp.device, dtype=torch.bool)
+    zeros = torch.zeros_like(cur_lp)
+    safe_cur_lp = torch.where(base_mask, cur_lp, zeros)
+    safe_old_lp = torch.where(base_mask, old_lp, zeros)
     m = base_mask.clone()
 
     adv_t = (
@@ -1170,7 +1178,7 @@ def compute_grpo_policy_loss(
     elif adv_t.ndim == 2 and adv_t.shape == (bsz, seq_len):
         adv_tok = adv_t
         denom_adv = base_mask.float().sum(dim=-1).clamp(min=1.0)
-        adv_seq = (adv_t * base_mask.float()).sum(dim=-1) / denom_adv
+        adv_seq = torch.where(base_mask, adv_t, zeros).sum(dim=-1) / denom_adv
     else:
         raise ValueError(
             f"advantages must have shape [B], [B, 1], or [B, T], got {tuple(adv_t.shape)}."
@@ -1179,7 +1187,8 @@ def compute_grpo_policy_loss(
     masked_off_policy_seqs = 0
     if off_policy_mask_threshold is not None:
         seq_cnt = m.sum(dim=-1).clamp(min=1).float()
-        seq_div = ((old_lp - cur_lp.detach()) * m.float()).sum(dim=-1) / seq_cnt
+        opsm_delta = torch.where(m, safe_old_lp - safe_cur_lp.detach(), zeros)
+        seq_div = opsm_delta.sum(dim=-1) / seq_cnt
         opsm_mask_seq = (adv_seq < 0.0) & (seq_div > float(off_policy_mask_threshold)) & (m.sum(dim=-1) > 0)
         masked_off_policy_seqs = int(opsm_mask_seq.sum().item())
         m = m & (~opsm_mask_seq).unsqueeze(-1)
@@ -1212,9 +1221,10 @@ def compute_grpo_policy_loss(
                     f"rollout_tok_logps shape {tuple(rollout_tok_logps.shape)} must match {tuple(cur_lp.shape)}."
                 )
             rollout_lp = rollout_tok_logps.detach().to(device=cur_lp.device, dtype=torch.float32)
-            delta_is = (old_lp - rollout_lp) * m.float()
+            safe_rollout_lp = torch.where(m, rollout_lp, zeros)
+            delta_is = torch.where(m, safe_old_lp - safe_rollout_lp, zeros)
         else:
-            delta_is = (cur_lp.detach() - old_lp) * m.float()
+            delta_is = torch.where(m, safe_cur_lp.detach() - safe_old_lp, zeros)
 
         if is_mismatch_mode == "token_mask":
             rho_is = torch.exp(torch.clamp(delta_is, -20.0, 20.0))
@@ -1229,11 +1239,11 @@ def compute_grpo_policy_loss(
 
     active_tokens = int(m.sum().item())
     if active_tokens == 0:
-        loss = cur_tok_logps.sum() * 0.0
+        loss = safe_cur_lp.sum() * 0.0
     else:
         loss = _compute_grpo_surrogate_from_masks(
-            cur_lp,
-            old_lp,
+            safe_cur_lp,
+            safe_old_lp,
             adv_seq,
             adv_tok,
             base_mask,
@@ -1776,15 +1786,18 @@ def compute_iw_opd_prefix_weights(
     with torch.no_grad():
         s_lp = student_tok_logps.detach().float()
         t_lp = teacher_tok_logps.detach().to(device=s_lp.device, dtype=torch.float32)
-        m = valid_mask.to(device=s_lp.device, dtype=torch.float32)
-        delta = (t_lp - s_lp) * m
+        m_bool = valid_mask.to(device=s_lp.device, dtype=torch.bool)
+        zeros = torch.zeros_like(s_lp)
+        safe_s = torch.where(m_bool, s_lp, zeros)
+        safe_t = torch.where(m_bool, t_lp, zeros)
+        delta = torch.where(m_bool, safe_t - safe_s, zeros)
         # Strictly causal exclusive prefix cumsum: S_{i,t} = sum_{j < t} delta_{i,j}.
         prefix = torch.cumsum(delta, dim=-1) - delta
         raw_w = torch.exp(torch.clamp(float(alpha) * prefix, -20.0, 20.0))
-        clipped_w = torch.clamp(raw_w, float(clip_min), float(clip_max)) * m
-        seq_count = m.sum(dim=-1, keepdim=True).clamp(min=1.0)
+        clipped_w = torch.where(m_bool, torch.clamp(raw_w, float(clip_min), float(clip_max)), zeros)
+        seq_count = m_bool.float().sum(dim=-1, keepdim=True).clamp(min=1.0)
         seq_mean = (clipped_w.sum(dim=-1, keepdim=True) / seq_count).clamp(min=1e-12)
-        return (clipped_w / seq_mean) * m
+        return torch.where(m_bool, clipped_w / seq_mean, zeros)
 
 
 def _chunked_exopd_loss(

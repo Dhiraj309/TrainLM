@@ -762,12 +762,18 @@ def main(argv: list[str] | None = None) -> int:
         teacher = teacher.to(dev)
 
         student = model.to(dev, dtype=load_dtype)
-        if args.activation_checkpointing != "none" and hasattr(student, "_set_gradient_checkpointing"):
-            configure_activation_checkpointing(
-                student,
-                mode=args.activation_checkpointing,
-                every_n_layers=int(args.checkpoint_every_n_layers),
-            )
+        want_ckpt = bool(args.gradient_checkpointing) or args.activation_checkpointing != "none"
+        student_model_type = str(getattr(getattr(student, "config", None), "model_type", "") or "").lower()
+        if want_ckpt:
+            if student_model_type in {"trainlm", "laughlm_loop"} and hasattr(student, "_set_gradient_checkpointing"):
+                ckpt_mode = args.activation_checkpointing if args.activation_checkpointing != "none" else "full"
+                configure_activation_checkpointing(
+                    student,
+                    mode=ckpt_mode,
+                    every_n_layers=int(args.checkpoint_every_n_layers),
+                )
+            elif hasattr(student, "gradient_checkpointing_enable"):
+                student.gradient_checkpointing_enable()
         if use_fsdp2:
             teacher, _ = apply_fsdp2_fully_shard(
                 teacher,
@@ -797,9 +803,17 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         kd_alpha = float(args.kd_alpha)
-        max_steps = int(args.max_steps or cfg.get("max_steps", 100))
         batch_size = int(args.per_device_train_batch_size or cfg.get("per_device_train_batch_size", 1))
         grad_accum = max(1, int(args.gradient_accumulation_steps or cfg.get("gradient_accumulation_steps", 1)))
+        if args.max_steps is not None:
+            max_steps = int(args.max_steps)
+        elif args.max_tokens is not None:
+            import math as _math
+
+            tok_per_step = max(1, batch_size * grad_accum * effective_seq_len * dp_world_size)
+            max_steps = max(1, _math.ceil(int(args.max_tokens) / tok_per_step))
+        else:
+            max_steps = int(cfg.get("max_steps", 100))
         save_every = int(getattr(t_args, "save_steps", 0) or 0)
         raw_save_lim = getattr(t_args, "save_total_limit", None)
         save_limit = 2 if raw_save_lim is None else int(raw_save_lim)

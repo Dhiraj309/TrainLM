@@ -515,6 +515,7 @@ def bundle_tokenizer_artifacts(
     tokenizer_dir: str | Path | None = None,
     init_checkpoint: str | Path | None = None,
     data_dir: str | Path | None = None,
+    is_native_hf: bool = False,
 ) -> Path:
     """Copy tokenizer JSON artifacts into ``final_dir`` and normalize ``tokenizer_config.json``."""
     target = Path(final_dir)
@@ -553,7 +554,8 @@ def bundle_tokenizer_artifacts(
         except Exception:
             tok_cfg = {}
     if (target / "tokenizer.json").is_file() or tok_cfg:
-        tok_cfg["tokenizer_class"] = "PreTrainedTokenizerFast"
+        if not is_native_hf or not tok_cfg.get("tokenizer_class"):
+            tok_cfg["tokenizer_class"] = "PreTrainedTokenizerFast"
         special_map_path = target / "special_tokens_map.json"
         special_map: dict[str, Any] = {}
         if special_map_path.is_file():
@@ -561,14 +563,20 @@ def bundle_tokenizer_artifacts(
                 special_map = json.loads(special_map_path.read_text(encoding="utf-8"))
             except Exception:
                 special_map = {}
-        for key, fallback in (("pad_token", "<|pad|>"), ("eos_token", "<|end|>")):
+        fallbacks = (
+            (("eos_token", None), ("pad_token", None))
+            if is_native_hf
+            else (("pad_token", "<|pad|>"), ("eos_token", "<|end|>"))
+        )
+        for key, fallback in fallbacks:
             if not tok_cfg.get(key):
                 val = special_map.get(key)
                 if isinstance(val, dict):
                     val = val.get("content")
                 if not val and tokenizer is not None:
                     val = getattr(tokenizer, key, None)
-                tok_cfg[key] = val or fallback
+                if val or fallback:
+                    tok_cfg[key] = val or fallback
         tok_cfg_path.write_text(json.dumps(tok_cfg, indent=2) + "\n", encoding="utf-8")
 
     # Under transformers v5, PreTrainedTokenizerFast.save_pretrained() may omit
@@ -757,14 +765,27 @@ def finalize_hf_export_dir(
     """Make ``final_dir`` self-contained for HF Hub and ``AutoModelForCausalLM(..., trust_remote_code=True)``."""
     target = Path(final_dir)
     target.mkdir(parents=True, exist_ok=True)
+
+    detected_model_type = str(getattr(model_config, "model_type", "") or "").strip().lower()
+    if not detected_model_type and (target / "config.json").is_file():
+        try:
+            detected_model_type = str(
+                json.loads((target / "config.json").read_text(encoding="utf-8")).get("model_type", "")
+            ).strip().lower()
+        except Exception:
+            detected_model_type = ""
+    is_native_hf = bool(detected_model_type and detected_model_type not in {"trainlm"})
+
     bundle_tokenizer_artifacts(
         target,
         tokenizer=tokenizer,
         tokenizer_dir=tokenizer_dir,
         init_checkpoint=init_checkpoint,
         data_dir=data_dir,
+        is_native_hf=is_native_hf,
     )
-    write_standalone_hf_files(target)
+    if not is_native_hf:
+        write_standalone_hf_files(target)
     write_generation_config(target, config=model_config, tokenizer=tokenizer)
     if metrics_jsonl_path is not None and Path(metrics_jsonl_path).is_file():
         dst_metrics = target / "metrics.jsonl"
