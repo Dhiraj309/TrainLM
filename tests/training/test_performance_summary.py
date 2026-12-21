@@ -6,8 +6,11 @@ import pytest
 import torch
 from torch import nn
 
-from trainlm.benchmark.mfu import calculate_causal_lm_flops, calculate_mfu
-from trainlm.training.performance import build_performance_summary
+from trainlm.training.performance import (
+    build_performance_summary,
+    calculate_causal_lm_flops,
+    calculate_mfu,
+)
 
 
 class TinyDenseLM(nn.Module):

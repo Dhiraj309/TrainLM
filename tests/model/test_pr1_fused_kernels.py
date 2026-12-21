@@ -259,8 +259,7 @@ def test_no_lru_cache_and_opt_in_liger_default() -> None:
 
 
 def test_rtx_5090_mfu_lookup_and_calculation() -> None:
-    from trainlm.benchmark.mfu import calculate_mfu
-    from trainlm.training.performance import _resolve_hardware_peak
+    from trainlm.training.performance import _resolve_hardware_peak, calculate_mfu
 
     peak_bf16, _ = _resolve_hardware_peak(
         device_type="cuda",

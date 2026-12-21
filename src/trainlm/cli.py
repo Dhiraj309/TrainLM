@@ -17,7 +17,12 @@ from .api import (
 )
 from .data import PackedBinDataset
 from .runtime.diagnostics_cli import collect_diagnostics
-from .finetuning import TrainLMFineTuningConfig, run_finetuning
+try:
+    from .finetuning import TrainLMFineTuningConfig, run_finetuning  # type: ignore[import-not-found]
+except ImportError:
+    TrainLMFineTuningConfig = None  # type: ignore[assignment]
+    def run_finetuning(*args: object, **kwargs: object) -> object:
+        raise RuntimeError("trainlm.finetuning was removed; use scripts/qna/posttrain_stage.py")
 from .pretraining import TrainLMPretrainingConfig
 from .pretraining_run import run_pretraining
 

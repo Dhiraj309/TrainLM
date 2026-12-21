@@ -8,9 +8,12 @@ torch = pytest.importorskip("torch")
 import torch.nn as nn
 
 from trainlm.api import TrainLMTrainingArguments
-from trainlm.benchmark.mfu import calculate_causal_lm_flops, calculate_mfu
 from trainlm.runtime import prepare_distributed_model
-from trainlm.training.performance import build_performance_summary
+from trainlm.training.performance import (
+    build_performance_summary,
+    calculate_causal_lm_flops,
+    calculate_mfu,
+)
 
 
 class _TinyDenseLM(nn.Module):

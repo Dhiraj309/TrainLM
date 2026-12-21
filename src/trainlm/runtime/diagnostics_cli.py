@@ -15,7 +15,14 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
-from .torchtpu_discovery import discover_tpu, normalize_worker_report
+try:
+    from .torchtpu_discovery import discover_tpu, normalize_worker_report  # type: ignore[import-not-found]
+except ImportError:
+    def discover_tpu(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"available": False, "reason": "torchtpu_discovery removed"}
+
+    def normalize_worker_report(report: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return dict(report) if isinstance(report, dict) else {"report": report}
 
 
 def _source_root() -> Path | None:

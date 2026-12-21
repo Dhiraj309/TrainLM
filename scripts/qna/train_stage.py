@@ -285,23 +285,14 @@ def build_stage_training_arguments(
 ) -> Any:
     from trainlm import TrainLMTrainingArguments
 
-    raw_save_steps = save_steps_override if save_steps_override is not None else cfg.get("save_steps")
-    save_strategy, save_steps = resolve_save_strategy_and_steps(raw_save_steps)
-    raw_save_total_limit = (
-        save_total_limit_override
-        if save_total_limit_override is not None
-        else cfg.get("save_total_limit")
+    save_strategy, save_steps, save_total_limit = resolve_save_strategy_and_steps(
+        save_steps_override=save_steps_override,
+        save_total_limit_override=save_total_limit_override,
+        cfg=cfg,
     )
-    save_total_limit = (
-        int(raw_save_total_limit)
-        if raw_save_total_limit is not None and save_strategy == "steps"
-        else (2 if save_strategy == "steps" else None)
-    )
-    remat = resolve_loss_rematerialization(
-        str(cfg.get("loss_rematerialization", "auto")), accel_kind=accel_kind
-    )
+    remat = "chunked" if resolve_loss_rematerialization(cfg=cfg) else str(cfg.get("loss_rematerialization", "auto"))
     chunk_size = resolve_logits_chunk_size(
-        int(cfg.get("logits_chunk_size", 2048)), accel_kind=accel_kind
+        int(cfg.get("sequence_length", 2048)), cfg=cfg
     )
     seq_len = int(seq_len_override if seq_len_override is not None else cfg.get("sequence_length", 2048))
 
