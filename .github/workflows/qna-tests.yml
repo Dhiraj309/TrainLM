@@ -41,5 +41,4 @@ jobs:
         env:
           PYTHONPATH: src
         run: |
-          # Deselect the 85M-parameter trainlm_qna_85m CPU newton_schulz_5 step (>300s on CPU-only runners).
-          PYTHONPATH=src pytest -v tests/qna/ -k "not test_hf_xet_async_sync_cache_cleanup_rank0_and_tool_loop_fallback"
+          PYTHONPATH=src pytest -v tests/qna/

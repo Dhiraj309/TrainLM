@@ -53,33 +53,13 @@ trainlm = "trainlm.cli:main"
 cuda = [
     "torch>=2.5.0",
 ]
-rocm = [
-    "torch>=2.5.0",
-]
-tpu = [
-    "torch>=2.5.0",
-    "torch_xla[tpu]>=2.5.0",
-]
 accelerate = []  # backwards-compatible no-op extra; accelerate is a core dependency
-liger = [
-    "liger-kernel>=0.5.0",
-]
 pretraining = [
     "datasets>=3,<5",
     "tokenizers>=0.21,<1",
 ]
 finetuning = [
     "datasets>=3,<5",
-]
-tpu-xla = [
-    "torch==2.9.0",
-    "torch-xla[tpu]==2.9.0",
-    "transformers==5.15.0",
-]
-tpu-pallas = [
-    "torch==2.9.0",
-    "torch-xla[pallas,tpu]==2.9.0",
-    "transformers==5.15.0",
 ]
 profiling = [
     "tensorboard>=2.18,<3",
@@ -91,28 +71,14 @@ dev = [
     "tomli>=2.2,<3; python_version < '3.11'",
 ]
 
-[tool.uv]
-conflicts = [
-    [
-        { extra = "cuda" },
-        { extra = "rocm" },
-    ],
-]
-
 [tool.uv.sources]
 torch = [
     { index = "pytorch-cu126", extra = "cuda" },
-    { index = "pytorch-rocm72", extra = "rocm" },
 ]
 
 [[tool.uv.index]]
 name = "pytorch-cu126"
 url = "https://download.pytorch.org/whl/cu126"
-explicit = true
-
-[[tool.uv.index]]
-name = "pytorch-rocm72"
-url = "https://download.pytorch.org/whl/rocm7.2"
 explicit = true
 
 [tool.setuptools]
