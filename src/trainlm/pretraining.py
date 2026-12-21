@@ -1702,50 +1702,10 @@ def _preflight_scratch_backend(config: TrainLMPretrainingConfig) -> None:
     from trainlm.runtime.pretraining_profile import require_pretraining_profile
 
     require_pretraining_profile(accelerator=config.accelerator)
-    if config.accelerator not in {"auto", "native_tpu"}:
-        return
-    import torch
-
-    try:
-        import torch_tpu  # noqa: F401 - registers the native backend when installed
-    except ModuleNotFoundError as exc:
-        if exc.name != "torch_tpu":
-            raise
-        if config.accelerator == "native_tpu":
-            raise RuntimeError(
-                "accelerator='native_tpu' requires the torch-tpu package."
-            ) from exc
-
-    from trainlm.runtime.torchtpu_discovery import (
-        discover_tpu, select_auto_backend,
-    )
-
-    report = discover_tpu(
-        torch,
-        verify_allocation=config.accelerator == "native_tpu",
-        include_properties=False,
-    )
     if config.accelerator == "native_tpu":
-        if report.get("device_type") != "tpu":
-            raise RuntimeError(
-                "accelerator='native_tpu' was selected, but this process does "
-                "not see a native TPU. Select a TPU runtime before pretraining."
-            )
-        if report.get("status") != "ready":
-            status = report.get("status", "unknown")
-            error_type = report.get("error_type")
-            detail = f", error_type={error_type}" if error_type else ""
-            raise RuntimeError(
-                f"Native TPU allocation preflight failed (status={status}{detail}). "
-                "Resolve the runtime issue before downloading and preparing data."
-            )
-        if report.get("device_count_visible") != 1:
-            raise RuntimeError(
-                "This experimental pretraining API requires exactly one visible "
-                "native TPU device."
-            )
-        return
-    select_auto_backend(report, cuda_available=torch.cuda.is_available())
+        raise RuntimeError(
+            "accelerator='native_tpu' is not supported in this CUDA/CPU-focused build."
+        )
 
 
 def _preparation_cache_inputs(

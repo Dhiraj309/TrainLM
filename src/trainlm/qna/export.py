@@ -803,10 +803,85 @@ def finalize_hf_export_dir(
     return target
 
 
+def atomic_save_model_snapshot(model: Any, tokenizer: Any | None, target_dir: Path) -> Path:
+    """Save unwrapped model (+ optional tokenizer) to `.tmp` and atomically rename."""
+    import os
+
+    unwrapped = getattr(model, "_orig_mod", model)
+    unwrapped = getattr(unwrapped, "module", unwrapped)
+    target_dir = Path(target_dir)
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = target_dir.parent / f".{target_dir.name}.tmp.{os.getpid()}"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        unwrapped.save_pretrained(tmp_dir)
+        if tokenizer is not None:
+            tokenizer.save_pretrained(tmp_dir)
+        if target_dir.exists():
+            backup = target_dir.parent / f".{target_dir.name}.bak.{os.getpid()}"
+            os.replace(target_dir, backup)
+            os.replace(tmp_dir, target_dir)
+            shutil.rmtree(backup, ignore_errors=True)
+        else:
+            os.replace(tmp_dir, target_dir)
+    except BaseException:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    return target_dir
+
+
+def detect_accelerator_kind() -> str:
+    """Detect ``'cuda'`` or ``'cpu'``."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return "cuda"
+    except Exception:
+        pass
+    return "cpu"
+
+
+def make_synthetic_dataset(num_examples: int, seq_len: int, *, vocab_size: int = 256) -> list[dict[str, Any]]:
+    """Build a tiny deterministic synthetic dataset for --dry-run checks."""
+    import torch
+
+    gen = torch.Generator().manual_seed(0)
+    rows: list[dict[str, Any]] = []
+    for _ in range(int(num_examples)):
+        ids = torch.randint(0, int(vocab_size), (int(seq_len),), generator=gen, dtype=torch.long)
+        rows.append({"input_ids": ids, "labels": ids.clone()})
+    return rows
+
+
+def resolve_save_strategy_and_steps(
+    *,
+    save_steps_override: int | None,
+    save_total_limit_override: int | None,
+    cfg: dict[str, Any] | None = None,
+) -> tuple[str, int, int | None]:
+    """Resolve ``(save_strategy, save_steps, save_total_limit)`` cleanly."""
+    cfg = cfg or {}
+    steps = int(save_steps_override if save_steps_override is not None else cfg.get("save_steps", 0))
+    limit = (
+        int(save_total_limit_override)
+        if save_total_limit_override is not None
+        else (int(cfg["save_total_limit"]) if cfg.get("save_total_limit") is not None else (2 if steps > 0 else None))
+    )
+    strategy = "steps" if steps > 0 else "no"
+    return strategy, steps, limit
+
+
 __all__ = [
     "TOKENIZER_ARTIFACT_FILES",
+    "atomic_save_model_snapshot",
     "bundle_tokenizer_artifacts",
+    "detect_accelerator_kind",
     "finalize_hf_export_dir",
+    "make_synthetic_dataset",
+    "resolve_save_strategy_and_steps",
     "write_generation_config",
     "write_model_card",
     "write_standalone_hf_files",

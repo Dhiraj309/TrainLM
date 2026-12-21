@@ -522,8 +522,6 @@ def main(argv: list[str] | None = None) -> int:
             "or an explicit --resume-from-checkpoint path, not both."
         )
 
-    if not args.dry_run:
-        configure_preimport_tpu_compile_cache(args.compile_cache_dir)
 
     from trainlm import PackedBinDataset, TrainLMTrainer, TrainLMTrainingArguments
     from trainlm.qna.guards import (

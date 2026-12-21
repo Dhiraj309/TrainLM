@@ -10,7 +10,7 @@ import torch.nn.functional as F
 
 from trainlm.config import TrainLMConfig
 from .cache import TrainLMStaticKVCache, _hf_cache_get_kv
-from .fused_ops import TrainLMRMSNorm, resolve_liger_rotary_pos_emb
+from .fused_ops import TrainLMRMSNorm
 from .rotary import TrainLMRotaryEmbedding
 
 
@@ -432,18 +432,6 @@ def _apply_rotary_pos_emb(
         Rotary-embedded query and key tensors.
     """
 
-    if (
-        not _is_torch_compiling()
-        and query.device.type == "cuda"
-        and key.device.type == "cuda"
-        and cos.ndim == 4
-        and cos.shape[1] == 1
-        and sin.ndim == 4
-        and sin.shape[1] == 1
-    ):
-        liger_rope = resolve_liger_rotary_pos_emb()
-        if liger_rope is not None:
-            return liger_rope(query, key, cos.squeeze(1), sin.squeeze(1))
 
     query = (
         query * cos

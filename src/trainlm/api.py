@@ -61,9 +61,6 @@ from trainlm.pretraining import (
     _tokenizer_cache_hashes,
 )
 from trainlm.runtime import Runtime
-from trainlm.runtime.torchtpu_discovery import (
-    discover_tpu, normalize_worker_report, select_auto_backend,
-)
 from trainlm.tasks import CausalLMTask
 from trainlm.training import Trainer as EngineTrainer
 from trainlm.training import (
@@ -2377,49 +2374,12 @@ class TrainLMTrainer:
         elif attn_choice in {"eager", "sdpa", "flash_attention_2"}:
             _try_set_attn_implementation(self.model, attn_choice, strict=True)
 
-        # 1b. Optional Liger-Kernel Triton fusion (strictly opt-in via use_liger_kernel=True).
-        from trainlm.model.trainlm.fused_ops import set_liger_kernels_enabled
-        from trainlm.tasks.chunked_loss import set_liger_flce_enabled
-
-        liger_opt_in = bool(self.args.use_liger_kernel is True)
-        set_liger_kernels_enabled(liger_opt_in)
-        set_liger_flce_enabled(liger_opt_in)
         self._liger_result = None
-        if self.args.use_liger_kernel is True or (
-            self.args.use_liger_kernel == "auto" and device_type == "cuda"
-        ):
-            from trainlm.optimization import apply_liger_kernels
-
-            self._liger_result = apply_liger_kernels(
-                self.model,
-                fuse_linear_cross_entropy=(
-                    self.args.loss_implementation in {"auto", "model", "chunked_linear"}
-                ),
-                strict=(self.args.use_liger_kernel is True),
-            )
-
-        # 1c. Reversible Triton (CUDA) / F.rms_norm replacement when Liger RMSNorm was not applied.
         self._rms_norm_result = None
-        if self.args.use_fused_rms_norm and not (
-            self._liger_result is not None and self._liger_result.fused_rms_norm
-        ):
-            if device_type == "cuda":
-                from trainlm.kernels.triton import (
-                    apply_triton_rms_norm,
-                    is_triton_available,
-                )
+        if self.args.use_fused_rms_norm:
+            from trainlm.optimization import apply_fused_rms_norm
 
-                if is_triton_available():
-                    self._rms_norm_result = apply_triton_rms_norm(self.model)
-            if self._rms_norm_result is None or not self._rms_norm_result.applied:
-                from trainlm.optimization import apply_fused_rms_norm
-
-                self._rms_norm_result = apply_fused_rms_norm(self.model)
-
-        if device_type == "tpu":
-            from trainlm.kernels.pallas.splash_attention import verify_pallas_bridge_runtime
-
-            verify_pallas_bridge_runtime(compiled=bool(self.args.torch_compile))
+            self._rms_norm_result = apply_fused_rms_norm(self.model)
 
         # 2. Splash Attention (explicit or TPU auto-probe via Pallas) + Gated MLP packing.
         splash_runtime: TorchTPUSplashAttentionRuntime | None = None

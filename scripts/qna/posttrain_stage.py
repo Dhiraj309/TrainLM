@@ -14,7 +14,7 @@ for _p in (str(SRC_ROOT), str(REPO_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from scripts.laughlm.common import atomic_save_model_snapshot
+from trainlm.qna.export import atomic_save_model_snapshot
 from trainlm.qna.presets import (
     QNA_ARCH_PRESETS,
     build_qna_model,

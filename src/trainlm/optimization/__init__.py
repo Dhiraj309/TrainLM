@@ -58,12 +58,6 @@ from .hf_attention import (
     expected_causal_visibility,
     install_hf_attention_provider,
 )
-from .pallas_attention import (
-    KVHeadMapping,
-    PallasAttentionRuntime,
-    pallas_grouped_attention_provider,
-    pallas_mha_provider,
-)
 from .attention_tuning import (
     AttentionTuningCache,
     AttentionTuningCandidate,
@@ -86,14 +80,6 @@ from .mlp import (
     PackedGatedMLPProjectionSpec,
     gated_mlp_pack_transform_handler,
 )
-from .hlo_audit import (
-    FusionComponent,
-    FusionDecision,
-    HLOFusionAudit,
-    HLOFusionDecision,
-    HLOFusionObservation,
-    audit_hlo_fusions,
-)
 from .rematerialization import (
     RematerializationMeasurement,
     RematerializationPolicy,
@@ -101,15 +87,6 @@ from .rematerialization import (
     RematerializationSelection,
     module_rematerialization_transform_handler,
     select_rematerialization_policy,
-)
-from .xla_optimizer import (
-    GradientReduction,
-    MaterializedXLAAdamWPolicy,
-    XLAAdamWPolicy,
-    XLAOptimizerEvaluation,
-    XLAOptimizerEvidence,
-    evaluate_xla_optimizer_path,
-    materialize_xla_adamw_policy,
 )
 from .batch_tuning import (
     BatchPrefetchGeometry,
@@ -146,26 +123,10 @@ from .rope_gated_family_adapters import (
     ROPE_GATED_DENSE_MAPPINGS,
     register_rope_gated_dense_adapters,
 )
-from .torchtpu_attention import (
-    TorchTPUKernelInventory,
-    TorchTPUSplashAttentionRuntime,
-    probe_torchtpu_kernels,
-    probe_torchtpu_splash_kernel,
-    torchtpu_splash_attention_provider,
-)
-from .torchtpu_kernels import (
-    PackedGatedMLPBlock,
-    TorchTPUKernelPlanResult,
-    apply_torchtpu_kernel_plan,
-)
 from .quantized_training import (
     QuantizedTrainingMode,
     QuantizedTrainingResult,
     apply_quantized_training,
-)
-from .liger import (
-    LigerKernelResult,
-    apply_liger_kernels,
 )
 from .rmsnorm import (
     RMSNormPatchResult,
@@ -271,12 +232,10 @@ __all__ = [
     "TransformHandler",
     "TransformTransaction",
     "XLAAdamWPolicy",
-    "XLAOptimizerEvaluation",
     "XLAOptimizerEvidence",
     "create_optimizer",
     "audit_hlo_fusions",
     "expected_causal_visibility",
-    "evaluate_xla_optimizer_path",
     "materialize_xla_adamw_policy",
     "inspect_dense_causal_lm",
     "install_hf_attention_provider",
@@ -295,16 +254,9 @@ __all__ = [
     "PackedGatedMLPBlock",
     "TorchTPUKernelInventory",
     "TorchTPUKernelPlanResult",
-    "TorchTPUSplashAttentionRuntime",
-    "apply_torchtpu_kernel_plan",
-    "probe_torchtpu_kernels",
-    "probe_torchtpu_splash_kernel",
-    "torchtpu_splash_attention_provider",
     "QuantizedTrainingMode",
     "QuantizedTrainingResult",
     "apply_quantized_training",
-    "LigerKernelResult",
-    "apply_liger_kernels",
     "RMSNormPatchResult",
     "apply_fused_rms_norm",
     "restore_rms_norm",

@@ -14,7 +14,6 @@ from transformers.modeling_outputs import (
 )
 
 from trainlm.config.configuration_trainlm import LaughLMLoopConfig
-from trainlm.kernels.pallas.recurrent_norm import fused_recurrent_inject_rmsnorm
 
 from .attention import build_gpu_doc_mask
 from .cache import VALID_KV_CACHE_MODES, TrainLMStaticKVCache
@@ -387,21 +386,16 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
         # 2. Shared recurrent core with truncated BPTT bound.
         k_bptt = int(self.config.truncated_bptt_steps)
         detach_cutoff = max(0, active_loops - k_bptt)
-        use_pallas_rec_norm = bool(
-            getattr(self.config, "use_pallas_recurrent_norm", True)
-        )
-
         for step_idx in range(active_loops):
             if self.training and 0 < step_idx <= detach_cutoff:
                 hidden_states = hidden_states.detach()
 
-            hidden_states = fused_recurrent_inject_rmsnorm(
-                hidden_states,
-                h_0,
-                self.recurrent_gate,
-                self.recurrent_norm.weight,
-                eps=float(self.recurrent_norm.eps),
-                use_pallas=use_pallas_rec_norm,
+            gate = torch.sigmoid(self.recurrent_gate).to(dtype=hidden_states.dtype)
+            combined = hidden_states + gate * h_0
+            x_fp32 = combined.to(torch.float32)
+            inv_rms = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + float(self.recurrent_norm.eps))
+            hidden_states = (x_fp32 * inv_rms).to(hidden_states.dtype) * self.recurrent_norm.weight.to(
+                dtype=hidden_states.dtype
             )
             is_last_loop_step = step_idx == (active_loops - 1)
             for layer_idx, layer in enumerate(self.core_layers):
