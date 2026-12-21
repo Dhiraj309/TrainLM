@@ -16,7 +16,12 @@ import torch
 from torch.utils.data import IterableDataset, get_worker_info
 
 from .cursor import PackedDataCursor, PackedDataCursorState
-from .gcs import is_gcs_uri, stage_gcs_prefix
+def is_gcs_uri(value: str) -> bool:
+    return str(value).startswith("gs://")
+
+
+def stage_gcs_prefix(*args: Any, **kwargs: Any) -> Any:
+    raise RuntimeError("GCS staging is not supported in this build.")
 from .huggingface import HuggingFacePackedShardSource, HuggingFaceShardSourceConfig
 from .manifest import (
     PackedBinaryShardManifest,

@@ -874,6 +874,18 @@ def resolve_save_strategy_and_steps(
     return strategy, steps, limit
 
 
+def resolve_logits_chunk_size(seq_len: int, *, cfg: dict[str, Any] | None = None) -> int:
+    cfg = cfg or {}
+    if cfg.get("logits_chunk_size") is not None:
+        return int(cfg["logits_chunk_size"])
+    return 1024 if int(seq_len) >= 1024 else 256
+
+
+def resolve_loss_rematerialization(*, cfg: dict[str, Any] | None = None) -> bool:
+    cfg = cfg or {}
+    return bool(cfg.get("rematerialize_loss", False))
+
+
 __all__ = [
     "TOKENIZER_ARTIFACT_FILES",
     "atomic_save_model_snapshot",

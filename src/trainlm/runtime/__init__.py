@@ -1,8 +1,5 @@
 from .base import BackendDiagnostics, ExecutionBackend, LogicalMesh, Precision
 from .runtime import Runtime, TorchRuntime
-from .torchtpu import TorchTPURuntime
-from .torchtpu_discovery import discover_tpu
-from .xla import XlaMesh, XlaRuntime
 from .accumulation import (
     AccumulationEvidence,
     AccumulationPlan,

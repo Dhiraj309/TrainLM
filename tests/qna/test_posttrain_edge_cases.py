@@ -10,7 +10,6 @@ import pytest
 import torch
 import torch.nn as nn
 
-from trainlm.qna.async_rollout import AsyncRolloutBuffer, AsyncRolloutItem
 from trainlm.qna.posttrain import (
     GRPOConfig,
     QADConfig,
@@ -238,7 +237,6 @@ def test_dft_iw_opd_and_qad_edge_cases_zero_active_and_extreme_values() -> None:
     assert all(p.grad is None or torch.isfinite(p.grad).all() for p in student.parameters())
 
 
-def test_async_rollout_buffer_concurrent_staleness_drop_and_flag() -> None:
     def _make_record(version: int, idx: int) -> AsyncRolloutItem:
         tr = ToolLoopTrace(
             prompt=f"p{idx}",

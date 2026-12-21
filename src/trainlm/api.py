@@ -2249,14 +2249,9 @@ class TrainLMTrainer:
                 "TrainLMTrainer; use accelerator='auto' for local execution."
             )
         if accelerator == "auto":
-            try:
-                import torch_tpu  # noqa: F401 - register the TPU for discovery
-            except ModuleNotFoundError as exc:
-                if exc.name != "torch_tpu":
-                    raise
-            report = discover_tpu(
-                torch, verify_allocation=False, include_properties=False
-            )
+            from trainlm.runtime.runtime import TorchRuntime
+
+            return TorchRuntime()
             accelerator = select_auto_backend(
                 report, cuda_available=torch.cuda.is_available()
             )
@@ -2333,12 +2328,6 @@ class TrainLMTrainer:
                         tie_fn()
 
     def _apply_kernel_and_attention_plan(self, *, optimizer_injected: bool) -> None:
-        from trainlm.optimization import (
-            TorchTPUSplashAttentionRuntime,
-            apply_torchtpu_kernel_plan,
-            probe_torchtpu_splash_kernel,
-        )
-
         # 0. Hardware tile alignment inspection and optional 128-multiple vocab padding.
         from trainlm.optimization import (
             inspect_model_alignment,

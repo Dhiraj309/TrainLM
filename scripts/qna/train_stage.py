@@ -17,9 +17,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.laughlm.common import (
+from trainlm.qna.export import (
     atomic_save_model_snapshot,
-    configure_preimport_tpu_compile_cache,
     detect_accelerator_kind,
     make_synthetic_dataset,
     resolve_logits_chunk_size,
