@@ -149,6 +149,129 @@ def build_qna_bpe_tokenizer(
     return tokenizer
 
 
+def build_qna_superbpe_tokenizer(
+    texts: Iterable[str],
+    *,
+    vocab_size: int = 16384,
+    stage1_ratio: float = 0.8,
+    min_frequency: int = 2,
+    output_dir: str | Path | None = None,
+) -> Any:
+    """Train a two-stage SuperBPE tokenizer with reserved tool special tokens.
+
+    Stage 1 trains a standard whitespace-isolated ByteLevel BPE up to
+    ``int(vocab_size * stage1_ratio)``. Stage 2 inherits Stage 1's exact vocab
+    and merge table and continues BPE merging across whitespace boundaries
+    (``ByteLevel(use_regex=False)``) up to ``vocab_size`` (aligned to 128).
+    """
+    if isinstance(vocab_size, bool) or not isinstance(vocab_size, int) or vocab_size < 512:
+        raise ValueError("vocab_size must be an integer >= 512.")
+    if vocab_size % 128 != 0:
+        raise ValueError("vocab_size must be a multiple of 128 for SuperBPE.")
+    if not (0.1 <= float(stage1_ratio) <= 0.99):
+        raise ValueError("stage1_ratio must be in [0.1, 0.99].")
+    try:
+        from collections import Counter
+        from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers, trainers
+        from transformers import PreTrainedTokenizerFast
+    except ImportError as exc:
+        raise RuntimeError(
+            "Building a Q&A SuperBPE tokenizer requires 'tokenizers' and 'transformers'."
+        ) from exc
+
+    corpus = [str(t) for t in texts if str(t)]
+    if not corpus:
+        raise ValueError("At least one non-empty training text is required.")
+
+    stage1_vocab_size = max(512, min(vocab_size - 1, int(vocab_size * float(stage1_ratio))))
+    if stage1_vocab_size <= len(QNA_SPECIAL_TOKENS) + 256:
+        stage1_vocab_size = min(vocab_size - 1, len(QNA_SPECIAL_TOKENS) + 256)
+
+    # Stage 1: standard whitespace-isolated ByteLevel BPE
+    s1_backend = Tokenizer(models.BPE(unk_token=UNK_TOKEN))
+    s1_backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    s1_backend.decoder = decoders.ByteLevel()
+    s1_trainer = trainers.BpeTrainer(
+        vocab_size=stage1_vocab_size,
+        min_frequency=max(1, int(min_frequency)),
+        special_tokens=list(QNA_SPECIAL_TOKENS),
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+    )
+    s1_backend.train_from_iterator(corpus, trainer=s1_trainer)
+
+    s1_json = json.loads(s1_backend.to_str())
+    vocab: dict[str, int] = dict(s1_json["model"]["vocab"])
+    raw_merges = s1_json["model"]["merges"]
+    merges: list[tuple[str, str]] = [
+        tuple(m.split(" ", 1)) if isinstance(m, str) else (m[0], m[1])
+        for m in raw_merges
+    ]
+
+    # Stage 2: relax whitespace barrier (pre-tokenize each doc as one ByteLevel stream)
+    # and continue incremental BPE merges seeded from Stage 1's vocab & merges.
+    special_set = set(QNA_SPECIAL_TOKENS)
+    doc_tokens: list[list[str]] = []
+    for doc in corpus:
+        enc = s1_backend.encode(doc, add_special_tokens=False)
+        toks = [t for t in enc.tokens if t not in special_set]
+        if len(toks) >= 2:
+            doc_tokens.append(toks)
+
+    min_freq = max(1, int(min_frequency))
+    while len(vocab) < vocab_size:
+        pair_counts: Counter[tuple[str, str]] = Counter()
+        for toks in doc_tokens:
+            for i in range(len(toks) - 1):
+                pair_counts[(toks[i], toks[i + 1])] += 1
+        if not pair_counts:
+            break
+        best_pair, best_freq = pair_counts.most_common(1)[0]
+        if best_freq < min_freq:
+            break
+        merged = best_pair[0] + best_pair[1]
+        if merged in vocab:
+            # Avoid infinite loop if token already exists
+            break
+        vocab[merged] = len(vocab)
+        merges.append(best_pair)
+        a, b = best_pair
+        new_docs: list[list[str]] = []
+        for toks in doc_tokens:
+            out: list[str] = []
+            i = 0
+            n = len(toks)
+            while i < n:
+                if i < n - 1 and toks[i] == a and toks[i + 1] == b:
+                    out.append(merged)
+                    i += 2
+                else:
+                    out.append(toks[i])
+                    i += 1
+            if len(out) >= 2:
+                new_docs.append(out)
+        doc_tokens = new_docs
+
+    s2_backend = Tokenizer(models.BPE(vocab=vocab, merges=merges, unk_token=UNK_TOKEN))
+    s2_backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
+    s2_backend.decoder = decoders.ByteLevel()
+    s2_backend.add_special_tokens([AddedToken(tok, special=True) for tok in QNA_SPECIAL_TOKENS])
+
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=s2_backend,
+        bos_token=BOS_TOKEN,
+        eos_token=EOS_TOKEN,
+        pad_token=PAD_TOKEN,
+        unk_token=UNK_TOKEN,
+        additional_special_tokens=list(QNA_TOOL_TOKENS),
+    )
+    token_ids = validate_qna_tokenizer(tokenizer)
+
+    if output_dir is not None:
+        save_qna_tokenizer(tokenizer, output_dir, token_ids=token_ids)
+
+    return tokenizer
+
+
 def extend_hf_tokenizer(
     base_tokenizer: str | Path | Any,
     *,
