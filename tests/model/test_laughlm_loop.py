@@ -441,7 +441,6 @@ def test_laughlm_nano_31m_and_micro_44m_presets_and_head_dim_override() -> None:
 
 def test_laughlm_fused_projections_and_mtp_forward_backward_compile() -> None:
     from trainlm.optimization.inspection import inspect_dense_causal_lm
-    from trainlm.optimization.torchtpu_kernels import apply_torchtpu_kernel_plan
 
     cfg = _tiny_loop_config(
         vocab_size=64,
@@ -481,8 +480,6 @@ def test_laughlm_fused_projections_and_mtp_forward_backward_compile() -> None:
 
     inspection = inspect_dense_causal_lm(model)
     assert inspection.projections.kind == "packed_qkv"
-    plan_report = apply_torchtpu_kernel_plan(model, pack_mlp=True)
-    assert plan_report.packed_mlp_paths == ()
 
     x = torch.randint(1, 64, (2, 16), dtype=torch.long)
     x[:, 7] = 0

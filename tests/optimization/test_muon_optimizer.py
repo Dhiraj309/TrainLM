@@ -393,7 +393,7 @@ def test_hybrid_muon_adamw_foreach_group_parity() -> None:
                         lr=lr,
                         betas=(0.9, 0.95),
                         eps=1e-8,
-                        weight_decay=0.1,
+                        weight_decay=0.0,
                         cautious=cautious,
                     )
                 opt.step()

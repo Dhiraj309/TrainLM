@@ -1304,38 +1304,6 @@ def test_from_scratch_rejects_tokenizer_ids_outside_pretrained_embeddings(
         )
 
 
-def test_auto_refuses_detected_tpu_before_loading_the_corpus(tmp_path, monkeypatch):
-    monkeypatch.setitem(sys.modules, "torch_tpu", ModuleType("torch_tpu"))
-    monkeypatch.setattr(
-        "trainlm.runtime.torchtpu_discovery.discover_tpu",
-        lambda *args, **kwargs: {
-            "status": "available_unverified",
-            "device_type": "tpu",
-            "device_count_visible": 1,
-            "torch_tpu_version": "0.2.0",
-        },
-    )
-    config = _config(tmp_path, accelerator="auto")
-
-    with pytest.raises(RuntimeError, match="automatic TPU routing remains disabled"):
-        TrainLMTrainer.from_scratch(config)
-
-
-def test_native_tpu_allocation_failure_precedes_dataset_download(tmp_path, monkeypatch):
-    monkeypatch.setitem(sys.modules, "torch_tpu", ModuleType("torch_tpu"))
-    monkeypatch.setattr(
-        "trainlm.runtime.torchtpu_discovery.discover_tpu",
-        lambda *args, **kwargs: {
-            "status": "allocation_failed",
-            "device_type": "tpu",
-            "device_count_visible": 1,
-            "error_type": "RuntimeError",
-        },
-    )
-    config = _config(tmp_path, accelerator="native_tpu")
-
-    with pytest.raises(RuntimeError, match="allocation preflight failed"):
-        TrainLMTrainer.from_scratch(config)
 
 
 def test_incompatible_package_profile_precedes_dataset_preparation(

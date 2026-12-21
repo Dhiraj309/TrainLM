@@ -66,6 +66,7 @@ def test_apply_quantized_training_fp8_filters_lm_head_and_unaligned(monkeypatch)
 
     fake_torchao = ModuleType("torchao")
     fake_float8 = ModuleType("torchao.float8")
+    fake_float8.Float8LinearConfig = type("Float8LinearConfig", (), {"from_recipe_name": staticmethod(lambda name: name)})  # type: ignore[attr-defined]
     fake_float8.convert_to_float8_training = fake_convert  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "torchao", fake_torchao)
     monkeypatch.setitem(sys.modules, "torchao.float8", fake_float8)
@@ -76,6 +77,7 @@ def test_apply_quantized_training_fp8_filters_lm_head_and_unaligned(monkeypatch)
         mode="fp8",
         backend="torchao.float8",
         excluded_modules=("lm_head", "embed_tokens"),
+        recipe="default",
     )
     assert converted == ["proj"]
 
@@ -133,6 +135,7 @@ def test_trainer_wires_quantized_training(tmp_path, monkeypatch) -> None:
     called: list[str] = []
     fake_torchao = ModuleType("torchao")
     fake_float8 = ModuleType("torchao.float8")
+    fake_float8.Float8LinearConfig = type("Float8LinearConfig", (), {"from_recipe_name": staticmethod(lambda name: name)})  # type: ignore[attr-defined]
     fake_float8.convert_to_float8_training = lambda m, module_filter_fn: called.append("fp8")  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "torchao", fake_torchao)
     monkeypatch.setitem(sys.modules, "torchao.float8", fake_float8)
