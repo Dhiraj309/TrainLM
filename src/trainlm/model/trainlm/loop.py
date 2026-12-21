@@ -64,6 +64,30 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
         self.recurrent_gate = nn.Parameter(torch.zeros(config.hidden_size))
         self.recurrent_norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+        if bool(getattr(config, "use_arloop", False)):
+            d_k = max(16, config.hidden_size // 4)
+            self.arloop_norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            self.arloop_q_proj = nn.Linear(config.hidden_size, d_k, bias=False)
+            self.arloop_k_proj = nn.Linear(config.hidden_size, d_k, bias=False)
+            self.arloop_gate = nn.Parameter(torch.zeros(1))
+        else:
+            self.arloop_norm = None
+            self.arloop_q_proj = None
+            self.arloop_k_proj = None
+            self.arloop_gate = None
+
+        if bool(getattr(config, "use_value_embeddings", False)):
+            self.value_embed_tokens = nn.Embedding(
+                config.vocab_size,
+                config.hidden_size,
+                self.padding_idx,
+            )
+            self.value_embed_gate = nn.Parameter(torch.zeros(1))
+        else:
+            self.value_embed_tokens = None
+            self.value_embed_gate = None
+
         self.gradient_checkpointing = False
         self.post_init()
 
@@ -382,21 +406,46 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
 
         # Anchor residual injected before each recurrent iteration.
         h_0 = hidden_states
+        use_input_inj = bool(getattr(self.config, "use_input_injection", True))
+        stoch_depth = float(getattr(self.config, "loop_stochastic_depth", 0.0))
+        use_arloop = bool(getattr(self.config, "use_arloop", False)) and self.arloop_q_proj is not None
+        arloop_window = max(1, int(getattr(self.config, "arloop_window", 4)))
+        depth_history: list[torch.Tensor] = [hidden_states] if use_arloop else []
+
+        if self.value_embed_tokens is not None and input_ids is not None:
+            v_tok = self.value_embed_tokens(input_ids).to(dtype=hidden_states.dtype)
+            hidden_states = hidden_states + torch.tanh(self.value_embed_gate).to(dtype=hidden_states.dtype) * v_tok
 
         # 2. Shared recurrent core with truncated BPTT bound.
         k_bptt = int(self.config.truncated_bptt_steps)
         detach_cutoff = max(0, active_loops - k_bptt)
         for step_idx in range(active_loops):
+            if self.training and stoch_depth > 0.0 and step_idx > 0:
+                if torch.rand((), device=hidden_states.device).item() < stoch_depth:
+                    continue
             if self.training and 0 < step_idx <= detach_cutoff:
                 hidden_states = hidden_states.detach()
 
-            gate = torch.sigmoid(self.recurrent_gate).to(dtype=hidden_states.dtype)
-            combined = hidden_states + gate * h_0
+            if use_input_inj:
+                gate = torch.sigmoid(self.recurrent_gate).to(dtype=hidden_states.dtype)
+                combined = hidden_states + gate * h_0
+            else:
+                combined = hidden_states
             x_fp32 = combined.to(torch.float32)
             inv_rms = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + float(self.recurrent_norm.eps))
             hidden_states = (x_fp32 * inv_rms).to(hidden_states.dtype) * self.recurrent_norm.weight.to(
                 dtype=hidden_states.dtype
             )
+            if use_arloop and depth_history:
+                hist_slice = depth_history[-arloop_window:]
+                hist_stack = torch.stack(hist_slice, dim=0)
+                q = self.arloop_q_proj(self.arloop_norm(hidden_states))
+                k = self.arloop_k_proj(self.arloop_norm(hist_stack))
+                scores = (q.unsqueeze(0) * k).sum(dim=-1) / math.sqrt(max(1, q.shape[-1]))
+                weights = torch.softmax(scores, dim=0).unsqueeze(-1)
+                mixed = (weights * hist_stack).sum(dim=0)
+                hidden_states = hidden_states + torch.tanh(self.arloop_gate).to(dtype=hidden_states.dtype) * mixed
+                depth_history.append(hidden_states)
             is_last_loop_step = step_idx == (active_loops - 1)
             for layer_idx, layer in enumerate(self.core_layers):
                 capture_v = use_v_res and v_anchor is None and step_idx == 0 and layer_idx == 0

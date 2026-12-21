@@ -424,6 +424,17 @@ class LaughLMLoopConfig(TrainLMConfig):
         use_pallas_recurrent_norm: bool = True,
         deep_init_scale: bool = False,
         loop_depth_schedule: tuple[int, ...] | list[int] | str | None = None,
+        use_arloop: bool = False,
+        arloop_window: int = 4,
+        use_value_embeddings: bool = False,
+        value_emb_layer_indices: tuple[int, ...] | list[int] | None = None,
+        mlp_activation: str = "swiglu",
+        use_input_injection: bool = True,
+        loop_stochastic_depth: float = 0.0,
+        kv_cache_mode: str = "per_loop",
+        mtp_num_heads: int = 0,
+        mtp_mode: str = "soft_mtp",
+        mtp_loss_weight: float = 0.0,
         **kwargs,
     ):
         self.num_prelude_layers = int(num_prelude_layers)
@@ -442,6 +453,19 @@ class LaughLMLoopConfig(TrainLMConfig):
         elif isinstance(loop_depth_schedule, list):
             loop_depth_schedule = tuple(loop_depth_schedule)
         self.loop_depth_schedule = loop_depth_schedule
+        self.use_arloop = bool(use_arloop)
+        self.arloop_window = int(arloop_window)
+        self.use_value_embeddings = bool(use_value_embeddings)
+        self.value_emb_layer_indices = (
+            list(value_emb_layer_indices) if value_emb_layer_indices is not None else None
+        )
+        self.mlp_activation = str(mlp_activation)
+        self.use_input_injection = bool(use_input_injection)
+        self.loop_stochastic_depth = float(loop_stochastic_depth)
+        self.kv_cache_mode = str(kv_cache_mode)
+        self.mtp_num_heads = int(mtp_num_heads)
+        self.mtp_mode = str(mtp_mode)
+        self.mtp_loss_weight = float(mtp_loss_weight)
         kwargs.setdefault(
             "num_hidden_layers",
             self.num_prelude_layers + self.num_core_layers + self.num_coda_layers,
@@ -574,6 +598,66 @@ class LaughLMLoopConfig(TrainLMConfig):
             "truncated_bptt_steps": 8,
             "use_pallas_recurrent_norm": True,
             "max_position_embeddings": 2048,
+            "rope_theta": 100000.0,
+            "rms_norm_eps": 1e-5,
+            "tie_word_embeddings": True,
+            "use_cache": False,
+        }
+        return cls._build_v6e_tiny_preset(defaults, **overrides)
+
+    @classmethod
+    def trainlm_nano_loop_47m(cls, **overrides) -> "LaughLMLoopConfig":
+        """~46.5M stored / 20-effective-layer (2 + 4x4 + 2) Nano-Loop preset."""
+        defaults = {
+            "vocab_size": 16384,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+            "pad_token_id": 0,
+            "hidden_size": 640,
+            "intermediate_size": 1792,
+            "num_attention_heads": 10,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "num_prelude_layers": 2,
+            "num_core_layers": 4,
+            "num_coda_layers": 2,
+            "num_loop_iterations": 4,
+            "train_min_loops": 2,
+            "train_max_loops": 4,
+            "truncated_bptt_steps": 4,
+            "use_pallas_recurrent_norm": True,
+            "use_qk_norm": True,
+            "max_position_embeddings": 4096,
+            "rope_theta": 100000.0,
+            "rms_norm_eps": 1e-5,
+            "tie_word_embeddings": True,
+            "use_cache": False,
+        }
+        return cls._build_v6e_tiny_preset(defaults, **overrides)
+
+    @classmethod
+    def trainlm_micro_loop_90m(cls, **overrides) -> "LaughLMLoopConfig":
+        """~89.5M stored / 30-effective-layer (3 + 6x4 + 3) Micro-Loop preset."""
+        defaults = {
+            "vocab_size": 16384,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+            "pad_token_id": 0,
+            "hidden_size": 768,
+            "intermediate_size": 2048,
+            "num_attention_heads": 12,
+            "num_key_value_heads": 4,
+            "head_dim": 64,
+            "num_prelude_layers": 3,
+            "num_core_layers": 6,
+            "num_coda_layers": 3,
+            "num_loop_iterations": 4,
+            "train_min_loops": 2,
+            "train_max_loops": 4,
+            "truncated_bptt_steps": 4,
+            "use_pallas_recurrent_norm": True,
+            "use_qk_norm": True,
+            "max_position_embeddings": 4096,
             "rope_theta": 100000.0,
             "rms_norm_eps": 1e-5,
             "tie_word_embeddings": True,

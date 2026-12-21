@@ -31,11 +31,20 @@ class TrainLMSwiGLU(nn.Module):
 
         self.hidden_size = config.hidden_size
         self.intermediate_size = config.intermediate_size
+        self.mlp_activation = str(getattr(config, "mlp_activation", "swiglu"))
         self.use_fused_projections = bool(
             getattr(config, "use_fused_projections", False)
         )
 
-        if self.use_fused_projections:
+        if self.mlp_activation == "relu2":
+            self.gate_proj = None
+            self.gate_up_proj = None
+            self.up_proj = nn.Linear(
+                self.hidden_size,
+                self.intermediate_size,
+                bias=config.mlp_bias,
+            )
+        elif self.use_fused_projections:
             self.gate_proj = None
             self.up_proj = None
             self.gate_up_proj = nn.Linear(
@@ -83,7 +92,10 @@ class TrainLMSwiGLU(nn.Module):
                 (batch_size, sequence_length, hidden_size)
         """
 
-        if self.gate_up_proj is not None:
+        if self.mlp_activation == "relu2":
+            assert self.up_proj is not None
+            hidden_states = F.relu(self.up_proj(hidden_states)).square()
+        elif self.gate_up_proj is not None:
             gate, up = self.gate_up_proj(hidden_states).chunk(2, dim=-1)
             hidden_states = apply_fused_silu_mul(gate, up)
         else:

@@ -11,18 +11,24 @@ from trainlm.config import LaughLMLoopConfig, TrainLMConfig
 QNA_ARCH_PRESETS = (
     "trainlm_qna_85m",
     "laughlm_micro_44m",
+    "trainlm_nano_loop_47m",
+    "trainlm_micro_loop_90m",
     "trainlm_small_165m",
 )
 
 DEFAULT_PRESET_VOCAB_SIZES: dict[str, int] = {
     "trainlm_qna_85m": 16384,
     "laughlm_micro_44m": 16384,
+    "trainlm_nano_loop_47m": 16384,
+    "trainlm_micro_loop_90m": 16384,
     "trainlm_small_165m": 32768,
 }
 
 PRESET_STAGE_LR_DEFAULTS: dict[str, dict[str, float]] = {
     "trainlm_qna_85m": {"stage1": 0.003, "stage2": 0.0015, "stage3": 0.0002},
     "laughlm_micro_44m": {"stage1": 0.003, "stage2": 0.0015, "stage3": 0.0002},
+    "trainlm_nano_loop_47m": {"stage1": 0.003, "stage2": 0.0015, "stage3": 0.0002},
+    "trainlm_micro_loop_90m": {"stage1": 0.0025, "stage2": 0.0012, "stage3": 0.00015},
     "trainlm_small_165m": {"stage1": 0.0025, "stage2": 0.0012, "stage3": 0.00015},
 }
 
@@ -77,7 +83,7 @@ def build_qna_model_config(
         return TrainLMConfig.trainlm_qna_85m(**common_kwargs)
     if arch_preset == "trainlm_small_165m":
         return TrainLMConfig.trainlm_small_165m(**common_kwargs)
-    if arch_preset == "laughlm_micro_44m":
+    if arch_preset in {"laughlm_micro_44m", "trainlm_nano_loop_47m", "trainlm_micro_loop_90m"}:
         defaults: dict[str, Any] = {
             "pad_token_id": 0,
             "bos_token_id": 1,
@@ -90,7 +96,7 @@ def build_qna_model_config(
         if "qk_norm" in common_kwargs:
             defaults["use_qk_norm"] = bool(common_kwargs.pop("qk_norm"))
         defaults.update(common_kwargs)
-        return LaughLMLoopConfig.laughlm_micro_44m(**defaults)
+        return getattr(LaughLMLoopConfig, arch_preset)(**defaults)
     raise ValueError(
         f"Unsupported arch_preset {arch_preset!r}; expected one of {QNA_ARCH_PRESETS}."
     )
