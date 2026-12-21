@@ -12,6 +12,58 @@ import urllib.request
 
 ALLOWED_CODE_LANGS = {"python", "typescript", "rust", "bash", "sql"}
 
+_CHAT_FORMAT_TAG_DEFAULTS: dict[str, dict[str, str]] = {
+    "trainlm": {
+        "tool_call_open": "<|tool_call|>",
+        "tool_call_close": "</|tool_call|>",
+        "tool_obs_open": "<|tool_obs|>",
+        "tool_obs_close": "</|tool_obs|>",
+        "stop_token": "</s>",
+    },
+    "olmoe_native": {
+        "tool_call_open": "<|python|>",
+        "tool_call_close": "</|python|>",
+        "tool_obs_open": "<tool_output>\n",
+        "tool_obs_close": "\n</tool_output>",
+        "stop_token": "<|endoftext|>",
+    },
+    "qwen3_coder_xml": {
+        "tool_call_open": "<tool_call>\n<function=python>\n<parameter=code>",
+        "tool_call_close": "</parameter>\n</function>\n</tool_call>",
+        "tool_obs_open": "<|im_end|>\n<|im_start|>user\n<tool_response>\n",
+        "tool_obs_close": "\n</tool_response><|im_end|>\n<|im_start|>assistant\n",
+        "stop_token": "<|im_end|>",
+    },
+}
+
+
+def resolve_tool_tags(
+    *,
+    chat_format: str = "trainlm",
+    tool_call_open: str | None = None,
+    tool_call_close: str | None = None,
+    tool_obs_open: str | None = None,
+    tool_obs_close: str | None = None,
+    stop_token: str | None = None,
+) -> dict[str, str]:
+    """Resolve configurable tool-call, tool-observation, and stop tags."""
+    if chat_format not in _CHAT_FORMAT_TAG_DEFAULTS:
+        raise ValueError(
+            f"Unsupported chat_format={chat_format!r}; expected one of {tuple(_CHAT_FORMAT_TAG_DEFAULTS)}."
+        )
+    base = dict(_CHAT_FORMAT_TAG_DEFAULTS[chat_format])
+    if tool_call_open is not None:
+        base["tool_call_open"] = tool_call_open
+    if tool_call_close is not None:
+        base["tool_call_close"] = tool_call_close
+    if tool_obs_open is not None:
+        base["tool_obs_open"] = tool_obs_open
+    if tool_obs_close is not None:
+        base["tool_obs_close"] = tool_obs_close
+    if stop_token is not None:
+        base["stop_token"] = stop_token
+    return base
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -27,6 +79,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--api-key", default="EMPTY")
     parser.add_argument("--concurrency", type=int, default=8)
     parser.add_argument("--max-new-tokens", type=int, default=512)
+    parser.add_argument(
+        "--chat-format",
+        default="trainlm",
+        choices=("trainlm", "olmoe_native", "qwen3_coder_xml"),
+        help="Tool-trace chat/tag format preset (default: trainlm).",
+    )
+    parser.add_argument("--tool-call-open", default=None, help="Override opening tool-call tag.")
+    parser.add_argument("--tool-call-close", default=None, help="Override closing tool-call tag.")
+    parser.add_argument("--tool-obs-open", default=None, help="Override opening tool-observation tag.")
+    parser.add_argument("--tool-obs-close", default=None, help="Override closing tool-observation tag.")
+    parser.add_argument("--stop-token", default=None, help="Override trailing turn stop token.")
     parser.add_argument("--hf-token", default=None)
     parser.add_argument("--dry-run", action="store_true", help="Generate synthetic multi-domain JSONL offline (with intentional malformed/contaminated rows).")
     return parser.parse_args(argv)
@@ -73,6 +136,7 @@ def generate_teacher_batch(
     api_key: str = "EMPTY",
     concurrency: int = 8,
     max_new_tokens: int = 512,
+    stop_token: str = "</s>",
 ) -> list[dict[str, Any]]:
     """Generate teacher completions via vLLM/SGLang HTTP endpoint or local HF fallback."""
     if not prompts:
@@ -93,7 +157,8 @@ def generate_teacher_batch(
             }
             for fut in as_completed(futs):
                 item = dict(futs[fut])
-                item["text"] = fut.result().rstrip() + "</s>"
+                text = fut.result().rstrip()
+                item["text"] = text if text.endswith(stop_token) else text + stop_token
                 results.append(item)
         return results
 
@@ -102,7 +167,7 @@ def generate_teacher_batch(
 
     tok = AutoTokenizer.from_pretrained(teacher_model, trust_remote_code=True)
     model = AutoModelForCausalLM.from_pretrained(
-        teacher_model, torch_dtype=torch.bfloat16, device_map="auto", trust_remote_code=True
+        teacher_model, dtype=torch.bfloat16, device_map="auto", trust_remote_code=True
     )
     model.eval()
     for p in prompts:
@@ -113,7 +178,8 @@ def generate_teacher_batch(
             out = model.generate(**enc, max_new_tokens=max_new_tokens, do_sample=True, temperature=0.7, top_p=0.80)
         new_ids = out[0, enc["input_ids"].shape[-1] :]
         item = dict(p)
-        item["text"] = tok.decode(new_ids, skip_special_tokens=True).rstrip() + "</s>"
+        text = tok.decode(new_ids, skip_special_tokens=True).rstrip()
+        item["text"] = text if text.endswith(stop_token) else text + stop_token
         results.append(item)
     return results
 
@@ -205,8 +271,24 @@ def fetch_hf_domain_records(args: argparse.Namespace) -> list[dict[str, Any]]:
     return records
 
 
-def build_dry_run_records() -> list[dict[str, Any]]:
+def build_dry_run_records(
+    *,
+    chat_format: str = "trainlm",
+    tool_call_open: str | None = None,
+    tool_call_close: str | None = None,
+    tool_obs_open: str | None = None,
+    tool_obs_close: str | None = None,
+    stop_token: str | None = None,
+) -> list[dict[str, Any]]:
     """Build deterministic synthetic multi-domain JSONL (including invalid/contaminated rows for filtering)."""
+    tags = resolve_tool_tags(
+        chat_format=chat_format,
+        tool_call_open=tool_call_open,
+        tool_call_close=tool_call_close,
+        tool_obs_open=tool_obs_open,
+        tool_obs_close=tool_obs_close,
+        stop_token=stop_token,
+    )
     rows: list[dict[str, Any]] = []
     # Valid core_code (>= 6 lines so FIM transform exercises cleanly)
     for i in range(6):
@@ -244,7 +326,7 @@ def build_dry_run_records() -> list[dict[str, Any]]:
                 "expected_answer": str(ans),
             }
         )
-    # Valid tech_docs_and_tools (docs + ToolLoopRunner traces with </s>)
+    # Valid tech_docs_and_tools (docs + ToolLoopRunner traces in selected format)
     rows.append(
         {
             "domain": "tech_docs_and_tools",
@@ -252,15 +334,28 @@ def build_dry_run_records() -> list[dict[str, Any]]:
             "edu_score": 4.5,
         }
     )
+    tool_body = (
+        f"{tags['tool_call_open']}print('strawberry'.count('r')){tags['tool_call_close']}"
+        f"{tags['tool_obs_open']}3{tags['tool_obs_close']}"
+        f"There are 3 r's in strawberry.{tags['stop_token']}"
+    )
+    if chat_format == "qwen3_coder_xml":
+        trace_text = (
+            "<|im_start|>user\nHow many r's in strawberry?<|im_end|>\n"
+            f"<|im_start|>assistant\n{tool_body}"
+        )
+    elif chat_format == "olmoe_native":
+        trace_text = (
+            "<|endoftext|><|user|>\nHow many r's in strawberry?\n"
+            f"<|assistant|>\n{tool_body}"
+        )
+    else:
+        trace_text = f"<|user|>How many r's in strawberry?<|end|>\n<|assistant|>{tool_body}"
     rows.append(
         {
             "domain": "tech_docs_and_tools",
             "is_tool_trace": True,
-            "text": (
-                "<|user|>How many r's in strawberry?<|end|>\n"
-                "<|assistant|><|tool_call|>print('strawberry'.count('r'))</|tool_call|>"
-                "<|tool_obs|>3</|tool_obs|>There are 3 r's in strawberry.</s>"
-            ),
+            "text": trace_text,
         }
     )
     # Intentional bad / contaminated rows to exercise dataclean_pipeline.py
@@ -278,8 +373,23 @@ def build_dry_run_records() -> list[dict[str, Any]]:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    tags = resolve_tool_tags(
+        chat_format=args.chat_format,
+        tool_call_open=args.tool_call_open,
+        tool_call_close=args.tool_call_close,
+        tool_obs_open=args.tool_obs_open,
+        tool_obs_close=args.tool_obs_close,
+        stop_token=args.stop_token,
+    )
     if args.dry_run:
-        records = build_dry_run_records()
+        records = build_dry_run_records(
+            chat_format=args.chat_format,
+            tool_call_open=args.tool_call_open,
+            tool_call_close=args.tool_call_close,
+            tool_obs_open=args.tool_obs_open,
+            tool_obs_close=args.tool_obs_close,
+            stop_token=args.stop_token,
+        )
     else:
         records = fetch_hf_domain_records(args)
         if args.api_base:
@@ -287,7 +397,10 @@ def main(argv: list[str] | None = None) -> int:
                 {
                     "domain": "tech_docs_and_tools",
                     "is_tool_trace": True,
-                    "prompt": "Solve 37 * 43 using <|tool_call|>python and end with </s>.",
+                    "prompt": (
+                        f"Solve 37 * 43 using {tags['tool_call_open']}...{tags['tool_call_close']} "
+                        f"and end with {tags['stop_token']}."
+                    ),
                 }
             ]
             records.extend(
@@ -298,6 +411,7 @@ def main(argv: list[str] | None = None) -> int:
                     api_key=args.api_key,
                     concurrency=args.concurrency,
                     max_new_tokens=args.max_new_tokens,
+                    stop_token=tags["stop_token"],
                 )
             )
 
