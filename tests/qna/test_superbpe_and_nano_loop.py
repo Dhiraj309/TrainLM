@@ -92,13 +92,46 @@ def test_loop_upgrades_forward_backward_and_kv_cache_modes() -> None:
     assert torch.isfinite(out.loss)
     out.loss.backward()
 
-    # Verify HybridMuonAdamW routes embed_tokens and value_embed_tokens to AdamW with 0.0 weight_decay
-    opt = HybridMuonAdamW(model.named_parameters(), lr=1e-3, weight_decay=0.1, adamw_weight_decay=0.0)
-    emb_ids = {id(model.model.embed_tokens.weight), id(model.model.value_embed_tokens.weight)}
+    assert model.model.value_embed_tokens is not None
+    assert model.model.value_embed_tokens.weight.shape == (128, 32)  # kv_dim = 2 * 16
+
+    # Regression: non-zero adamw_weight_decay must still assign 0.0 to embeddings, norms, biases, and gates
+    opt = HybridMuonAdamW(model.named_parameters(), lr=1e-3, weight_decay=0.1, adamw_weight_decay=0.01)
+    no_decay_ids = {
+        id(model.model.embed_tokens.weight),
+        id(model.model.value_embed_tokens.weight),
+        id(model.model.arloop_gate),
+        id(model.model.value_embed_gate),
+        id(model.model.recurrent_gate),
+        id(model.model.norm.weight),
+        id(model.model.recurrent_norm.weight),
+        id(model.model.arloop_norm.weight),
+    }
+    seen_no_decay = set()
     for group in opt.param_groups:
-        if any(id(p) in emb_ids for p in group["params"]):
-            assert group.get("use_muon") is False
-            assert group.get("weight_decay", 0.0) == 0.0
+        for p in group["params"]:
+            if id(p) in no_decay_ids:
+                assert group.get("use_muon") is False
+                assert group.get("weight_decay", 0.0) == 0.0
+                seen_no_decay.add(id(p))
+    assert seen_no_decay == no_decay_ids
+
+    # Verify mtp_num_heads > 1 raises a clear ValueError
+    with pytest.raises(ValueError, match="mtp_num_heads"):
+        LaughLMLoopForCausalLM(
+            LaughLMLoopConfig(
+                vocab_size=128,
+                hidden_size=64,
+                intermediate_size=128,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=16,
+                num_prelude_layers=1,
+                num_core_layers=1,
+                num_coda_layers=1,
+                mtp_num_heads=2,
+            )
+        )
 
     # Verify shared_last vs per_loop KV cache slot allocation
     model.eval()
@@ -108,7 +141,9 @@ def test_loop_upgrades_forward_backward_and_kv_cache_modes() -> None:
     assert len(out_shared.past_key_values) < len(out_per_loop.past_key_values)
 
 
-def test_export_unrolled_loop_hf_parity_and_arloop_refusal(tmp_path: Path) -> None:
+def test_export_unrolled_loop_hf_qwen3_and_trainlm_parity_and_arloop_refusal(tmp_path: Path) -> None:
+    from transformers import AutoModelForCausalLM
+
     from scripts.qna.export_android import export_unrolled_loop_hf
 
     cfg = LaughLMLoopConfig(
@@ -124,24 +159,44 @@ def test_export_unrolled_loop_hf_parity_and_arloop_refusal(tmp_path: Path) -> No
         num_loop_iterations=2,
         train_min_loops=2,
         train_max_loops=2,
+        use_qk_norm=True,
         use_input_injection=False,
         use_pallas_recurrent_norm=False,
+        kv_cache_mode="shared_last",
     )
     model = LaughLMLoopForCausalLM(cfg).eval()
     src = tmp_path / "loop_src"
-    dst = tmp_path / "flat_dst"
+    dst_qwen3 = tmp_path / "flat_qwen3"
+    dst_trainlm = tmp_path / "flat_trainlm"
     model.save_pretrained(src, safe_serialization=True)
 
-    manifest = export_unrolled_loop_hf(src, dst)
-    assert manifest["effective_layers"] == 6
-    assert (dst / "android_manifest.json").is_file()
+    # Default target_arch='auto' chooses 'qwen3' when use_qk_norm=True
+    manifest_qwen3 = export_unrolled_loop_hf(src, dst_qwen3)
+    assert manifest_qwen3["target_arch"] == "qwen3"
+    assert manifest_qwen3["effective_layers"] == 6
+    assert "kv_cache_alignment_note" in manifest_qwen3
+    assert (dst_qwen3 / "android_manifest.json").is_file()
+    qwen3_cfg = json.loads((dst_qwen3 / "config.json").read_text(encoding="utf-8"))
+    assert qwen3_cfg["model_type"] == "qwen3"
+    assert qwen3_cfg["architectures"] == ["Qwen3ForCausalLM"]
+    assert "auto_map" not in qwen3_cfg
 
-    flat_model = TrainLMForCausalLM.from_pretrained(dst).eval()
+    qwen3_model = AutoModelForCausalLM.from_pretrained(dst_qwen3, trust_remote_code=False).eval()
     x = torch.randint(0, 128, (1, 6))
     with torch.no_grad():
-        l1 = model(input_ids=x, num_loops=2).logits
-        l2 = flat_model(input_ids=x).logits
-    assert l1.shape == l2.shape
+        l_loop = model(input_ids=x, num_loops=2).logits
+        l_qwen3 = qwen3_model(input_ids=x).logits
+    assert l_loop.shape == l_qwen3.shape
+    max_diff = float((l_loop - l_qwen3).abs().max().item())
+    assert max_diff < 1e-4, f"Qwen3 unroll parity max_diff={max_diff}"
+
+    # Explicit target_arch='trainlm' remains supported
+    manifest_tlm = export_unrolled_loop_hf(src, dst_trainlm, target_arch="trainlm")
+    assert manifest_tlm["target_arch"] == "trainlm"
+    flat_model = TrainLMForCausalLM.from_pretrained(dst_trainlm).eval()
+    with torch.no_grad():
+        l_tlm = flat_model(input_ids=x).logits
+    assert l_tlm.shape == l_loop.shape
 
     # Refusal check when use_arloop=True
     ar_cfg_path = src / "config.json"

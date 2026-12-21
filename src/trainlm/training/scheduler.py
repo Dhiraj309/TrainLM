@@ -473,6 +473,10 @@ class SchedulerFactory:
         horizon = max(1, int(config.horizon_steps))
         warmup = max(0, int(config.warmup_steps))
         min_ratio = float(config.min_lr_ratio)
+        if warmup == 0 and min_ratio == 0.0:
+            from torch.optim.lr_scheduler import CosineAnnealingLR
+
+            return CosineAnnealingLR(optimizer, T_max=horizon, eta_min=0.0)
 
         def _cosine_mult(step_num: int) -> float:
             if warmup > 0 and step_num < warmup:

@@ -78,14 +78,29 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
             self.arloop_gate = None
 
         if bool(getattr(config, "use_value_embeddings", False)):
-            self.value_embed_tokens = nn.Embedding(
-                config.vocab_size,
-                config.hidden_size,
-                self.padding_idx,
-            )
+            ve_mode = str(getattr(config, "value_embed_dim_mode", "kv"))
+            if ve_mode == "kv":
+                head_dim = int(getattr(config, "head_dim", config.hidden_size // config.num_attention_heads))
+                ve_dim = int(config.num_key_value_heads) * head_dim
+                self.value_embed_tokens = nn.Embedding(
+                    config.vocab_size,
+                    ve_dim,
+                    self.padding_idx,
+                )
+                self.value_embed_proj: nn.Linear | None = nn.Linear(
+                    ve_dim, config.hidden_size, bias=False
+                )
+            else:
+                self.value_embed_tokens = nn.Embedding(
+                    config.vocab_size,
+                    config.hidden_size,
+                    self.padding_idx,
+                )
+                self.value_embed_proj = None
             self.value_embed_gate = nn.Parameter(torch.zeros(1))
         else:
             self.value_embed_tokens = None
+            self.value_embed_proj = None
             self.value_embed_gate = None
 
         self.gradient_checkpointing = False
@@ -416,6 +431,8 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
 
         if self.value_embed_tokens is not None and input_ids is not None:
             v_tok = self.value_embed_tokens(input_ids).to(dtype=hidden_states.dtype)
+            if self.value_embed_proj is not None:
+                v_tok = self.value_embed_proj(v_tok)
             hidden_states = hidden_states + torch.tanh(self.value_embed_gate).to(dtype=hidden_states.dtype) * v_tok
 
         # 2. Shared recurrent core with truncated BPTT bound.
@@ -431,13 +448,11 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
             if use_input_inj:
                 gate = torch.sigmoid(self.recurrent_gate).to(dtype=hidden_states.dtype)
                 combined = hidden_states + gate * h_0
-            else:
-                combined = hidden_states
-            x_fp32 = combined.to(torch.float32)
-            inv_rms = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + float(self.recurrent_norm.eps))
-            hidden_states = (x_fp32 * inv_rms).to(hidden_states.dtype) * self.recurrent_norm.weight.to(
-                dtype=hidden_states.dtype
-            )
+                x_fp32 = combined.to(torch.float32)
+                inv_rms = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + float(self.recurrent_norm.eps))
+                hidden_states = (x_fp32 * inv_rms).to(hidden_states.dtype) * self.recurrent_norm.weight.to(
+                    dtype=hidden_states.dtype
+                )
             if use_arloop and depth_history:
                 hist_slice = depth_history[-arloop_window:]
                 hist_stack = torch.stack(hist_slice, dim=0)
@@ -537,7 +552,12 @@ class LaughLMLoopForCausalLM(TrainLMPreTrainedModel, GenerationMixin):
         self.model = LaughLMLoopModel(config)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-        if int(getattr(config, "mtp_num_heads", 0) or 0) == 1:
+        mtp_heads = int(getattr(config, "mtp_num_heads", 0) or 0)
+        if mtp_heads > 1:
+            raise ValueError(
+                f"LaughLMLoopForCausalLM currently supports mtp_num_heads in {{0, 1}}, got {mtp_heads}."
+            )
+        if mtp_heads == 1:
             self.mtp_proj: nn.Linear | None = nn.Linear(
                 config.hidden_size,
                 config.hidden_size,

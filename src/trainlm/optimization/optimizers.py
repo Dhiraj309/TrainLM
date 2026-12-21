@@ -434,9 +434,30 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         param_groups: list[dict[str, Any]]
         if isinstance(params, nn.Module):
             muon_params, adamw_params = partition_muon_adamw_parameters(params)
+            no_decay_ids: set[int] = set()
+            norm_types: tuple[type[nn.Module], ...] = (
+                nn.LayerNorm,
+                nn.BatchNorm1d,
+                nn.BatchNorm2d,
+                nn.BatchNorm3d,
+                nn.GroupNorm,
+            )
+            rms_norm_cls = getattr(nn, "RMSNorm", None)
+            if isinstance(rms_norm_cls, type):
+                norm_types = (*norm_types, rms_norm_cls)
+            for mod in params.modules():
+                if isinstance(mod, (nn.Embedding, *norm_types)):
+                    for p in mod.parameters(recurse=False):
+                        no_decay_ids.add(id(p))
+            for pname, p in params.named_parameters(remove_duplicate=False):
+                if p.ndim < 2 or _is_muon_excluded_name(pname):
+                    no_decay_ids.add(id(p))
+            adamw_no_decay = [p for p in adamw_params if id(p) in no_decay_ids]
+            adamw_decay = [p for p in adamw_params if id(p) not in no_decay_ids]
             param_groups = self._build_groups(
                 muon_params=muon_params,
-                adamw_params=adamw_params,
+                adamw_params=adamw_decay,
+                adamw_no_decay_params=adamw_no_decay,
                 defaults=defaults,
                 adamw_lr=adamw_lr,
                 adamw_weight_decay=adamw_weight_decay,
@@ -449,9 +470,21 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                 param_groups = raw_items  # type: ignore[assignment]
             else:
                 muon_params, adamw_params = partition_muon_adamw_parameters(raw_items)
+                no_decay_ids = set()
+                if isinstance(raw_items[0], tuple) and len(raw_items[0]) == 2 and isinstance(raw_items[0][0], str):
+                    for pname, p in raw_items:  # type: ignore[misc]
+                        if p.ndim < 2 or _is_muon_excluded_name(pname):
+                            no_decay_ids.add(id(p))
+                else:
+                    for p in adamw_params:
+                        if p.ndim < 2:
+                            no_decay_ids.add(id(p))
+                adamw_no_decay = [p for p in adamw_params if id(p) in no_decay_ids]
+                adamw_decay = [p for p in adamw_params if id(p) not in no_decay_ids]
                 param_groups = self._build_groups(
                     muon_params=muon_params,
-                    adamw_params=adamw_params,
+                    adamw_params=adamw_decay,
+                    adamw_no_decay_params=adamw_no_decay,
                     defaults=defaults,
                     adamw_lr=adamw_lr,
                     adamw_weight_decay=adamw_weight_decay,
@@ -469,6 +502,7 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         defaults: Mapping[str, Any],
         adamw_lr: float | None,
         adamw_weight_decay: float | None,
+        adamw_no_decay_params: list[nn.Parameter] | None = None,
     ) -> list[dict[str, Any]]:
         groups: list[dict[str, Any]] = []
         if muon_params:
@@ -485,6 +519,14 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             if adamw_weight_decay is not None:
                 adamw_group["weight_decay"] = float(adamw_weight_decay)
             groups.append(adamw_group)
+        if adamw_no_decay_params:
+            no_decay_group = dict(defaults)
+            no_decay_group["params"] = adamw_no_decay_params
+            no_decay_group["use_muon"] = False
+            no_decay_group["weight_decay"] = 0.0
+            if adamw_lr is not None:
+                no_decay_group["lr"] = float(adamw_lr)
+            groups.append(no_decay_group)
         return groups
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:

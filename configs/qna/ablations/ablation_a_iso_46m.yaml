@@ -1,0 +1,25 @@
+stage: stage1
+# Iso-param flat baseline (~45.9M unique params) matching trainlm_nano_loop_47m's
+# hidden_size=640, intermediate_size=1792, 8 physical layers, vocab=16384 (tied),
+# without looping. Use alongside ablation_a_base_bpe.yaml (~88M iso-FLOP flat ref).
+arch_preset: trainlm_nano_loop_47m
+num_loop_iterations: 1
+train_min_loops: 1
+train_max_loops: 1
+use_input_injection: false
+vocab_size: 16384
+sequence_length: 2048
+max_tokens: 1000000000
+batch_size: 16
+gradient_accumulation_steps: 4
+learning_rate: 0.003
+lr_scheduler_type: wsd
+warmup_ratio: 0.01
+min_lr_ratio: 0.1
+weight_decay: 0.1
+selective_op_sac: true
+torch_compile: true
+compile_mode: regional
+dtype: bf16
+data_format: uint16
+tokenizer_mode: bpe

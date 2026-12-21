@@ -427,6 +427,7 @@ class LaughLMLoopConfig(TrainLMConfig):
         use_arloop: bool = False,
         arloop_window: int = 4,
         use_value_embeddings: bool = False,
+        value_embed_dim_mode: str = "kv",
         value_emb_layer_indices: tuple[int, ...] | list[int] | None = None,
         mlp_activation: str = "swiglu",
         use_input_injection: bool = True,
@@ -456,6 +457,11 @@ class LaughLMLoopConfig(TrainLMConfig):
         self.use_arloop = bool(use_arloop)
         self.arloop_window = int(arloop_window)
         self.use_value_embeddings = bool(use_value_embeddings)
+        if str(value_embed_dim_mode) not in {"kv", "model"}:
+            raise ValueError(
+                f"'value_embed_dim_mode' must be 'kv' or 'model', got {value_embed_dim_mode!r}."
+            )
+        self.value_embed_dim_mode = str(value_embed_dim_mode)
         self.value_emb_layer_indices = (
             list(value_emb_layer_indices) if value_emb_layer_indices is not None else None
         )
@@ -463,14 +469,14 @@ class LaughLMLoopConfig(TrainLMConfig):
         self.use_input_injection = bool(use_input_injection)
         self.loop_stochastic_depth = float(loop_stochastic_depth)
         self.kv_cache_mode = str(kv_cache_mode)
-        self.mtp_num_heads = int(mtp_num_heads)
-        self.mtp_mode = str(mtp_mode)
-        self.mtp_loss_weight = float(mtp_loss_weight)
         kwargs.setdefault(
             "num_hidden_layers",
             self.num_prelude_layers + self.num_core_layers + self.num_coda_layers,
         )
         super().__init__(deep_init_scale=deep_init_scale, **kwargs)
+        self.mtp_num_heads = int(mtp_num_heads)
+        self.mtp_mode = str(mtp_mode)
+        self.mtp_loss_weight = float(mtp_loss_weight)
 
     def _validate(self) -> None:
         super()._validate()
