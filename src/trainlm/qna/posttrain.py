@@ -1,10 +1,13 @@
-"""Stage 4 post-training: SimPO / DPO / APO-zero preference alignment and verifiable Tool-GRPO."""
+"""Stage 4 post-training: SimPO / DPO / APO-zero, SFT (CE/DFT), TRL-2026 Tool-GRPO, OPD/IW-OPD/ExOPD, SDPO, and QAD."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
+import importlib
 import json
+import math
 from pathlib import Path
 from typing import Any, Literal
 import warnings
@@ -15,7 +18,67 @@ from .presets import prepare_qna_model_for_device
 from .tool_loop import ToolLoopRunner, ToolLoopTrace
 
 PreferenceMode = Literal["simpo", "dpo", "apo_zero"]
-PostTrainMode = Literal["simpo", "dpo", "apo_zero", "grpo", "opd", "sdpo"]
+PostTrainMode = Literal["simpo", "dpo", "apo_zero", "grpo", "opd", "sdpo", "sft", "qad"]
+GRPOLossType = Literal["grpo", "dapo", "dr_grpo", "cispo", "sapo", "luspo"]
+ImportanceSamplingLevel = Literal["token", "sequence"]
+ISMismatchMode = Literal["none", "token_mask", "sequence_truncate"]
+SFTLossType = Literal["ce", "dft"]
+OPDMode = Literal["reverse_kl", "iw_forward_kl"]
+QADBackend = Literal["auto", "ste", "torchao"]
+
+_VALID_GRPO_LOSS_TYPES = frozenset({"grpo", "dapo", "dr_grpo", "cispo", "sapo", "luspo"})
+_VALID_IS_LEVELS = frozenset({"token", "sequence"})
+_VALID_IS_MISMATCH_MODES = frozenset({"none", "token_mask", "sequence_truncate"})
+
+
+def _validate_grpo_loss_options(
+    *,
+    loss_type: str,
+    importance_sampling_level: str,
+    clip_low: float,
+    clip_high: float,
+    sapo_temperature_pos: float,
+    sapo_temperature_neg: float,
+    entropy_mask_top_rho: float | None,
+    is_mismatch_mode: str,
+    is_clip_min: float,
+    is_clip_max: float,
+    off_policy_mask_threshold: float | None,
+) -> None:
+    if loss_type not in _VALID_GRPO_LOSS_TYPES:
+        raise ValueError(
+            f"Unsupported GRPO loss_type={loss_type!r}; expected one of {sorted(_VALID_GRPO_LOSS_TYPES)}."
+        )
+    if importance_sampling_level not in _VALID_IS_LEVELS:
+        raise ValueError(
+            f"Unsupported importance_sampling_level={importance_sampling_level!r}; "
+            "expected 'token' or 'sequence'."
+        )
+    if loss_type == "luspo" and importance_sampling_level != "sequence":
+        raise ValueError("loss_type='luspo' requires importance_sampling_level='sequence'.")
+    if clip_low <= 0.0 or clip_high <= 0.0:
+        raise ValueError("clip_low and clip_high must be > 0.")
+    if sapo_temperature_pos <= 0.0 or sapo_temperature_neg <= 0.0:
+        raise ValueError("sapo_temperature_pos and sapo_temperature_neg must be > 0.")
+    if entropy_mask_top_rho is not None and not (0.0 < float(entropy_mask_top_rho) <= 1.0):
+        raise ValueError(
+            f"entropy_mask_top_rho must be in (0, 1] when provided, got {entropy_mask_top_rho}."
+        )
+    if is_mismatch_mode not in _VALID_IS_MISMATCH_MODES:
+        raise ValueError(
+            f"Unsupported is_mismatch_mode={is_mismatch_mode!r}; "
+            f"expected one of {sorted(_VALID_IS_MISMATCH_MODES)}."
+        )
+    if not (0.0 < float(is_clip_min) < float(is_clip_max)):
+        raise ValueError(
+            f"is_clip_min and is_clip_max must satisfy 0 < is_clip_min < is_clip_max, "
+            f"got ({is_clip_min}, {is_clip_max})."
+        )
+    if off_policy_mask_threshold is not None and float(off_policy_mask_threshold) < 0.0:
+        raise ValueError(
+            f"off_policy_mask_threshold must be >= 0 when provided, got {off_policy_mask_threshold}."
+        )
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +134,15 @@ class GRPOConfig:
     max_candidate_multiplier: int = 2
     overlong_penalty: float = 0.25
     compile_decode: bool = False
+    loss_type: GRPOLossType = "dapo"
+    importance_sampling_level: ImportanceSamplingLevel = "token"
+    sapo_temperature_pos: float = 1.0
+    sapo_temperature_neg: float = 1.05
+    entropy_mask_top_rho: float | None = None
+    is_mismatch_mode: ISMismatchMode = "none"
+    is_clip_min: float = 0.5
+    is_clip_max: float = 2.0
+    off_policy_mask_threshold: float | None = None
 
     def __post_init__(self) -> None:
         if self.group_size < 2:
@@ -79,10 +151,21 @@ class GRPOConfig:
             raise ValueError("max_new_tokens must be >= 4.")
         if self.kl_beta < 0.0:
             raise ValueError("kl_beta must be >= 0.")
-        if self.clip_low <= 0.0 or self.clip_high <= 0.0:
-            raise ValueError("clip_low and clip_high must be > 0.")
         if self.max_candidate_multiplier < 1:
             raise ValueError("max_candidate_multiplier must be >= 1.")
+        _validate_grpo_loss_options(
+            loss_type=self.loss_type,
+            importance_sampling_level=self.importance_sampling_level,
+            clip_low=self.clip_low,
+            clip_high=self.clip_high,
+            sapo_temperature_pos=self.sapo_temperature_pos,
+            sapo_temperature_neg=self.sapo_temperature_neg,
+            entropy_mask_top_rho=self.entropy_mask_top_rho,
+            is_mismatch_mode=self.is_mismatch_mode,
+            is_clip_min=self.is_clip_min,
+            is_clip_max=self.is_clip_max,
+            off_policy_mask_threshold=self.off_policy_mask_threshold,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +188,10 @@ class OPDConfig:
     kl_mode: Literal["reverse_kl", "forward_kl", "jsd"] = "reverse_kl"
     jsd_alpha: float = 0.5
     kd_top_k: int | None = None
+    opd_mode: OPDMode = "reverse_kl"
+    iw_alpha: float = 0.5
+    iw_clip_min: float = 0.05
+    iw_clip_max: float = 10.0
 
     def __post_init__(self) -> None:
         if self.max_new_tokens < 4:
@@ -115,6 +202,15 @@ class OPDConfig:
             raise ValueError("kl_chunk_size must be >= 1.")
         if self.kl_mode not in {"reverse_kl", "forward_kl", "jsd"}:
             raise ValueError(f"Unsupported kl_mode={self.kl_mode!r}.")
+        if self.opd_mode not in {"reverse_kl", "iw_forward_kl"}:
+            raise ValueError(f"Unsupported opd_mode={self.opd_mode!r}.")
+        if not (0.0 < float(self.iw_alpha) <= 1.0):
+            raise ValueError(f"iw_alpha must be in (0, 1], got {self.iw_alpha}.")
+        if not (0.0 < float(self.iw_clip_min) < float(self.iw_clip_max)):
+            raise ValueError(
+                f"iw_clip_min and iw_clip_max must satisfy 0 < iw_clip_min < iw_clip_max, "
+                f"got ({self.iw_clip_min}, {self.iw_clip_max})."
+            )
         if self.exopd_lambda >= 1.5:
             warnings.warn(
                 f"exopd_lambda={self.exopd_lambda} >= 1.5 can destabilize on-policy distillation; "
@@ -160,6 +256,69 @@ class SDPOConfig:
             raise ValueError(f"Unsupported empty_success_fallback={self.empty_success_fallback!r}.")
         if self.kl_chunk_size < 1:
             raise ValueError("kl_chunk_size must be >= 1.")
+
+
+@dataclass(frozen=True, slots=True)
+class SFTConfig:
+    loss_type: SFTLossType = "ce"
+    max_length: int = 2048
+    learning_rate: float = 2e-5
+    weight_decay: float = 0.0
+    max_grad_norm: float = 1.0
+    batch_size: int = 4
+    gradient_accumulation_steps: int = 1
+    max_steps: int = 100
+    optim: str = "adamw_torch"
+    device: str = "auto"
+    dtype: str = "auto"
+    gradient_checkpointing: bool = False
+
+    def __post_init__(self) -> None:
+        if self.loss_type not in {"ce", "dft"}:
+            raise ValueError(f"Unsupported SFT loss_type={self.loss_type!r}; expected 'ce' or 'dft'.")
+        if self.max_length < 4:
+            raise ValueError("max_length must be >= 4.")
+        if self.batch_size < 1 or self.gradient_accumulation_steps < 1:
+            raise ValueError("batch_size and gradient_accumulation_steps must be >= 1.")
+        if self.max_steps < 1:
+            raise ValueError("max_steps must be >= 1.")
+
+
+@dataclass(frozen=True, slots=True)
+class QADConfig:
+    bits: int = 4
+    backend: QADBackend = "auto"
+    skip_lm_head: bool = True
+    kl_chunk_size: int = 1024
+    temperature: float = 1.0
+    max_length: int = 2048
+    learning_rate: float = 1e-5
+    weight_decay: float = 0.0
+    max_grad_norm: float = 1.0
+    batch_size: int = 4
+    gradient_accumulation_steps: int = 1
+    max_steps: int = 100
+    optim: str = "adamw_torch"
+    teacher_offload_to_cpu: bool = False
+    device: str = "auto"
+    dtype: str = "auto"
+    gradient_checkpointing: bool = False
+
+    def __post_init__(self) -> None:
+        if self.bits not in {4, 8}:
+            raise ValueError(f"QAD bits must be 4 or 8, got {self.bits}.")
+        if self.backend not in {"auto", "ste", "torchao"}:
+            raise ValueError(f"Unsupported QAD backend={self.backend!r}; expected 'auto', 'ste', or 'torchao'.")
+        if self.kl_chunk_size < 1:
+            raise ValueError("kl_chunk_size must be >= 1.")
+        if self.temperature <= 0.0:
+            raise ValueError("temperature must be > 0.")
+        if self.max_length < 4:
+            raise ValueError("max_length must be >= 4.")
+        if self.batch_size < 1 or self.gradient_accumulation_steps < 1:
+            raise ValueError("batch_size and gradient_accumulation_steps must be >= 1.")
+        if self.max_steps < 1:
+            raise ValueError("max_steps must be >= 1.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -558,16 +717,223 @@ def score_tool_rollout(
     )
 
 
-def compute_grpo_advantages(rewards: Sequence[float], *, group_size: int) -> list[float]:
-    """Normalize scalar rewards within each prompt rollout group."""
-    import math
+def compute_sft_loss(
+    logits: Any,
+    labels: Any,
+    loss_mask: Any | None = None,
+    *,
+    loss_type: SFTLossType = "ce",
+    ignore_index: int = -100,
+) -> Any:
+    """Compute response-masked causal SFT loss supporting standard ``ce`` and ``dft``.
 
+    Under ``loss_type="dft"`` (Dynamic Fine-Tuning, Wu et al. ICLR 2026), each active token's
+    negative log-likelihood is rescaled by its detached model probability ``exp(-nll).detach()``.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    if loss_type not in {"ce", "dft"}:
+        raise ValueError(f"Unsupported SFT loss_type={loss_type!r}; expected 'ce' or 'dft'.")
+    if logits.shape[:-1] != labels.shape:
+        raise ValueError(
+            f"Logits shape {tuple(logits.shape)} must match labels shape {tuple(labels.shape)}."
+        )
+    if logits.shape[1] < 2:
+        return logits.float().sum() * 0.0
+
+    shift_logits = logits[:, :-1, :].float()
+    shift_labels = labels[:, 1:]
+    mask = shift_labels.ne(int(ignore_index))
+    if loss_mask is not None:
+        mask = mask & loss_mask[:, 1:].to(device=mask.device, dtype=torch.bool)
+    if int(mask.sum().item()) == 0:
+        return shift_logits.sum() * 0.0
+
+    safe_labels = torch.where(mask, shift_labels, 0)
+    log_probs = F.log_softmax(shift_logits, dim=-1)
+    nll = -torch.gather(log_probs, dim=-1, index=safe_labels.unsqueeze(-1)).squeeze(-1)
+    if loss_type == "dft":
+        per_tok = torch.exp(-nll).detach() * nll
+    else:
+        per_tok = nll
+    mask_f = mask.float()
+    return (per_tok * mask_f).sum() / mask_f.sum().clamp(min=1.0)
+
+
+def _format_sft_example(
+    item: Any,
+    tokenizer: Any,
+    *,
+    max_length: int = 2048,
+) -> dict[str, list[int]] | None:
+    if isinstance(item, Sequence) and not isinstance(item, (str, bytes)):
+        turns = _coerce_prompt_turns(list(item))
+    elif isinstance(item, Mapping):
+        if "messages" in item and isinstance(item["messages"], Sequence):
+            turns = _coerce_prompt_turns(list(item["messages"]))
+        else:
+            prompt_turns = _coerce_prompt_turns(item.get("prompt", ""))
+            raw_resp = item.get("response", item.get("chosen", item.get("completion", "")))
+            turns = prompt_turns + _coerce_response_turns(raw_resp)
+    else:
+        return None
+
+    enc = encode_sft_trajectory(
+        turns,
+        tokenizer,
+        max_length=max_length,
+        include_document_eos=False,
+    )
+    if enc is None or sum(enc["loss_mask"]) == 0:
+        return None
+    return {
+        "input_ids": enc["input_ids"],
+        "labels": enc["target_ids"],
+        "loss_mask": enc["loss_mask"],
+    }
+
+
+def _collate_sft_batch(
+    features: Sequence[Mapping[str, Sequence[int]]],
+    *,
+    pad_token_id: int = 0,
+) -> dict[str, Any]:
+    import torch
+
+    max_len = max(len(f["input_ids"]) for f in features)
+    ids_rows, lbl_rows, mask_rows, attn_rows = [], [], [], []
+    for f in features:
+        ids = list(f["input_ids"])
+        lbls = list(f["labels"])
+        lmask = list(f["loss_mask"])
+        pad = max_len - len(ids)
+        ids_rows.append(ids + [int(pad_token_id)] * pad)
+        lbl_rows.append(lbls + [-100] * pad)
+        mask_rows.append(lmask + [0] * pad)
+        attn_rows.append([1] * len(ids) + [0] * pad)
+    return {
+        "input_ids": torch.tensor(ids_rows, dtype=torch.long),
+        "labels": torch.tensor(lbl_rows, dtype=torch.long),
+        "loss_mask": torch.tensor(mask_rows, dtype=torch.long),
+        "attention_mask": torch.tensor(attn_rows, dtype=torch.long),
+    }
+
+
+class SFTStageTrainer:
+    """Pure-PyTorch response-masked SFT trainer supporting standard ``ce`` and ``dft`` loss."""
+
+    def __init__(
+        self,
+        model: Any,
+        tokenizer: Any,
+        *,
+        config: SFTConfig | None = None,
+    ) -> None:
+        self.config = config or SFTConfig()
+        self.model, self.device, self.dtype = prepare_qna_model_for_device(
+            model,
+            device=self.config.device,
+            dtype=self.config.dtype,
+            gradient_checkpointing=self.config.gradient_checkpointing,
+        )
+        self.tokenizer = tokenizer
+
+    def _model_device(self) -> Any:
+        import torch
+
+        try:
+            return next(self.model.parameters()).device
+        except StopIteration:
+            return getattr(self, "device", torch.device("cpu"))
+
+    def compute_batch_loss(self, batch: Mapping[str, Any]) -> tuple[Any, dict[str, float]]:
+        device = self._model_device()
+        input_ids = batch["input_ids"].to(device)
+        labels = batch["labels"].to(device)
+        loss_mask = batch["loss_mask"].to(device)
+        attn_mask = batch["attention_mask"].to(device)
+        out = self.model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
+        logits = out.logits if hasattr(out, "logits") else out[0]
+        loss = compute_sft_loss(
+            logits,
+            labels,
+            loss_mask,
+            loss_type=self.config.loss_type,
+        )
+        active = int((labels[:, 1:].ne(-100) & loss_mask[:, 1:].bool()).sum().item())
+        return loss, {"loss": float(loss.detach().item()), "supervised_tokens": float(active)}
+
+    def train(self, sft_items: Sequence[Any]) -> dict[str, Any]:
+        """Encode trajectories with prompt/tool_out masking and train with CE or DFT loss."""
+        import torch
+
+        pad_id = int(getattr(self.tokenizer, "pad_token_id", 0) or 0)
+        encoded = []
+        for item in sft_items:
+            ex = _format_sft_example(item, self.tokenizer, max_length=self.config.max_length)
+            if ex is not None:
+                encoded.append(ex)
+        if not encoded:
+            raise ValueError("No valid SFT examples produced after tokenization/masking.")
+
+        optimizer = _build_stage4_optimizer(
+            self.model,
+            optim=self.config.optim,
+            lr=self.config.learning_rate,
+            weight_decay=self.config.weight_decay,
+        )
+        self.model.train()
+
+        history: list[dict[str, float]] = []
+        bs = self.config.batch_size
+        accum = self.config.gradient_accumulation_steps
+        cursor = 0
+
+        for step in range(1, self.config.max_steps + 1):
+            optimizer.zero_grad(set_to_none=True)
+            step_loss = 0.0
+            step_tokens = 0.0
+            for _ in range(accum):
+                chunk = [encoded[(cursor + i) % len(encoded)] for i in range(bs)]
+                cursor += bs
+                batch = _collate_sft_batch(chunk, pad_token_id=pad_id)
+                loss, metrics = self.compute_batch_loss(batch)
+                (loss / accum).backward()
+                step_loss += metrics["loss"] / accum
+                step_tokens += metrics["supervised_tokens"]
+
+            if self.config.max_grad_norm > 0.0:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+            optimizer.step()
+            history.append({"step": float(step), "loss": step_loss, "supervised_tokens": step_tokens})
+
+        return {
+            "mode": "sft",
+            "sft_loss_type": self.config.loss_type,
+            "steps": len(history),
+            "final_loss": history[-1]["loss"],
+            "loss": history[-1]["loss"],
+            "history": history,
+        }
+
+
+def compute_grpo_advantages(
+    rewards: Sequence[float],
+    *,
+    group_size: int,
+    scale_by_std: bool = True,
+) -> list[float]:
+    """Normalize scalar rewards within each prompt rollout group."""
     if group_size < 1:
         raise ValueError("group_size must be >= 1.")
     advantages: list[float] = []
     for start in range(0, len(rewards), group_size):
         group = [float(r) for r in rewards[start : start + group_size]]
         mean = sum(group) / max(1, len(group))
+        if not scale_by_std:
+            advantages.extend([r - mean for r in group])
+            continue
         var = sum((r - mean) ** 2 for r in group) / max(1, len(group))
         std = math.sqrt(var)
         if std < 1e-8:
@@ -575,6 +941,274 @@ def compute_grpo_advantages(rewards: Sequence[float], *, group_size: int) -> lis
         else:
             advantages.extend([(r - mean) / (std + 1e-6) for r in group])
     return advantages
+
+
+def compute_token_entropy(logits: Any, *, chunk_size: int = 1024) -> Any:
+    """Compute chunked FP32 per-token Shannon entropy ``-sum_v p_v log p_v`` with shape ``logits.shape[:-1]``."""
+    import torch
+    import torch.nn.functional as F
+
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}.")
+    orig_shape = logits.shape[:-1]
+    vocab = int(logits.shape[-1])
+    flat = logits.reshape(-1, vocab)
+    out = torch.empty((flat.shape[0],), device=flat.device, dtype=torch.float32)
+    step = int(chunk_size)
+    for start in range(0, flat.shape[0], step):
+        stop = min(start + step, flat.shape[0])
+        log_p = F.log_softmax(flat[start:stop].float(), dim=-1)
+        ent = (-(log_p.exp() * log_p).sum(dim=-1)).clamp(min=0.0)
+        out[start:stop] = ent
+    return out.reshape(orig_shape)
+
+
+def _compute_grpo_surrogate_from_masks(
+    cur_lp: Any,
+    old_lp: Any,
+    adv_seq: Any,
+    adv_tok: Any,
+    base_mask: Any,
+    active_mask: Any,
+    w_is: Any,
+    *,
+    loss_type: GRPOLossType,
+    importance_sampling_level: ImportanceSamplingLevel,
+    clip_low: float,
+    clip_high: float,
+    max_completion_length: int | None,
+    sapo_temperature_pos: float,
+    sapo_temperature_neg: float,
+    global_token_denom: float | None = None,
+    global_seq_denom: float | None = None,
+) -> Any:
+    import torch
+
+    m_f = active_mask.float()
+    if int(active_mask.sum().item()) == 0:
+        return cur_lp.sum() * 0.0
+
+    base_f = base_mask.float()
+    delta = (cur_lp - old_lp) * base_f
+    if importance_sampling_level == "sequence":
+        seq_len = base_f.sum(dim=-1, keepdim=True).clamp(min=1.0)
+        seq_log_ratio = delta.sum(dim=-1, keepdim=True) / seq_len
+        s_seq = torch.exp(torch.clamp(seq_log_ratio, -20.0, 20.0))
+        ratio = s_seq.expand_as(cur_lp)
+    else:
+        s_seq = None
+        ratio = torch.exp(torch.clamp(delta, -20.0, 20.0))
+
+    seq_eff_len = m_f.sum(dim=-1)
+    active_seq_mask = seq_eff_len > 0
+    b_act = (
+        float(global_seq_denom)
+        if global_seq_denom is not None
+        else active_seq_mask.float().sum().clamp(min=1.0)
+    )
+    n_tok = (
+        float(global_token_denom)
+        if global_token_denom is not None
+        else m_f.sum().clamp(min=1.0)
+    )
+    clip_lo = 1.0 - float(clip_low)
+    clip_hi = 1.0 + float(clip_high)
+
+    if loss_type == "dapo":
+        clipped = torch.clamp(ratio, clip_lo, clip_hi)
+        tok_loss = -torch.minimum(ratio * adv_tok, clipped * adv_tok)
+        return (w_is * m_f * tok_loss).sum() / n_tok
+    if loss_type == "grpo":
+        clipped = torch.clamp(ratio, clip_lo, clip_hi)
+        tok_loss = -torch.minimum(ratio * adv_tok, clipped * adv_tok)
+        per_seq = (w_is * m_f * tok_loss).sum(dim=-1) / seq_eff_len.clamp(min=1.0)
+        return (per_seq * active_seq_mask.float()).sum() / b_act
+    if loss_type == "dr_grpo":
+        clipped = torch.clamp(ratio, clip_lo, clip_hi)
+        tok_loss = -torch.minimum(ratio * adv_tok, clipped * adv_tok)
+        max_len = int(max_completion_length) if max_completion_length is not None else int(cur_lp.shape[1])
+        if max_len < 1:
+            raise ValueError(f"max_completion_length must be >= 1, got {max_len}.")
+        denom = max(1.0, float(b_act) * float(max_len)) if isinstance(b_act, float) else (b_act * float(max_len)).clamp(min=1.0)
+        return (w_is * m_f * tok_loss).sum() / denom
+    if loss_type == "cispo":
+        clipped_weight = torch.clamp(ratio, clip_lo, clip_hi).detach()
+        tok_loss = -clipped_weight * adv_tok * cur_lp
+        return (w_is * m_f * tok_loss).sum() / n_tok
+    if loss_type == "sapo":
+        tau = torch.where(
+            adv_tok > 0.0,
+            torch.full_like(adv_tok, float(sapo_temperature_pos)),
+            torch.full_like(adv_tok, float(sapo_temperature_neg)),
+        )
+        soft_coef = (4.0 / tau) * torch.sigmoid(tau * (ratio - 1.0))
+        tok_loss = -soft_coef * adv_tok
+        return (w_is * m_f * tok_loss).sum() / n_tok
+    if loss_type == "luspo":
+        assert s_seq is not None
+        s_1d = s_seq.squeeze(-1)
+        s_clipped = torch.clamp(s_1d, clip_lo, clip_hi)
+        seq_surr = -torch.minimum(s_1d * adv_seq, s_clipped * adv_seq)
+        weighted_len = (w_is * m_f).sum(dim=-1)
+        return ((weighted_len * seq_surr) * active_seq_mask.float()).sum() / b_act
+    raise ValueError(f"Unsupported GRPO loss_type={loss_type!r}.")
+
+
+def compute_grpo_policy_loss(
+    cur_tok_logps: Any,
+    old_tok_logps: Any,
+    advantages: Any,
+    valid_mask: Any,
+    *,
+    loss_type: GRPOLossType = "dapo",
+    importance_sampling_level: ImportanceSamplingLevel = "token",
+    clip_low: float = 0.20,
+    clip_high: float = 0.28,
+    max_completion_length: int | None = None,
+    sapo_temperature_pos: float = 1.0,
+    sapo_temperature_neg: float = 1.05,
+    token_entropies: Any | None = None,
+    entropy_mask_top_rho: float | None = None,
+    rollout_tok_logps: Any | None = None,
+    is_mismatch_mode: ISMismatchMode = "none",
+    is_clip_min: float = 0.5,
+    is_clip_max: float = 2.0,
+    off_policy_mask_threshold: float | None = None,
+    return_metrics: bool = False,
+) -> Any:
+    """Compute TRL-2026 GRPO policy loss across 6 modes with OPSM, top-rho entropy, and IS mismatch."""
+    import torch
+
+    _validate_grpo_loss_options(
+        loss_type=loss_type,
+        importance_sampling_level=importance_sampling_level,
+        clip_low=clip_low,
+        clip_high=clip_high,
+        sapo_temperature_pos=sapo_temperature_pos,
+        sapo_temperature_neg=sapo_temperature_neg,
+        entropy_mask_top_rho=entropy_mask_top_rho,
+        is_mismatch_mode=is_mismatch_mode,
+        is_clip_min=is_clip_min,
+        is_clip_max=is_clip_max,
+        off_policy_mask_threshold=off_policy_mask_threshold,
+    )
+
+    if cur_tok_logps.ndim != 2:
+        raise ValueError(f"cur_tok_logps must be 2D [B, T], got shape {tuple(cur_tok_logps.shape)}.")
+    if old_tok_logps.shape != cur_tok_logps.shape or valid_mask.shape != cur_tok_logps.shape:
+        raise ValueError(
+            "cur_tok_logps, old_tok_logps, and valid_mask must share shape [B, T]: "
+            f"got {tuple(cur_tok_logps.shape)}, {tuple(old_tok_logps.shape)}, {tuple(valid_mask.shape)}."
+        )
+
+    bsz, seq_len = int(cur_tok_logps.shape[0]), int(cur_tok_logps.shape[1])
+    cur_lp = cur_tok_logps.float()
+    old_lp = old_tok_logps.detach().to(device=cur_lp.device, dtype=torch.float32)
+    base_mask = valid_mask.to(device=cur_lp.device, dtype=torch.bool)
+    m = base_mask.clone()
+
+    adv_t = (
+        advantages.to(device=cur_lp.device, dtype=torch.float32)
+        if isinstance(advantages, torch.Tensor)
+        else torch.as_tensor(advantages, device=cur_lp.device, dtype=torch.float32)
+    )
+    if adv_t.ndim == 1:
+        if adv_t.shape[0] != bsz:
+            raise ValueError(f"advantages length {adv_t.shape[0]} != batch size {bsz}.")
+        adv_seq = adv_t
+        adv_tok = adv_t.unsqueeze(-1).expand(bsz, seq_len)
+    elif adv_t.ndim == 2 and adv_t.shape == (bsz, 1):
+        adv_seq = adv_t.squeeze(-1)
+        adv_tok = adv_t.expand(bsz, seq_len)
+    elif adv_t.ndim == 2 and adv_t.shape == (bsz, seq_len):
+        adv_tok = adv_t
+        denom_adv = base_mask.float().sum(dim=-1).clamp(min=1.0)
+        adv_seq = (adv_t * base_mask.float()).sum(dim=-1) / denom_adv
+    else:
+        raise ValueError(
+            f"advantages must have shape [B], [B, 1], or [B, T], got {tuple(adv_t.shape)}."
+        )
+
+    masked_off_policy_seqs = 0
+    if off_policy_mask_threshold is not None:
+        seq_cnt = m.sum(dim=-1).clamp(min=1).float()
+        seq_div = ((old_lp - cur_lp.detach()) * m.float()).sum(dim=-1) / seq_cnt
+        opsm_mask_seq = (adv_seq < 0.0) & (seq_div > float(off_policy_mask_threshold)) & (m.sum(dim=-1) > 0)
+        masked_off_policy_seqs = int(opsm_mask_seq.sum().item())
+        m = m & (~opsm_mask_seq).unsqueeze(-1)
+
+    entropy_kept_tokens = int(m.sum().item())
+    if entropy_mask_top_rho is not None:
+        if token_entropies is None:
+            raise ValueError("token_entropies is required when entropy_mask_top_rho is set.")
+        if token_entropies.shape != cur_lp.shape:
+            raise ValueError(
+                f"token_entropies shape {tuple(token_entropies.shape)} must match {tuple(cur_lp.shape)}."
+            )
+        n_act = int(m.sum().item())
+        if n_act > 0:
+            k = max(1, min(n_act, math.ceil(float(entropy_mask_top_rho) * n_act)))
+            ent = token_entropies.detach().to(device=cur_lp.device, dtype=torch.float32)
+            ent_flat = torch.where(m, ent, torch.full_like(ent, float("-inf"))).reshape(-1)
+            _, top_idx = torch.topk(ent_flat, k=k, largest=True, sorted=False)
+            top_mask_flat = torch.zeros_like(ent_flat, dtype=torch.bool)
+            top_mask_flat.scatter_(0, top_idx, True)
+            m = m & top_mask_flat.view_as(m)
+        entropy_kept_tokens = int(m.sum().item())
+
+    w_is = torch.ones_like(cur_lp, dtype=torch.float32)
+    is_masked_tokens = 0
+    if is_mismatch_mode != "none":
+        if rollout_tok_logps is not None:
+            if rollout_tok_logps.shape != cur_lp.shape:
+                raise ValueError(
+                    f"rollout_tok_logps shape {tuple(rollout_tok_logps.shape)} must match {tuple(cur_lp.shape)}."
+                )
+            rollout_lp = rollout_tok_logps.detach().to(device=cur_lp.device, dtype=torch.float32)
+            delta_is = (old_lp - rollout_lp) * m.float()
+        else:
+            delta_is = (cur_lp.detach() - old_lp) * m.float()
+
+        if is_mismatch_mode == "token_mask":
+            rho_is = torch.exp(torch.clamp(delta_is, -20.0, 20.0))
+            in_bounds = (rho_is >= float(is_clip_min)) & (rho_is <= float(is_clip_max))
+            is_masked_tokens = int((m & ~in_bounds).sum().item())
+            w_is = torch.where(in_bounds, rho_is, torch.zeros_like(rho_is)).detach()
+            m = m & in_bounds
+        elif is_mismatch_mode == "sequence_truncate":
+            rho_is_seq = torch.exp(torch.clamp(delta_is.sum(dim=-1), -20.0, 20.0))
+            w_is_seq = torch.clamp(rho_is_seq, float(is_clip_min), float(is_clip_max)).detach()
+            w_is = w_is_seq.unsqueeze(-1).expand_as(cur_lp)
+
+    active_tokens = int(m.sum().item())
+    if active_tokens == 0:
+        loss = cur_tok_logps.sum() * 0.0
+    else:
+        loss = _compute_grpo_surrogate_from_masks(
+            cur_lp,
+            old_lp,
+            adv_seq,
+            adv_tok,
+            base_mask,
+            m,
+            w_is,
+            loss_type=loss_type,
+            importance_sampling_level=importance_sampling_level,
+            clip_low=clip_low,
+            clip_high=clip_high,
+            max_completion_length=max_completion_length,
+            sapo_temperature_pos=sapo_temperature_pos,
+            sapo_temperature_neg=sapo_temperature_neg,
+        )
+
+    if return_metrics:
+        return loss, {
+            "active_tokens": float(active_tokens),
+            "masked_off_policy_seqs": float(masked_off_policy_seqs),
+            "entropy_kept_tokens": float(entropy_kept_tokens),
+            "is_masked_tokens": float(is_masked_tokens),
+        }
+    return loss
 
 
 def _encode_trace_tensors(trace: ToolLoopTrace, device: Any) -> tuple[Any, Any, Any] | None:
@@ -594,8 +1228,44 @@ def _encode_trace_tensors(trace: ToolLoopTrace, device: Any) -> tuple[Any, Any, 
     return inp, lbl, msk
 
 
+def _align_rollout_logps_to_shifted(
+    rollout_logps: Sequence[float] | None,
+    old_tok_logps: Any,
+    valid_mask: Any,
+    trace: ToolLoopTrace,
+) -> Any | None:
+    import torch
+
+    if rollout_logps is None:
+        return None
+    vals = [float(v) for v in rollout_logps]
+    if not vals:
+        return None
+    aligned = old_tok_logps.detach().clone()
+    total_len = int(valid_mask.shape[1])
+    valid_indices = torch.nonzero(valid_mask[0], as_tuple=False).squeeze(-1)
+    n_valid = int(valid_indices.numel())
+    if len(vals) == total_len:
+        aligned[0] = torch.tensor(vals, device=aligned.device, dtype=aligned.dtype)
+        return aligned
+    if len(vals) == n_valid:
+        aligned[0, valid_indices] = torch.tensor(vals, device=aligned.device, dtype=aligned.dtype)
+        return aligned
+    prompt_len = len(trace.prompt_token_ids)
+    resp_len = len(trace.response_token_ids)
+    if len(vals) == resp_len and prompt_len >= 1 and (prompt_len - 1 + resp_len) <= total_len:
+        aligned[0, prompt_len - 1 : prompt_len - 1 + resp_len] = torch.tensor(
+            vals, device=aligned.device, dtype=aligned.dtype
+        )
+        return aligned
+    take = min(len(vals), n_valid)
+    if take > 0:
+        aligned[0, valid_indices[:take]] = torch.tensor(vals[:take], device=aligned.device, dtype=aligned.dtype)
+    return aligned
+
+
 class ToolGRPOTrainer:
-    """Verifiable Tool-GRPO/DAPO trainer over KV-cached ``ToolLoopRunner`` rollouts."""
+    """Verifiable Tool-GRPO trainer supporting TRL-2026 6-mode losses over ``ToolLoopRunner`` rollouts."""
 
     def __init__(
         self,
@@ -645,50 +1315,28 @@ class ToolGRPOTrainer:
                 )
             )
         rewards = [s.reward for s in scores]
-        advs = compute_grpo_advantages(rewards, group_size=self.config.group_size)
+        advs = compute_grpo_advantages(
+            rewards,
+            group_size=self.config.group_size,
+            scale_by_std=(self.config.loss_type != "dr_grpo"),
+        )
         has_variance = (max(rewards) - min(rewards)) >= 1e-8
         return traces, scores, advs, has_variance
 
-    def step(
+    def _update_from_kept_rollouts(
         self,
-        items: Sequence[Mapping[str, Any]],
+        kept_entries: Sequence[tuple[ToolLoopTrace, float, Sequence[float] | None]],
         optimizer: Any,
-        *,
-        runner: ToolLoopRunner | None = None,
-    ) -> dict[str, float]:
-        """Sample G rollouts per prompt, apply DAPO Clip-Higher & token norm, and update policy."""
+    ) -> tuple[float, int, dict[str, float]]:
         import torch
 
-        active_runner = runner or ToolLoopRunner(
-            self.model,
-            self.tokenizer,
-            max_new_tokens=self.config.max_new_tokens,
-            max_tool_hops=self.config.max_tool_hops,
-            temperature=self.config.temperature,
-            compile_decode=self.config.compile_decode,
-        )
-
-        all_traces: list[ToolLoopTrace] = []
-        all_scores: list[RolloutScore] = []
-        kept_pairs: list[tuple[ToolLoopTrace, float]] = []
-        skipped_groups = 0
-
-        for item in items:
-            traces, scores, advs, has_variance = self._sample_group(item, active_runner)
-            all_traces.extend(traces)
-            all_scores.extend(scores)
-            if self.config.dynamic_sampling and not has_variance:
-                skipped_groups += 1
-                continue
-            for tr, adv in zip(traces, advs, strict=True):
-                kept_pairs.append((tr, adv))
-
-        rewards = [s.reward for s in all_scores]
         device = self._model_device()
-        prepared: list[tuple[Any, Any, Any, Any, float, int]] = []
+        prepared: list[dict[str, Any]] = []
         total_supervised_tokens = 0
+        need_entropy = self.config.entropy_mask_top_rho is not None
+
         with torch.no_grad():
-            for trace, adv in kept_pairs:
+            for trace, adv, rollout_lps in kept_entries:
                 tensors = _encode_trace_tensors(trace, device)
                 if tensors is None:
                     continue
@@ -701,32 +1349,143 @@ class ToolGRPOTrainer:
                 tok_count = int(valid_mask.sum().item())
                 if tok_count == 0:
                     continue
-                prepared.append((inp, lbl, msk, old_tok_logps.detach(), adv, tok_count))
+                ent = compute_token_entropy(old_logits[:, :-1, :]).detach() if need_entropy else None
+                aligned_rollout = _align_rollout_logps_to_shifted(
+                    rollout_lps, old_tok_logps, valid_mask, trace
+                )
+                prepared.append(
+                    {
+                        "inp": inp,
+                        "lbl": lbl,
+                        "msk": msk,
+                        "old_tok_logps": old_tok_logps.detach(),
+                        "valid_mask": valid_mask,
+                        "active_mask": valid_mask.clone(),
+                        "adv": float(adv),
+                        "tok_count": tok_count,
+                        "ent": ent,
+                        "rollout_tok_logps": aligned_rollout,
+                        "w_is": torch.ones_like(old_tok_logps, dtype=torch.float32),
+                    }
+                )
                 total_supervised_tokens += tok_count
+
+        masked_off_policy_seqs = 0
+        entropy_kept_tokens = total_supervised_tokens
+        is_masked_tokens = 0
+
+        if prepared:
+            # 1. OPSM (if rollout_tok_logps differs from old_tok_logps, check divergence against behavior policy;
+            #    for sync single-step updates cur_lp == old_lp so divergence is 0 unless old != behavior).
+            if self.config.off_policy_mask_threshold is not None:
+                thresh = float(self.config.off_policy_mask_threshold)
+                for entry in prepared:
+                    m = entry["active_mask"]
+                    if entry["rollout_tok_logps"] is not None:
+                        seq_cnt = m.sum(dim=-1).clamp(min=1).float()
+                        seq_div = (
+                            (entry["rollout_tok_logps"] - entry["old_tok_logps"]) * m.float()
+                        ).sum(dim=-1) / seq_cnt
+                        if entry["adv"] < 0.0 and float(seq_div.item()) > thresh:
+                            entry["active_mask"] = torch.zeros_like(m, dtype=torch.bool)
+                            masked_off_policy_seqs += 1
+
+            # 2. Batch-global top-rho entropy selection across all prepared rollouts.
+            if self.config.entropy_mask_top_rho is not None:
+                rho = float(self.config.entropy_mask_top_rho)
+                flat_parts = []
+                lengths: list[int] = []
+                total_act = 0
+                for entry in prepared:
+                    m = entry["active_mask"]
+                    ent = entry["ent"]
+                    total_act += int(m.sum().item())
+                    part = torch.where(m, ent, torch.full_like(ent, float("-inf"))).reshape(-1)
+                    flat_parts.append(part)
+                    lengths.append(int(part.numel()))
+                if total_act > 0:
+                    all_ent = torch.cat(flat_parts, dim=0)
+                    k = max(1, min(total_act, math.ceil(rho * total_act)))
+                    _, top_idx = torch.topk(all_ent, k=k, largest=True, sorted=False)
+                    top_flat = torch.zeros_like(all_ent, dtype=torch.bool)
+                    top_flat.scatter_(0, top_idx, True)
+                    offset = 0
+                    for entry, seg_len in zip(prepared, lengths, strict=True):
+                        seg_mask = top_flat[offset : offset + seg_len].view_as(entry["active_mask"])
+                        entry["active_mask"] = entry["active_mask"] & seg_mask
+                        offset += seg_len
+                entropy_kept_tokens = sum(int(e["active_mask"].sum().item()) for e in prepared)
+
+            # 3. Training-inference IS mismatch weighting/masking.
+            if self.config.is_mismatch_mode != "none":
+                for entry in prepared:
+                    m = entry["active_mask"]
+                    old_lp = entry["old_tok_logps"]
+                    rollout_lp = entry["rollout_tok_logps"]
+                    if rollout_lp is not None:
+                        delta_is = (old_lp - rollout_lp) * m.float()
+                    else:
+                        delta_is = torch.zeros_like(old_lp)
+                    if self.config.is_mismatch_mode == "token_mask":
+                        rho_is = torch.exp(torch.clamp(delta_is, -20.0, 20.0))
+                        in_bounds = (rho_is >= float(self.config.is_clip_min)) & (
+                            rho_is <= float(self.config.is_clip_max)
+                        )
+                        is_masked_tokens += int((m & ~in_bounds).sum().item())
+                        entry["w_is"] = torch.where(in_bounds, rho_is, torch.zeros_like(rho_is)).detach()
+                        entry["active_mask"] = m & in_bounds
+                    elif self.config.is_mismatch_mode == "sequence_truncate":
+                        rho_is_seq = torch.exp(torch.clamp(delta_is.sum(dim=-1), -20.0, 20.0))
+                        w_seq = torch.clamp(
+                            rho_is_seq, float(self.config.is_clip_min), float(self.config.is_clip_max)
+                        ).detach()
+                        entry["w_is"] = w_seq.unsqueeze(-1).expand_as(old_lp)
+
+        total_active_tokens = sum(int(e["active_mask"].sum().item()) for e in prepared)
+        num_active_seqs = sum(1 for e in prepared if int(e["active_mask"].sum().item()) > 0)
 
         self.model.train()
         optimizer.zero_grad(set_to_none=True)
 
         total_loss_sum = 0.0
         used_rollouts = 0
-        if total_supervised_tokens > 0:
-            for inp, lbl, msk, old_tok_logps, adv, tok_count in prepared:
+        if total_active_tokens > 0 and num_active_seqs > 0:
+            for entry in prepared:
+                eff_mask = entry["active_mask"]
+                if int(eff_mask.sum().item()) == 0:
+                    continue
+                inp = entry["inp"]
+                lbl = entry["lbl"]
+                msk = entry["msk"]
+                old_tok_logps = entry["old_tok_logps"]
+                valid_mask = entry["valid_mask"]
+                adv = entry["adv"]
+
                 out = self.model(input_ids=inp, use_cache=False)
                 logits = out.logits if hasattr(out, "logits") else out[0]
-                cur_tok_logps, valid_mask = _compute_masked_token_logps_and_mask(
-                    logits, lbl, msk
+                cur_tok_logps, _ = _compute_masked_token_logps_and_mask(logits, lbl, msk)
+
+                adv_seq = torch.tensor([adv], device=device, dtype=torch.float32)
+                adv_tok = adv_seq.unsqueeze(-1).expand_as(cur_tok_logps)
+                pg_loss = _compute_grpo_surrogate_from_masks(
+                    cur_tok_logps.float(),
+                    old_tok_logps.float(),
+                    adv_seq,
+                    adv_tok,
+                    valid_mask,
+                    eff_mask,
+                    entry["w_is"],
+                    loss_type=self.config.loss_type,
+                    importance_sampling_level=self.config.importance_sampling_level,
+                    clip_low=self.config.clip_low,
+                    clip_high=self.config.clip_high,
+                    max_completion_length=self.config.max_new_tokens,
+                    sapo_temperature_pos=self.config.sapo_temperature_pos,
+                    sapo_temperature_neg=self.config.sapo_temperature_neg,
+                    global_token_denom=float(total_active_tokens),
+                    global_seq_denom=float(num_active_seqs),
                 )
-                log_ratio = (cur_tok_logps - old_tok_logps) * valid_mask
-                ratio = torch.exp(torch.clamp(log_ratio, -20.0, 20.0))
-                clipped = torch.clamp(
-                    ratio,
-                    1.0 - float(self.config.clip_low),
-                    1.0 + float(self.config.clip_high),
-                )
-                surr1 = ratio * float(adv)
-                surr2 = clipped * float(adv)
-                pg_tok_loss = -torch.minimum(surr1, surr2) * valid_mask
-                loss_sum = pg_tok_loss.sum()
+                norm_loss = pg_loss
 
                 if self.ref_model is not None and self.config.kl_beta > 0.0:
                     with torch.no_grad():
@@ -737,17 +1496,63 @@ class ToolGRPOTrainer:
                             ref_logits, lbl.to(ref_dev), msk.to(ref_dev)
                         )
                         ref_tok_logps = ref_tok_logps.to(device)
-                    kl_tok = ((cur_tok_logps - ref_tok_logps).pow(2)) * valid_mask
-                    loss_sum = loss_sum + float(self.config.kl_beta) * kl_tok.sum()
+                    kl_tok = ((cur_tok_logps - ref_tok_logps).pow(2)) * valid_mask.float()
+                    norm_loss = norm_loss + (
+                        float(self.config.kl_beta) * kl_tok.sum() / float(max(1, total_supervised_tokens))
+                    )
 
-                norm_loss = loss_sum / float(total_supervised_tokens)
                 norm_loss.backward()
                 total_loss_sum += float(norm_loss.detach().item())
                 used_rollouts += 1
 
-            if self.config.max_grad_norm > 0.0:
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
-            optimizer.step()
+            if used_rollouts > 0:
+                if self.config.max_grad_norm > 0.0:
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+                optimizer.step()
+
+        extra_metrics = {
+            "masked_off_policy_seqs": float(masked_off_policy_seqs),
+            "entropy_kept_tokens": float(entropy_kept_tokens),
+            "is_masked_tokens": float(is_masked_tokens),
+        }
+        return total_loss_sum, used_rollouts, extra_metrics
+
+    def step(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        optimizer: Any,
+        *,
+        runner: ToolLoopRunner | None = None,
+    ) -> dict[str, float]:
+        """Sample G rollouts per prompt, apply TRL-2026 GRPO/DAPO policy loss, and update policy."""
+        active_runner = runner or ToolLoopRunner(
+            self.model,
+            self.tokenizer,
+            max_new_tokens=self.config.max_new_tokens,
+            max_tool_hops=self.config.max_tool_hops,
+            temperature=self.config.temperature,
+            compile_decode=self.config.compile_decode,
+        )
+
+        all_traces: list[ToolLoopTrace] = []
+        all_scores: list[RolloutScore] = []
+        kept_entries: list[tuple[ToolLoopTrace, float, Sequence[float] | None]] = []
+        skipped_groups = 0
+
+        for item in items:
+            traces, scores, advs, has_variance = self._sample_group(item, active_runner)
+            all_traces.extend(traces)
+            all_scores.extend(scores)
+            if self.config.dynamic_sampling and not has_variance:
+                skipped_groups += 1
+                continue
+            for tr, adv in zip(traces, advs, strict=True):
+                kept_entries.append((tr, adv, None))
+
+        rewards = [s.reward for s in all_scores]
+        total_loss_sum, used_rollouts, extra_metrics = self._update_from_kept_rollouts(
+            kept_entries, optimizer
+        )
 
         return {
             "loss": total_loss_sum,
@@ -757,6 +1562,85 @@ class ToolGRPOTrainer:
             "rollouts": float(len(all_traces)),
             "kept_rollouts": float(used_rollouts),
             "skipped_groups": float(skipped_groups),
+            **extra_metrics,
+        }
+
+    def step_from_buffer(
+        self,
+        buffer: Any,
+        optimizer: Any,
+        *,
+        batch_size: int | None = None,
+        timeout: float = 5.0,
+    ) -> dict[str, float]:
+        """Consume rollouts from an ``AsyncRolloutBuffer``, update policy, and advance policy version."""
+        target_batch = int(batch_size) if batch_size is not None else int(self.config.group_size)
+        rollout_items = buffer.get_batch(target_batch, timeout=timeout)
+        if not rollout_items:
+            return {
+                "loss": 0.0,
+                "mean_reward": 0.0,
+                "format_valid_rate": 0.0,
+                "accuracy": 0.0,
+                "rollouts": 0.0,
+                "kept_rollouts": 0.0,
+                "skipped_groups": 0.0,
+                "masked_off_policy_seqs": 0.0,
+                "entropy_kept_tokens": 0.0,
+                "is_masked_tokens": 0.0,
+                "buffer_policy_version": float(buffer.policy_version),
+                "stale_rollouts": 0.0,
+            }
+
+        all_scores: list[RolloutScore] = []
+        grouped: dict[str, list[tuple[Any, RolloutScore]]] = {}
+        for r_item in rollout_items:
+            sc = r_item.score
+            if sc is None:
+                sc = score_tool_rollout(
+                    r_item.item, r_item.trace, overlong_penalty=self.config.overlong_penalty
+                )
+            all_scores.append(sc)
+            grouped.setdefault(str(r_item.prompt_id), []).append((r_item, sc))
+
+        groups: list[list[tuple[Any, RolloutScore]]] = list(grouped.values())
+        if all(len(g) == 1 for g in groups) and len(groups) >= 2:
+            groups = [[entry for g in groups for entry in g]]
+
+        kept_entries: list[tuple[ToolLoopTrace, float, Sequence[float] | None]] = []
+        skipped_groups = 0
+        for group in groups:
+            g_rewards = [sc.reward for _, sc in group]
+            has_variance = (max(g_rewards) - min(g_rewards)) >= 1e-8
+            if self.config.dynamic_sampling and not has_variance:
+                skipped_groups += 1
+                continue
+            g_advs = compute_grpo_advantages(
+                g_rewards,
+                group_size=len(g_rewards),
+                scale_by_std=(self.config.loss_type != "dr_grpo"),
+            )
+            for (r_item, _sc), adv in zip(group, g_advs, strict=True):
+                kept_entries.append((r_item.trace, adv, r_item.rollout_logps))
+
+        total_loss_sum, used_rollouts, extra_metrics = self._update_from_kept_rollouts(
+            kept_entries, optimizer
+        )
+        if used_rollouts > 0:
+            buffer.advance_policy_version(purge_stale=True)
+
+        rewards = [s.reward for s in all_scores]
+        return {
+            "loss": total_loss_sum,
+            "mean_reward": sum(rewards) / max(1, len(rewards)),
+            "format_valid_rate": sum(1 for s in all_scores if s.grade.syntax_valid) / max(1, len(all_scores)),
+            "accuracy": sum(1 for s in all_scores if s.grade.passed) / max(1, len(all_scores)),
+            "rollouts": float(len(rollout_items)),
+            "kept_rollouts": float(used_rollouts),
+            "skipped_groups": float(skipped_groups),
+            **extra_metrics,
+            "buffer_policy_version": float(buffer.policy_version),
+            "stale_rollouts": float(sum(1 for r in rollout_items if getattr(r, "is_stale", False))),
         }
 
     def train(
@@ -789,6 +1673,7 @@ class ToolGRPOTrainer:
             history.append({"step": float(step_idx), **last_metrics})
         return {
             "mode": "grpo",
+            "loss_type": self.config.loss_type,
             "steps": len(history),
             "final_loss": history[-1]["loss"],
             "final_mean_reward": history[-1]["mean_reward"],
@@ -816,6 +1701,44 @@ def assert_no_privileged_leak(
             )
 
 
+def compute_iw_opd_prefix_weights(
+    student_tok_logps: Any,
+    teacher_tok_logps: Any,
+    valid_mask: Any,
+    *,
+    alpha: float = 0.5,
+    clip_min: float = 0.05,
+    clip_max: float = 10.0,
+) -> Any:
+    """Compute strictly causal, tempered, clipped, self-normalized IW-OPD prefix importance weights."""
+    import torch
+
+    if not (0.0 < float(alpha) <= 1.0):
+        raise ValueError(f"alpha must be in (0, 1], got {alpha}.")
+    if not (0.0 < float(clip_min) < float(clip_max)):
+        raise ValueError(
+            f"clip_min and clip_max must satisfy 0 < clip_min < clip_max, got ({clip_min}, {clip_max})."
+        )
+    if student_tok_logps.shape != teacher_tok_logps.shape or student_tok_logps.shape != valid_mask.shape:
+        raise ValueError(
+            "student_tok_logps, teacher_tok_logps, and valid_mask must share shape: "
+            f"got {tuple(student_tok_logps.shape)}, {tuple(teacher_tok_logps.shape)}, {tuple(valid_mask.shape)}."
+        )
+
+    with torch.no_grad():
+        s_lp = student_tok_logps.detach().float()
+        t_lp = teacher_tok_logps.detach().to(device=s_lp.device, dtype=torch.float32)
+        m = valid_mask.to(device=s_lp.device, dtype=torch.float32)
+        delta = (t_lp - s_lp) * m
+        # Strictly causal exclusive prefix cumsum: S_{i,t} = sum_{j < t} delta_{i,j}.
+        prefix = torch.cumsum(delta, dim=-1) - delta
+        raw_w = torch.exp(torch.clamp(float(alpha) * prefix, -20.0, 20.0))
+        clipped_w = torch.clamp(raw_w, float(clip_min), float(clip_max)) * m
+        seq_count = m.sum(dim=-1, keepdim=True).clamp(min=1.0)
+        seq_mean = (clipped_w.sum(dim=-1, keepdim=True) / seq_count).clamp(min=1e-12)
+        return (clipped_w / seq_mean) * m
+
+
 def _chunked_exopd_loss(
     s_logits: Any,
     t_logits: Any,
@@ -826,8 +1749,9 @@ def _chunked_exopd_loss(
     kl_mode: str = "reverse_kl",
     jsd_alpha: float = 0.5,
     chunk_size: int = 1024,
+    token_weights: Any | None = None,
 ) -> tuple[Any, float]:
-    """Compute chunked OPD / ExOPD loss without materializing full ``[B, T, V]`` FP32 tensors.
+    """Compute chunked OPD / ExOPD / IW-OPD loss without materializing full ``[B, T, V]`` FP32 tensors.
 
     Implements per-token ExOPD cost:
         ``C_t = (log pi_theta - log pi_T) - (lambda - 1) * (log pi_T - log pi_ref)``
@@ -842,6 +1766,11 @@ def _chunked_exopd_loss(
     t_flat = t_logits[:, :-1, :].reshape(-1, t_logits.shape[-1])
     r_flat = ref_logits[:, :-1, :].reshape(-1, ref_logits.shape[-1]) if ref_logits is not None else None
     m_flat = valid_mask.reshape(-1).to(dtype=torch.float32)
+    w_flat = (
+        token_weights.detach().reshape(-1).to(device=s_flat.device, dtype=torch.float32)
+        if token_weights is not None
+        else None
+    )
 
     lam = float(exopd_lambda)
     if abs(lam - 1.0) > 1e-12 and r_flat is None:
@@ -857,6 +1786,7 @@ def _chunked_exopd_loss(
         m_c = m_flat[start:stop]
         if float(m_c.sum().item()) == 0.0:
             continue
+        eff_m = m_c * w_flat[start:stop] if w_flat is not None else m_c
         s_c = s_flat[start:stop].float()
         t_c = t_flat[start:stop].to(device=s_c.device).float()
         s_logp = F.log_softmax(s_c, dim=-1)
@@ -887,17 +1817,17 @@ def _chunked_exopd_loss(
                 reward_diff = t_logp - ref_logp
             tok_r = (q_k * reward_diff).sum(dim=-1)
             tok_cost = tok_div - (lam - 1.0) * tok_r
-            reward_sum += float((tok_r.detach() * m_c).sum().item())
+            reward_sum += float((tok_r.detach() * eff_m).sum().item())
         else:
             tok_cost = tok_div
-        loss_sum = loss_sum + (tok_cost * m_c).sum()
+        loss_sum = loss_sum + (tok_cost * eff_m).sum()
 
     denom = float(m_flat.sum().clamp(min=1.0).item())
     return loss_sum, reward_sum / denom
 
 
 class OnPolicyDistillationTrainer:
-    """On-policy chunked KL / ExOPD distillation from a frozen teacher over student ToolLoopRunner rollouts."""
+    """On-policy chunked KL / ExOPD / IW-OPD distillation from a frozen teacher over student rollouts."""
 
     def __init__(
         self,
@@ -956,7 +1886,7 @@ class OnPolicyDistillationTrainer:
         *,
         runner: ToolLoopRunner | None = None,
     ) -> dict[str, float]:
-        """Generate student rollouts and minimize chunked KL / ExOPD objective against teacher."""
+        """Generate student rollouts and minimize chunked KL / ExOPD / IW-OPD objective against teacher."""
         import torch
 
         active_runner = runner or ToolLoopRunner(
@@ -1003,16 +1933,42 @@ class OnPolicyDistillationTrainer:
                         ref_logits = r_out.logits if hasattr(r_out, "logits") else r_out[0]
 
                 valid = (lbl[:, 1:].ne(-100)) & (msk[:, 1:].to(dtype=torch.bool))
-                loss_sum, r_corr = _chunked_exopd_loss(
-                    s_logits,
-                    t_logits,
-                    valid,
-                    ref_logits=ref_logits,
-                    exopd_lambda=self.config.exopd_lambda,
-                    kl_mode=self.config.kl_mode,
-                    jsd_alpha=self.config.jsd_alpha,
-                    chunk_size=self.config.kl_chunk_size,
-                )
+                if self.config.opd_mode == "iw_forward_kl":
+                    with torch.no_grad():
+                        s_tok_lp, _ = _compute_masked_token_logps_and_mask(s_logits.detach(), lbl, msk)
+                        t_tok_lp, _ = _compute_masked_token_logps_and_mask(
+                            t_logits.detach().to(device), lbl, msk
+                        )
+                        iw_weights = compute_iw_opd_prefix_weights(
+                            s_tok_lp,
+                            t_tok_lp,
+                            valid,
+                            alpha=self.config.iw_alpha,
+                            clip_min=self.config.iw_clip_min,
+                            clip_max=self.config.iw_clip_max,
+                        )
+                    loss_sum, r_corr = _chunked_exopd_loss(
+                        s_logits,
+                        t_logits,
+                        valid,
+                        ref_logits=ref_logits,
+                        exopd_lambda=self.config.exopd_lambda,
+                        kl_mode="forward_kl",
+                        jsd_alpha=self.config.jsd_alpha,
+                        chunk_size=self.config.kl_chunk_size,
+                        token_weights=iw_weights,
+                    )
+                else:
+                    loss_sum, r_corr = _chunked_exopd_loss(
+                        s_logits,
+                        t_logits,
+                        valid,
+                        ref_logits=ref_logits,
+                        exopd_lambda=self.config.exopd_lambda,
+                        kl_mode=self.config.kl_mode,
+                        jsd_alpha=self.config.jsd_alpha,
+                        chunk_size=self.config.kl_chunk_size,
+                    )
                 loss = loss_sum / float(total_supervised_tokens)
                 loss.backward()
                 total_kl += float(loss.detach().item())
@@ -1038,7 +1994,7 @@ class OnPolicyDistillationTrainer:
         *,
         runner: ToolLoopRunner | None = None,
     ) -> dict[str, Any]:
-        """Run ``config.max_steps`` on-policy distillation / ExOPD updates."""
+        """Run ``config.max_steps`` on-policy distillation / ExOPD / IW-OPD updates."""
         if not items:
             raise ValueError("OPD requires at least one prompt item.")
         optimizer = _build_stage4_optimizer(
@@ -1056,6 +2012,7 @@ class OnPolicyDistillationTrainer:
             history.append({"step": float(step_idx), **metrics})
         return {
             "mode": "opd",
+            "opd_mode": self.config.opd_mode,
             "steps": len(history),
             "final_loss": history[-1]["loss"],
             "final_reverse_kl": history[-1]["reverse_kl"],
@@ -1316,6 +2273,322 @@ class NativeSDPOTrainer:
         }
 
 
+def fake_quantize_symmetric_per_channel(
+    weight: Any,
+    bits: int = 4,
+    *,
+    eps: float = 1e-8,
+) -> Any:
+    """Symmetric per-output-channel weight fake quantization with straight-through estimator (STE)."""
+    import torch
+
+    if bits not in {4, 8}:
+        raise ValueError(f"bits must be 4 or 8, got {bits}.")
+    if eps <= 0.0:
+        raise ValueError(f"eps must be > 0, got {eps}.")
+    q_max = float((1 << (int(bits) - 1)) - 1)
+    w_f = weight.float()
+    scale = w_f.detach().abs().amax(dim=-1, keepdim=True).div(q_max).clamp(min=float(eps))
+    w_q = torch.clamp(torch.round(w_f / scale), -q_max, q_max) * scale
+    w_q_cast = w_q.to(dtype=weight.dtype)
+    return weight + (w_q_cast - weight).detach()
+
+
+try:
+    import torch as _torch_for_qad_base
+
+    _QADModuleBase: type[Any] = _torch_for_qad_base.nn.Module
+except ImportError:  # pragma: no cover - torch-free static import fallback
+    _QADModuleBase = object
+
+
+class FakeQuantLinear(_QADModuleBase):
+    """Wrapper around ``nn.Linear`` applying symmetric per-channel STE fake quantization to weights."""
+
+    def __init__(self, linear: Any, *, bits: int = 4, eps: float = 1e-8) -> None:
+        if _QADModuleBase is not object:
+            super().__init__()
+        if bits not in {4, 8}:
+            raise ValueError(f"bits must be 4 or 8, got {bits}.")
+        self.linear = linear
+        self.bits = int(bits)
+        self.eps = float(eps)
+
+    @property
+    def weight(self) -> Any:
+        return self.linear.weight
+
+    @property
+    def bias(self) -> Any:
+        return self.linear.bias
+
+    @property
+    def in_features(self) -> int:
+        return int(self.linear.in_features)
+
+    @property
+    def out_features(self) -> int:
+        return int(self.linear.out_features)
+
+    def forward(self, x: Any) -> Any:
+        import torch.nn.functional as F
+
+        q_weight = fake_quantize_symmetric_per_channel(
+            self.linear.weight, bits=self.bits, eps=self.eps
+        )
+        return F.linear(x, q_weight, self.linear.bias)
+
+
+def apply_qad_fake_quantization(
+    model: Any,
+    *,
+    bits: int = 4,
+    backend: QADBackend = "auto",
+    skip_lm_head: bool = True,
+) -> dict[str, Any]:
+    """Attach 4-bit or 8-bit fake quantization wrappers to ``nn.Linear`` modules for QAD.
+
+    Dynamically checks for optional ``torchao`` when ``backend in {"auto", "torchao"}`` and
+    falls back cleanly to pure-PyTorch STE ``FakeQuantLinear`` wrappers.
+    """
+    import torch
+
+    if bits not in {4, 8}:
+        raise ValueError(f"QAD bits must be 4 or 8, got {bits}.")
+    if backend not in {"auto", "ste", "torchao"}:
+        raise ValueError(f"Unsupported QAD backend={backend!r}; expected 'auto', 'ste', or 'torchao'.")
+
+    used_backend = "ste"
+    if backend in {"auto", "torchao"}:
+        try:
+            tao_quant = importlib.import_module("torchao.quantization")
+            if bits == 4 and hasattr(tao_quant, "Int8DynActInt4WeightQATQuantizer"):
+                quantizer = tao_quant.Int8DynActInt4WeightQATQuantizer()
+                quantizer.prepare(model)
+                used_backend = "torchao"
+            elif backend == "torchao":
+                warnings.warn(
+                    f"torchao is installed but lacks a compatible {bits}-bit QAT quantizer; "
+                    "falling back to pure-PyTorch STE fake quantization.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        except Exception:
+            if backend == "torchao":
+                warnings.warn(
+                    "torchao QAT backend requested but torchao is unavailable; "
+                    "falling back to pure-PyTorch STE fake quantization.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+
+    wrapped_layers = 0
+    skipped_layers = 0
+    layer_names: list[str] = []
+
+    if used_backend == "ste":
+        def _wrap_children(parent: Any, prefix: str = "") -> None:
+            nonlocal wrapped_layers, skipped_layers
+            for name, child in list(parent.named_children()):
+                full_name = f"{prefix}.{name}" if prefix else name
+                if isinstance(child, FakeQuantLinear):
+                    continue
+                if isinstance(child, torch.nn.Linear):
+                    if skip_lm_head and (
+                        name in {"lm_head", "embed_out"}
+                        or full_name.endswith(".lm_head")
+                        or full_name.endswith(".embed_out")
+                    ):
+                        skipped_layers += 1
+                        continue
+                    setattr(parent, name, FakeQuantLinear(child, bits=bits))
+                    wrapped_layers += 1
+                    layer_names.append(full_name)
+                else:
+                    _wrap_children(child, full_name)
+
+        _wrap_children(model)
+
+    return {
+        "backend": used_backend,
+        "bits": int(bits),
+        "wrapped_layers": wrapped_layers,
+        "skipped_layers": skipped_layers,
+        "layer_names": layer_names,
+    }
+
+
+def unwrap_qad_fake_quantization(model: Any) -> int:
+    """Restore raw ``nn.Linear`` modules in-place from ``FakeQuantLinear`` wrappers before saving."""
+    unwrapped = 0
+
+    def _unwrap_children(parent: Any) -> None:
+        nonlocal unwrapped
+        for name, child in list(parent.named_children()):
+            if isinstance(child, FakeQuantLinear):
+                setattr(parent, name, child.linear)
+                unwrapped += 1
+            else:
+                _unwrap_children(child)
+
+    _unwrap_children(model)
+    return unwrapped
+
+
+class QADTrainer:
+    """Lightweight Quantization-Aware Distillation (QAD) trainer via chunked Forward-KL from frozen parent."""
+
+    def __init__(
+        self,
+        model: Any,
+        tokenizer: Any,
+        *,
+        config: QADConfig | None = None,
+        teacher_model: Any | None = None,
+    ) -> None:
+        import torch
+
+        self.config = config or QADConfig()
+        self.model, self.device, self.dtype = prepare_qna_model_for_device(
+            model,
+            device=self.config.device,
+            dtype=self.config.dtype,
+            gradient_checkpointing=self.config.gradient_checkpointing,
+        )
+        self.tokenizer = tokenizer
+        if teacher_model is None:
+            self.teacher_model = deepcopy(self.model)
+        else:
+            self.teacher_model = teacher_model
+        if isinstance(self.teacher_model, torch.nn.Module):
+            self.teacher_model.eval()
+            teacher_dev = torch.device("cpu") if self.config.teacher_offload_to_cpu else self.device
+            self.teacher_model = self.teacher_model.to(device=teacher_dev, dtype=self.dtype)
+            for p in self.teacher_model.parameters():
+                p.requires_grad_(False)
+
+        self.qad_info = apply_qad_fake_quantization(
+            self.model,
+            bits=self.config.bits,
+            backend=self.config.backend,
+            skip_lm_head=self.config.skip_lm_head,
+        )
+
+    def _model_device(self) -> Any:
+        import torch
+
+        try:
+            return next(self.model.parameters()).device
+        except StopIteration:
+            return getattr(self, "device", torch.device("cpu"))
+
+    def _teacher_device(self) -> Any:
+        import torch
+
+        try:
+            return next(self.teacher_model.parameters()).device
+        except StopIteration:
+            return torch.device("cpu")
+
+    def unwrap(self) -> int:
+        """Unwrap ``FakeQuantLinear`` modules back to standard ``nn.Linear`` layers."""
+        return unwrap_qad_fake_quantization(self.model)
+
+    def compute_batch_loss(self, batch: Mapping[str, Any]) -> tuple[Any, dict[str, float]]:
+        import torch
+        from trainlm.tasks.chunked_loss import chunked_teacher_student_kl_loss
+
+        device = self._model_device()
+        teacher_dev = self._teacher_device()
+        input_ids = batch["input_ids"].to(device)
+        labels = batch["labels"].to(device)
+        loss_mask = batch["loss_mask"].to(device)
+        attn_mask = batch["attention_mask"].to(device)
+
+        s_out = self.model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
+        s_logits = s_out.logits if hasattr(s_out, "logits") else s_out[0]
+        with torch.no_grad():
+            t_out = self.teacher_model(
+                input_ids=input_ids.to(teacher_dev),
+                attention_mask=attn_mask.to(teacher_dev),
+                use_cache=False,
+            )
+            t_logits = t_out.logits if hasattr(t_out, "logits") else t_out[0]
+
+        valid = labels[:, 1:].ne(-100) & loss_mask[:, 1:].to(device=device, dtype=torch.bool)
+        active = int(valid.sum().item())
+        if active == 0:
+            loss = s_logits.float().sum() * 0.0
+            return loss, {"loss": 0.0, "supervised_tokens": 0.0}
+
+        loss = chunked_teacher_student_kl_loss(
+            s_logits[:, :-1, :],
+            None,
+            t_logits[:, :-1, :],
+            teacher_weight=None,
+            kl_mode="forward_kl",
+            temperature=self.config.temperature,
+            chunk_size=self.config.kl_chunk_size,
+            mask=valid,
+        )
+        return loss, {"loss": float(loss.detach().item()), "supervised_tokens": float(active)}
+
+    def train(self, items: Sequence[Any]) -> dict[str, Any]:
+        """Distill frozen BF16/FP32 parent logits into fake-quantized student via chunked Forward-KL."""
+        import torch
+
+        pad_id = int(getattr(self.tokenizer, "pad_token_id", 0) or 0)
+        encoded = []
+        for item in items:
+            ex = _format_sft_example(item, self.tokenizer, max_length=self.config.max_length)
+            if ex is not None:
+                encoded.append(ex)
+        if not encoded:
+            raise ValueError("No valid QAD examples produced after tokenization/masking.")
+
+        optimizer = _build_stage4_optimizer(
+            self.model,
+            optim=self.config.optim,
+            lr=self.config.learning_rate,
+            weight_decay=self.config.weight_decay,
+        )
+        self.model.train()
+
+        history: list[dict[str, float]] = []
+        bs = self.config.batch_size
+        accum = self.config.gradient_accumulation_steps
+        cursor = 0
+
+        for step in range(1, self.config.max_steps + 1):
+            optimizer.zero_grad(set_to_none=True)
+            step_loss = 0.0
+            step_tokens = 0.0
+            for _ in range(accum):
+                chunk = [encoded[(cursor + i) % len(encoded)] for i in range(bs)]
+                cursor += bs
+                batch = _collate_sft_batch(chunk, pad_token_id=pad_id)
+                loss, metrics = self.compute_batch_loss(batch)
+                (loss / accum).backward()
+                step_loss += metrics["loss"] / accum
+                step_tokens += metrics["supervised_tokens"]
+
+            if self.config.max_grad_norm > 0.0:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+            optimizer.step()
+            history.append({"step": float(step), "loss": step_loss, "supervised_tokens": step_tokens})
+
+        return {
+            "mode": "qad",
+            "qad_bits": self.config.bits,
+            "qad_backend": self.qad_info["backend"],
+            "wrapped_layers": self.qad_info["wrapped_layers"],
+            "steps": len(history),
+            "final_loss": history[-1]["loss"],
+            "loss": history[-1]["loss"],
+            "history": history,
+        }
+
+
 def load_preference_jsonl(path: str | Path) -> list[dict[str, Any]]:
     """Load Stage 4 preference JSONL rows ({'prompt', 'chosen', 'rejected'})."""
     target = Path(path).expanduser().resolve()
@@ -1359,24 +2632,42 @@ def build_builtin_preference_pairs() -> list[dict[str, Any]]:
 
 
 __all__ = [
+    "FakeQuantLinear",
     "GRPOConfig",
+    "GRPOLossType",
+    "ISMismatchMode",
+    "ImportanceSamplingLevel",
     "NativeSDPOTrainer",
     "OPDConfig",
+    "OPDMode",
     "OnPolicyDistillationTrainer",
     "PostTrainMode",
     "PreferenceConfig",
     "PreferenceMode",
     "PreferenceStageTrainer",
+    "QADBackend",
+    "QADConfig",
+    "QADTrainer",
     "RolloutScore",
     "SDPOConfig",
+    "SFTConfig",
+    "SFTLossType",
+    "SFTStageTrainer",
     "ToolGRPOTrainer",
+    "apply_qad_fake_quantization",
     "assert_no_privileged_leak",
     "build_builtin_preference_pairs",
     "collate_preference_batch",
     "compute_grpo_advantages",
+    "compute_grpo_policy_loss",
+    "compute_iw_opd_prefix_weights",
     "compute_masked_sequence_logps",
     "compute_preference_loss",
+    "compute_sft_loss",
+    "compute_token_entropy",
+    "fake_quantize_symmetric_per_channel",
     "format_qna_preference_pair",
     "load_preference_jsonl",
     "score_tool_rollout",
+    "unwrap_qad_fake_quantization",
 ]

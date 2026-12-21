@@ -34,10 +34,14 @@ def load_stage4_yaml(path: str | Path) -> dict[str, Any]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run Stage 4 post-training (SimPO, DPO, APO-zero, verifiable Tool-GRPO/DAPO, or OPD)."
+        description="Run Stage 4 post-training (SimPO, DPO, APO-zero, SFT/DFT, verifiable Tool-GRPO, OPD/IW-OPD, SDPO, or QAD)."
     )
     parser.add_argument("--config", default=str(DEFAULT_STAGE4_CONFIG))
-    parser.add_argument("--mode", default=None, choices=("simpo", "dpo", "apo_zero", "grpo", "opd", "sdpo"))
+    parser.add_argument(
+        "--mode",
+        default=None,
+        choices=("simpo", "dpo", "apo_zero", "grpo", "opd", "sdpo", "sft", "qad"),
+    )
     parser.add_argument("--arch-preset", default="trainlm_qna_85m", choices=QNA_ARCH_PRESETS)
     parser.add_argument("--vocab-size", type=int, default=None)
     parser.add_argument(
@@ -47,12 +51,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Stage 3 SFT checkpoint (weights-only cross-device load).",
     )
-    parser.add_argument("--teacher-checkpoint", default=None, help="Frozen teacher checkpoint (HF or preset) for --mode opd.")
+    parser.add_argument("--teacher-checkpoint", default=None, help="Frozen teacher checkpoint (HF or preset) for --mode opd or --mode qad.")
     parser.add_argument("--teacher-arch-preset", default=None, choices=QNA_ARCH_PRESETS)
     parser.add_argument("--teacher-offload-cpu", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--ref-checkpoint", default=None, help="Optional reference checkpoint (pre-RL teacher) for ExOPD reward correction.")
     parser.add_argument("--exopd-lambda", type=float, default=1.0, help="ExOPD reward extrapolation factor (1.0=standard OPD, 1.25 recommended; warns >=1.5).")
-    parser.add_argument("--kl-chunk-size", type=int, default=1024, help="Token chunk size for chunked KL/JSD in OPD/SDPO.")
+    parser.add_argument("--opd-mode", default="reverse_kl", choices=("reverse_kl", "iw_forward_kl"), help="OPD objective mode (default reverse_kl; iw_forward_kl enables prefix-weighted Forward-KL).")
+    parser.add_argument("--iw-alpha", type=float, default=0.5, help="IW-OPD prefix log-ratio damping exponent in (0, 1].")
+    parser.add_argument("--kl-chunk-size", type=int, default=1024, help="Token chunk size for chunked KL/JSD in OPD/SDPO/QAD.")
     parser.add_argument("--kl-mode", default="reverse_kl", choices=("reverse_kl", "forward_kl", "jsd"))
     parser.add_argument("--jsd-alpha", type=float, default=0.5, help="JSD mixing weight alpha (0=fwd KL, 0.5=symmetric JSD, 1=rev KL).")
     parser.add_argument("--teacher-model-kind", default="ema", choices=("ema", "live", "base"), help="Self-teacher kind for --mode sdpo.")
@@ -63,6 +69,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="traceback_teacher",
         choices=("traceback_teacher", "grpo", "skip"),
         help="Handling when zero rollouts pass verification in --mode sdpo.",
+    )
+    parser.add_argument(
+        "--sft-loss-type",
+        default="ce",
+        choices=("ce", "dft"),
+        help="SFT loss objective when --mode sft is selected (ce or Dynamic Fine-Tuning dft).",
+    )
+    parser.add_argument(
+        "--qad-bits",
+        type=int,
+        default=4,
+        choices=(4, 8),
+        help="Weight quantization bitwidth for --mode qad (4 or 8).",
+    )
+    parser.add_argument(
+        "--qad-backend",
+        default="auto",
+        choices=("auto", "ste", "torchao"),
+        help="Fake-quantization backend for --mode qad (pure-PyTorch STE fallback when torchao absent).",
     )
     parser.add_argument("--tokenizer-dir", default=None)
     parser.add_argument(
@@ -114,6 +139,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--kl-beta", type=float, default=None)
     parser.add_argument("--clip-low", type=float, default=None)
     parser.add_argument("--clip-high", type=float, default=None)
+    parser.add_argument(
+        "--grpo-loss-type",
+        default=None,
+        choices=("grpo", "dapo", "dr_grpo", "cispo", "sapo", "luspo"),
+        help="TRL-2026 GRPO policy loss variant (default dapo).",
+    )
+    parser.add_argument(
+        "--importance-sampling-level",
+        default=None,
+        choices=("token", "sequence"),
+        help="GRPO importance sampling level (auto-set to sequence when --grpo-loss-type luspo and omitted).",
+    )
+    parser.add_argument("--sapo-temperature-pos", type=float, default=1.0)
+    parser.add_argument("--sapo-temperature-neg", type=float, default=1.05)
+    parser.add_argument("--entropy-mask-top-rho", type=float, default=None)
+    parser.add_argument(
+        "--is-mismatch-mode",
+        default="none",
+        choices=("none", "token_mask", "sequence_truncate"),
+        help="Training-inference IS mismatch handling mode.",
+    )
+    parser.add_argument("--is-clip-min", type=float, default=0.5)
+    parser.add_argument("--is-clip-max", type=float, default=2.0)
+    parser.add_argument("--off-policy-mask-threshold", type=float, default=None)
     parser.add_argument("--dynamic-sampling", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--max-candidate-multiplier", type=int, default=None)
     parser.add_argument("--overlong-penalty", type=float, default=None)
@@ -154,12 +203,27 @@ def main(argv: list[str] | None = None) -> int:
         OnPolicyDistillationTrainer,
         PreferenceConfig,
         PreferenceStageTrainer,
+        QADConfig,
+        QADTrainer,
         SDPOConfig,
+        SFTConfig,
+        SFTStageTrainer,
         ToolGRPOTrainer,
         build_builtin_preference_pairs,
         load_preference_jsonl,
+        unwrap_qad_fake_quantization,
     )
     from trainlm.qna.tokenizer import build_qna_bpe_tokenizer
+
+    def _resolve_grpo_loss_and_is_level() -> tuple[str, str]:
+        grpo_loss_type = str(args.grpo_loss_type or cfg.get("grpo_loss_type", "dapo"))
+        if args.importance_sampling_level is not None:
+            is_level = str(args.importance_sampling_level)
+        elif grpo_loss_type == "luspo" and cfg.get("importance_sampling_level") is None:
+            is_level = "sequence"
+        else:
+            is_level = str(cfg.get("importance_sampling_level", "token"))
+        return grpo_loss_type, is_level
 
     def _load_hf_or_qna_model(ckpt_path: str, preset_fallback: str | None = None) -> Any:
         import torch
@@ -265,6 +329,8 @@ def main(argv: list[str] | None = None) -> int:
                     kl_chunk_size=int(args.kl_chunk_size),
                     kl_mode=args.kl_mode,
                     jsd_alpha=float(args.jsd_alpha),
+                    opd_mode=args.opd_mode,
+                    iw_alpha=float(args.iw_alpha),
                 )
                 trainer = OnPolicyDistillationTrainer(model, teacher, tok, config=opd_cfg, ref_model=ref_m)
                 summary = trainer.train(items)
@@ -292,6 +358,7 @@ def main(argv: list[str] | None = None) -> int:
                 summary = trainer.train(items)
             elif mode == "grpo":
                 items = _load_grpo_or_opd_items(limit=2)
+                grpo_loss_type, is_level = _resolve_grpo_loss_and_is_level()
                 grpo_cfg = GRPOConfig(
                     group_size=int(args.group_size or 2),
                     max_new_tokens=24,
@@ -316,9 +383,48 @@ def main(argv: list[str] | None = None) -> int:
                         args.overlong_penalty if args.overlong_penalty is not None else cfg.get("overlong_penalty", 0.25)
                     ),
                     compile_decode=args.compile_decode,
+                    loss_type=grpo_loss_type,  # type: ignore[arg-type]
+                    importance_sampling_level=is_level,  # type: ignore[arg-type]
+                    sapo_temperature_pos=float(args.sapo_temperature_pos),
+                    sapo_temperature_neg=float(args.sapo_temperature_neg),
+                    entropy_mask_top_rho=args.entropy_mask_top_rho,
+                    is_mismatch_mode=args.is_mismatch_mode,
+                    is_clip_min=float(args.is_clip_min),
+                    is_clip_max=float(args.is_clip_max),
+                    off_policy_mask_threshold=args.off_policy_mask_threshold,
                 )
                 trainer = ToolGRPOTrainer(model, tok, config=grpo_cfg)
                 summary = trainer.train(items)
+            elif mode == "sft":
+                sft_cfg = SFTConfig(
+                    loss_type=args.sft_loss_type,
+                    batch_size=int(args.batch_size or 2),
+                    max_length=128,
+                    max_steps=int(args.max_steps or 2),
+                    optim=str(args.optim or "adamw_torch"),
+                    device=args.device,
+                    dtype=resolved_dtype,
+                    gradient_checkpointing=grad_ckpt,
+                )
+                trainer = SFTStageTrainer(model, tok, config=sft_cfg)
+                summary = trainer.train(build_builtin_preference_pairs())
+            elif mode == "qad":
+                qad_cfg = QADConfig(
+                    bits=int(args.qad_bits),
+                    backend=args.qad_backend,
+                    kl_chunk_size=int(args.kl_chunk_size),
+                    batch_size=int(args.batch_size or 2),
+                    max_length=128,
+                    max_steps=int(args.max_steps or 2),
+                    optim=str(args.optim or "adamw_torch"),
+                    teacher_offload_to_cpu=args.teacher_offload_cpu,
+                    device=args.device,
+                    dtype=resolved_dtype,
+                    gradient_checkpointing=grad_ckpt,
+                )
+                trainer = QADTrainer(model, tok, config=qad_cfg)
+                summary = trainer.train(build_builtin_preference_pairs())
+                trainer.unwrap()
             else:
                 ref_model = None
                 if mode in {"dpo", "apo_zero"}:
@@ -347,7 +453,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 trainer = PreferenceStageTrainer(model, tok, config=pref_cfg, ref_model=ref_model)
                 summary = trainer.train(build_builtin_preference_pairs())
-            atomic_save_model_snapshot(model, tok, Path(tmp) / "final_model")
+            atomic_save_model_snapshot(trainer.model, tok, Path(tmp) / "final_model")
             print(f"[qna-posttrain:{mode}:dry-run] {summary}", flush=True)
         return 0
 
@@ -394,6 +500,8 @@ def main(argv: list[str] | None = None) -> int:
             kl_chunk_size=int(args.kl_chunk_size),
             kl_mode=args.kl_mode,
             jsd_alpha=float(args.jsd_alpha),
+            opd_mode=args.opd_mode,
+            iw_alpha=float(args.iw_alpha),
         )
         trainer = OnPolicyDistillationTrainer(model, teacher_model, tokenizer, config=opd_cfg, ref_model=ref_model)
         summary = trainer.train(items)
@@ -425,6 +533,7 @@ def main(argv: list[str] | None = None) -> int:
         summary = trainer.train(items)
     elif mode == "grpo":
         items = _load_grpo_or_opd_items()
+        grpo_loss_type, is_level = _resolve_grpo_loss_and_is_level()
         grpo_cfg = GRPOConfig(
             group_size=int(args.group_size or cfg.get("group_size", 4)),
             max_new_tokens=int(args.max_new_tokens or cfg.get("max_new_tokens", 160)),
@@ -451,9 +560,87 @@ def main(argv: list[str] | None = None) -> int:
                 args.overlong_penalty if args.overlong_penalty is not None else cfg.get("overlong_penalty", 0.25)
             ),
             compile_decode=args.compile_decode,
+            loss_type=grpo_loss_type,  # type: ignore[arg-type]
+            importance_sampling_level=is_level,  # type: ignore[arg-type]
+            sapo_temperature_pos=float(args.sapo_temperature_pos),
+            sapo_temperature_neg=float(args.sapo_temperature_neg),
+            entropy_mask_top_rho=args.entropy_mask_top_rho,
+            is_mismatch_mode=args.is_mismatch_mode,
+            is_clip_min=float(args.is_clip_min),
+            is_clip_max=float(args.is_clip_max),
+            off_policy_mask_threshold=args.off_policy_mask_threshold,
         )
         trainer = ToolGRPOTrainer(model, tokenizer, config=grpo_cfg)
         summary = trainer.train(items)
+    elif mode in {"sft", "qad"}:
+        if args.preference_jsonl is not None:
+            pref_path = Path(args.preference_jsonl).expanduser()
+            if pref_path.exists() and pref_path.is_file() and pref_path.suffix.lower() == ".jsonl":
+                items_for_distill = load_preference_jsonl(pref_path)
+            else:
+                items_for_distill = load_custom_preference_pairs(
+                    args.preference_jsonl,
+                    config_name=args.custom_config,
+                    split=args.custom_split,
+                    max_examples=int(args.max_examples),
+                    hf_token=args.hf_token,
+                )
+        else:
+            items_for_distill = build_grounded_tool_preference_pairs(
+                target_count=16,
+                eval_path=args.eval_benchmark,
+                decontaminate=args.decontaminate_eval,
+            )
+        if args.decontaminate_eval or args.dedup_prompts:
+            items_for_distill = deduplicate_and_decontaminate_preferences(
+                items_for_distill,
+                eval_path=args.eval_benchmark,
+                decontaminate=args.decontaminate_eval,
+                deduplicate_prompts=args.dedup_prompts,
+            )
+        if mode == "sft":
+            sft_cfg = SFTConfig(
+                loss_type=args.sft_loss_type,
+                max_length=int(args.max_length or cfg.get("max_length", 4096)),
+                learning_rate=float(args.learning_rate or cfg.get("learning_rate", 2e-5)),
+                batch_size=int(args.batch_size or cfg.get("batch_size", 4)),
+                gradient_accumulation_steps=int(
+                    args.gradient_accumulation_steps or cfg.get("gradient_accumulation_steps", 1)
+                ),
+                max_steps=int(args.max_steps or cfg.get("max_steps", 200)),
+                optim=str(args.optim or cfg.get("optim", "adamw_torch")),
+                device=args.device,
+                dtype=resolved_dtype,
+                gradient_checkpointing=grad_ckpt,
+            )
+            trainer = SFTStageTrainer(model, tokenizer, config=sft_cfg)
+            summary = trainer.train(items_for_distill)
+        else:
+            teacher_model = (
+                _load_hf_or_qna_model(args.teacher_checkpoint, args.teacher_arch_preset or args.arch_preset)
+                if args.teacher_checkpoint is not None
+                else None
+            )
+            qad_cfg = QADConfig(
+                bits=int(args.qad_bits),
+                backend=args.qad_backend,
+                kl_chunk_size=int(args.kl_chunk_size),
+                max_length=int(args.max_length or cfg.get("max_length", 4096)),
+                learning_rate=float(args.learning_rate or cfg.get("learning_rate", 1e-5)),
+                batch_size=int(args.batch_size or cfg.get("batch_size", 4)),
+                gradient_accumulation_steps=int(
+                    args.gradient_accumulation_steps or cfg.get("gradient_accumulation_steps", 1)
+                ),
+                max_steps=int(args.max_steps or cfg.get("max_steps", 200)),
+                optim=str(args.optim or cfg.get("optim", "adamw_torch")),
+                teacher_offload_to_cpu=args.teacher_offload_cpu,
+                device=args.device,
+                dtype=resolved_dtype,
+                gradient_checkpointing=grad_ckpt,
+            )
+            trainer = QADTrainer(model, tokenizer, config=qad_cfg, teacher_model=teacher_model)
+            summary = trainer.train(items_for_distill)
+            unwrap_qad_fake_quantization(trainer.model)
     else:
         ref_model = None
         if mode in {"dpo", "apo_zero"}:
@@ -531,7 +718,7 @@ def main(argv: list[str] | None = None) -> int:
         tokenizer=tokenizer,
         tokenizer_dir=args.tokenizer_dir,
         init_checkpoint=args.init_checkpoint,
-        arch_preset=arch_preset,
+        arch_preset=args.arch_preset,
         stage=f"posttrain_{mode}",
         step=int(summary.get("steps", 0)),
         loss=summary.get("loss"),
