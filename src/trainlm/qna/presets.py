@@ -12,27 +12,18 @@ QNA_ARCH_PRESETS = (
     "trainlm_qna_85m",
     "laughlm_micro_44m",
     "trainlm_small_165m",
-    "trainlm_medium_385m",
-    "trainlm_big_1b",
-    "trainlm_coder_4b",
 )
 
 DEFAULT_PRESET_VOCAB_SIZES: dict[str, int] = {
     "trainlm_qna_85m": 16384,
     "laughlm_micro_44m": 16384,
     "trainlm_small_165m": 32768,
-    "trainlm_medium_385m": 32768,
-    "trainlm_big_1b": 32768,
-    "trainlm_coder_4b": 32768,
 }
 
 PRESET_STAGE_LR_DEFAULTS: dict[str, dict[str, float]] = {
     "trainlm_qna_85m": {"stage1": 0.003, "stage2": 0.0015, "stage3": 0.0002},
     "laughlm_micro_44m": {"stage1": 0.003, "stage2": 0.0015, "stage3": 0.0002},
     "trainlm_small_165m": {"stage1": 0.0025, "stage2": 0.0012, "stage3": 0.00015},
-    "trainlm_medium_385m": {"stage1": 0.0018, "stage2": 0.0009, "stage3": 0.00012},
-    "trainlm_big_1b": {"stage1": 0.0012, "stage2": 0.0006, "stage3": 0.00008},
-    "trainlm_coder_4b": {"stage1": 0.0008, "stage2": 0.0004, "stage3": 0.00005},
 }
 
 
@@ -86,12 +77,6 @@ def build_qna_model_config(
         return TrainLMConfig.trainlm_qna_85m(**common_kwargs)
     if arch_preset == "trainlm_small_165m":
         return TrainLMConfig.trainlm_small_165m(**common_kwargs)
-    if arch_preset == "trainlm_medium_385m":
-        return TrainLMConfig.trainlm_medium_385m(**common_kwargs)
-    if arch_preset == "trainlm_big_1b":
-        return TrainLMConfig.trainlm_big_1b(**common_kwargs)
-    if arch_preset == "trainlm_coder_4b":
-        return TrainLMConfig.trainlm_coder_4b(**common_kwargs)
     if arch_preset == "laughlm_micro_44m":
         defaults: dict[str, Any] = {
             "pad_token_id": 0,

@@ -120,8 +120,6 @@ def test_trainlm_qna_preset_static_kv_cache_prefill_decode_parity() -> None:
     ("preset_name", "expected_min", "expected_max", "hidden", "layers", "heads", "kv_heads", "ff"),
     [
         ("trainlm_small_165m", 155_000_000, 175_000_000, 768, 22, 6, 2, 2048),
-        ("trainlm_medium_385m", 375_000_000, 395_000_000, 1024, 28, 8, 4, 3072),
-        ("trainlm_big_1b", 980_000_000, 1_050_000_000, 1536, 35, 12, 4, 4608),
     ],
 )
 def test_multi_size_32k_presets_alignment_and_param_counts(
