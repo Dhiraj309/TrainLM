@@ -218,21 +218,20 @@ def test_preset_lr_scaling_and_token_wsd_warmup(tmp_path: Path) -> None:
 
     assert resolve_stage_preset_learning_rate("trainlm_qna_85m", "stage1") == pytest.approx(0.003)
     assert resolve_stage_preset_learning_rate("trainlm_small_165m", "stage1") == pytest.approx(0.0025)
-    assert resolve_stage_preset_learning_rate("trainlm_medium_385m", "stage1") == pytest.approx(0.0018)
-    assert resolve_stage_preset_learning_rate("trainlm_big_1b", "stage1") == pytest.approx(0.0012)
-    assert resolve_stage_preset_learning_rate("trainlm_big_1b", "stage2") == pytest.approx(0.0006)
-    assert resolve_stage_preset_learning_rate("trainlm_big_1b", "stage3") == pytest.approx(0.00008)
+    assert resolve_stage_preset_learning_rate("laughlm_micro_44m", "stage1") == pytest.approx(0.003)
+    assert resolve_stage_preset_learning_rate("laughlm_micro_44m", "stage2") == pytest.approx(0.0015)
+    assert resolve_stage_preset_learning_rate("laughlm_micro_44m", "stage3") == pytest.approx(0.0002)
 
     s1_cfg = load_stage_yaml(DEFAULT_STAGE_CONFIGS["stage1"])
-    big_args = build_stage_training_arguments(
+    small_args = build_stage_training_arguments(
         s1_cfg,
-        output_dir=tmp_path / "big1b",
+        output_dir=tmp_path / "small165m",
         accel_kind="cpu",
         stage="stage1",
-        arch_preset="trainlm_big_1b",
+        arch_preset="trainlm_small_165m",
         use_preset_lr_default=True,
     )
-    assert big_args.learning_rate == pytest.approx(0.0012)
+    assert small_args.learning_rate == pytest.approx(0.0025)
 
     override_args = build_stage_training_arguments(
         s1_cfg,

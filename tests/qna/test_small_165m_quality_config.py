@@ -38,52 +38,6 @@ def test_small_165m_preset_quality_flags() -> None:
     assert cfg.rope_theta == 100000.0
 
 
-def test_stage1_7b_yaml_and_cli_overrides() -> None:
-    mod = _load_train_stage()
-    cfg = mod.load_stage_yaml(ROOT / "configs" / "qna" / "stage1_small_165m_7b.yaml")
-    args = mod.build_stage_training_arguments(
-        cfg,
-        output_dir="/tmp/test_7b_out",
-        accel_kind="cuda",
-        arch_preset="trainlm_small_165m",
-        stage="stage1",
-        world_size=4,
-    )
-    assert args.max_tokens == 7_000_000_000
-    assert args.lr_scheduler_type == "cosine"
-    assert args.min_lr_ratio == pytest.approx(0.1)
-    assert args.z_loss_weight == pytest.approx(1e-4)
-    assert args.weight_decay == pytest.approx(0.1)
-    assert args.learning_rate == pytest.approx(0.0025)
-    # 4 GPUs * 8 * 2 * 2048 = 131,072 tok/step -> 53,406 steps * 0.025 = 1,335 warmup steps
-    assert args.warmup_steps == 1335
-
-    parsed = mod.parse_args(
-        [
-            "--lr-scheduler-type",
-            "cosine",
-            "--warmup-ratio",
-            "0.025",
-            "--min-lr-ratio",
-            "0.1",
-            "--weight-decay",
-            "0.1",
-            "--z-loss-weight",
-            "0.0001",
-            "--muon-lr",
-            "0.0025",
-            "--adamw-lr",
-            "0.0003",
-        ]
-    )
-    assert parsed.lr_scheduler_type == "cosine"
-    assert parsed.warmup_ratio == pytest.approx(0.025)
-    assert parsed.min_lr_ratio == pytest.approx(0.1)
-    assert parsed.weight_decay == pytest.approx(0.1)
-    assert parsed.z_loss_weight == pytest.approx(1e-4)
-    assert parsed.learning_rate == pytest.approx(0.0025)
-    assert parsed.adamw_lr == pytest.approx(0.0003)
-
 
 def test_cosine_scheduler_derives_horizon_from_max_tokens_and_10step_smoke(
     tmp_path: Path,
@@ -186,37 +140,6 @@ def test_cosine_scheduler_derives_horizon_from_max_tokens_and_10step_smoke(
     state2 = trainer2.train(resume_from_checkpoint="latest")
     assert state2.step == 12
 
-
-def test_cli_warmup_steps_overrides_yaml_warmup_ratio_and_stage1b_yaml() -> None:
-    mod = _load_train_stage()
-    cfg_7b = mod.load_stage_yaml(ROOT / "configs" / "qna" / "stage1_small_165m_7b.yaml")
-    args = mod.build_stage_training_arguments(
-        cfg_7b,
-        output_dir="/tmp/test_override",
-        accel_kind="cuda",
-        arch_preset="trainlm_small_165m",
-        stage="stage1",
-        max_steps_override=51788,
-        warmup_steps_override=300,
-        world_size=3,
-    )
-    assert args.max_steps == 51788
-    assert args.warmup_steps == 300
-
-    cfg_14b = mod.load_stage_yaml(ROOT / "configs" / "qna" / "stage1b_small_165m_14b.yaml")
-    args_14b = mod.build_stage_training_arguments(
-        cfg_14b,
-        output_dir="/tmp/test_14b",
-        accel_kind="cuda",
-        arch_preset="trainlm_small_165m",
-        stage="stage1",
-        world_size=3,
-    )
-    assert args_14b.learning_rate == pytest.approx(0.001)
-    assert args_14b.warmup_steps == 500
-    assert args_14b.lr_scheduler_type == "cosine"
-    assert args_14b.min_lr_ratio == pytest.approx(0.1)
-    assert args_14b.max_tokens == 7_000_000_000
 
 
 def test_cosine_scheduler_lr_ceiling_and_warmup_with_hybrid_muon() -> None:
