@@ -949,3 +949,64 @@ def test_bdlm_block_size_wsd_schedule_boundaries() -> None:
         )
     with pytest.raises(ValueError):
         sched.block_size_at(-1)
+
+
+def test_bdlm_sdpa_fallback_preserves_doc_ids_when_bool_mask_is_none() -> None:
+    torch = pytest.importorskip("torch")
+    from trainlm.model.block_diffusion import (
+        BlockDiffusionMask,
+        apply_block_diffusion_attention,
+        build_block_diffusion_mask,
+    )
+
+    torch.manual_seed(23)
+    seq_len = 8
+    block_size = 4
+    # Two documents packed within the same block (positions 0..1 = doc 0, 2..7 = doc 1).
+    doc_ids = torch.tensor([[0, 0, 1, 1, 1, 1, 1, 1]], dtype=torch.long)
+    eager_ref = build_block_diffusion_mask(
+        seq_len,
+        block_size,
+        two_stream=True,
+        doc_ids=doc_ids,
+        backend="eager",
+    )
+    assert eager_ref.doc_ids is not None
+
+    # Simulate a flex_attention mask (bool_mask=None) hitting the SDPA fallback path.
+    flex_like_mask = BlockDiffusionMask(
+        backend="flex_attention",
+        block_mask=None,
+        bool_mask=None,
+        additive_mask=None,
+        mask_mod=eager_ref.mask_mod,
+        seq_len=eager_ref.seq_len,
+        block_size=eager_ref.block_size,
+        two_stream=eager_ref.two_stream,
+        total_len=eager_ref.total_len,
+        doc_ids=eager_ref.doc_ids,
+    )
+
+    q = torch.randn(1, 2, 2 * seq_len, 8)
+    k = torch.randn(1, 2, 2 * seq_len, 8)
+    v = torch.randn(1, 2, 2 * seq_len, 8)
+
+    out_ref = apply_block_diffusion_attention(q, k, v, eager_ref)
+    out_fallback = apply_block_diffusion_attention(q, k, v, flex_like_mask)
+    assert torch.allclose(out_ref, out_fallback, atol=1e-6)
+
+    # Perturbing doc 1 tokens must NOT change doc 0 outputs under fallback.
+    k_mod = k.clone()
+    v_mod = v.clone()
+    k_mod[:, :, 2:8, :] += 10.0
+    v_mod[:, :, 2:8, :] += 10.0
+    k_mod[:, :, seq_len + 2 : 2 * seq_len, :] += 10.0
+    v_mod[:, :, seq_len + 2 : 2 * seq_len, :] += 10.0
+    out_perturbed = apply_block_diffusion_attention(q, k_mod, v_mod, flex_like_mask)
+    assert torch.allclose(out_fallback[:, :, :2, :], out_perturbed[:, :, :2, :], atol=1e-6)
+    assert torch.allclose(
+        out_fallback[:, :, seq_len : seq_len + 2, :],
+        out_perturbed[:, :, seq_len : seq_len + 2, :],
+        atol=1e-6,
+    )
+

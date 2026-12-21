@@ -611,6 +611,7 @@ def convert_olmoe_to_dense(
         num_experts=1,
         num_experts_per_tok=1,
         norm_topk_prob=norm_topk,
+        output_router_logits=False,
         tie_word_embeddings=tie_emb,
         bos_token_id=getattr(source_config, "bos_token_id", None),
         eos_token_id=getattr(source_config, "eos_token_id", 50279),

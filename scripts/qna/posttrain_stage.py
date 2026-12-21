@@ -9,8 +9,10 @@ import tempfile
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+SRC_ROOT = REPO_ROOT / "src"
+for _p in (str(SRC_ROOT), str(REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from scripts.laughlm.common import atomic_save_model_snapshot
 from trainlm.qna.presets import (
@@ -211,6 +213,7 @@ def main(argv: list[str] | None = None) -> int:
         ToolGRPOTrainer,
         build_builtin_preference_pairs,
         load_preference_jsonl,
+        load_sft_jsonl,
         unwrap_qad_fake_quantization,
     )
     from trainlm.qna.tokenizer import build_qna_bpe_tokenizer
@@ -576,7 +579,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.preference_jsonl is not None:
             pref_path = Path(args.preference_jsonl).expanduser()
             if pref_path.exists() and pref_path.is_file() and pref_path.suffix.lower() == ".jsonl":
-                items_for_distill = load_preference_jsonl(pref_path)
+                items_for_distill = load_sft_jsonl(pref_path)
             else:
                 items_for_distill = load_custom_preference_pairs(
                     args.preference_jsonl,

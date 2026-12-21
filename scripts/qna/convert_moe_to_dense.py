@@ -10,8 +10,10 @@ import sys
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+SRC_ROOT = REPO_ROOT / "src"
+for _p in (str(SRC_ROOT), str(REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -82,7 +84,11 @@ def main(argv: list[str] | None = None) -> int:
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
     layer_stats: dict[int, dict[str, Any]] | None = None
     if args.layer_stats_pt is not None:
-        layer_stats = torch.load(Path(args.layer_stats_pt).expanduser().resolve(), map_location="cpu")
+        layer_stats = torch.load(
+            Path(args.layer_stats_pt).expanduser().resolve(),
+            map_location="cpu",
+            weights_only=True,
+        )
 
     manifest = convert_moe_checkpoint(
         args.model,

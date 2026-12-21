@@ -230,17 +230,23 @@ def load_weights_only_checkpoint(
 
         has_hf_weights = safetensors_file.is_file() or pytorch_bin.is_file()
         if config_file.is_file() and has_hf_weights:
-            cfg_cls = (
-                LaughLMLoopForCausalLM
-                if arch_preset == "laughlm_micro_44m"
-                else TrainLMForCausalLM
-            )
-            try:
-                model = cfg_cls.from_pretrained(str(model_dir))
-            except Exception:
+            meta_type = str(_read_checkpoint_config_metadata(config_file).get("model_type", "")).lower()
+            if meta_type and meta_type not in {"trainlm", "laughlm_loop"}:
                 from transformers import AutoModelForCausalLM
 
                 model = AutoModelForCausalLM.from_pretrained(str(model_dir))
+            else:
+                cfg_cls = (
+                    LaughLMLoopForCausalLM
+                    if arch_preset == "laughlm_micro_44m"
+                    else TrainLMForCausalLM
+                )
+                try:
+                    model = cfg_cls.from_pretrained(str(model_dir))
+                except Exception:
+                    from transformers import AutoModelForCausalLM
+
+                    model = AutoModelForCausalLM.from_pretrained(str(model_dir))
         elif trainer_state.is_file() or has_hf_weights:
             weight_file = (
                 trainer_state
@@ -433,22 +439,27 @@ def prepare_qna_model_for_device(
         cfg = getattr(model, "config", None)
         if getattr(cfg, "tie_word_embeddings", False) and hasattr(model, "tie_weights"):
             model.tie_weights()
-        if gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
-            import inspect
+        if gradient_checkpointing:
+            enable_fn = getattr(model, "activation_checkpointing_enable", None)
+            if not callable(enable_fn):
+                enable_fn = getattr(model, "gradient_checkpointing_enable", None)
+            if callable(enable_fn):
+                import inspect
 
-            if cfg is not None and hasattr(cfg, "use_cache"):
-                cfg.use_cache = False
-            enable_fn = model.gradient_checkpointing_enable
-            try:
-                params = inspect.signature(enable_fn).parameters
-            except (TypeError, ValueError):
-                params = {}
-            if "gradient_checkpointing_kwargs" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            ):
-                enable_fn(gradient_checkpointing_kwargs={"use_reentrant": False})
-            else:
-                enable_fn()
+                if cfg is not None and hasattr(cfg, "use_cache"):
+                    cfg.use_cache = False
+                try:
+                    params = inspect.signature(enable_fn).parameters
+                except (TypeError, ValueError):
+                    params = {}
+                if "activation_checkpointing_kwargs" in params:
+                    enable_fn(activation_checkpointing_kwargs={"use_reentrant": False})
+                elif "gradient_checkpointing_kwargs" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    enable_fn(gradient_checkpointing_kwargs={"use_reentrant": False})
+                else:
+                    enable_fn()
     return model, target_device, target_dtype
 
 

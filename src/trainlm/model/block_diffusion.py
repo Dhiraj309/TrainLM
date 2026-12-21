@@ -153,6 +153,7 @@ class BlockDiffusionMask:
     block_size: int
     two_stream: bool
     total_len: int
+    doc_ids: torch.Tensor | None = None
 
 
 @dataclass
@@ -302,6 +303,7 @@ def build_block_diffusion_mask(
                 block_size=block_size,
                 two_stream=two_stream,
                 total_len=total_len,
+                doc_ids=doc_ids_dev,
             )
         except (RuntimeError, ValueError, TypeError, NotImplementedError):
             if backend == "flex":
@@ -342,6 +344,7 @@ def build_block_diffusion_mask(
         block_size=block_size,
         two_stream=two_stream,
         total_len=total_len,
+        doc_ids=doc_ids_dev,
     )
 
 
@@ -403,6 +406,7 @@ def apply_block_diffusion_attention(
             mask.seq_len,
             mask.block_size,
             two_stream=mask.two_stream,
+            doc_ids=mask.doc_ids,
             device=query.device,
             backend="eager",
         )

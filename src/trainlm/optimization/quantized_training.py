@@ -81,6 +81,15 @@ def apply_quantized_training(
         return _default_module_filter(module, fqn, exclude_modules, divisor)
 
     if mode == "fp8" and fp8_recipe == "mxfp8":
+        import torch
+
+        if torch.cuda.is_available() and tuple(torch.cuda.get_device_capability(0)) == (12, 0):
+            msg = (
+                "MXFP8 is disabled on SM 12.0 (RTX 5090 / RTX PRO 6000); "
+                "use fp8_recipe='tensorwise', 'rowwise', or bf16 instead."
+            )
+            warnings.warn(msg, UserWarning, stacklevel=2)
+            raise ValueError(msg)
         try:
             from torchao.prototype.mx_formats.config import (  # type: ignore[import-not-found]
                 MXLinearConfig,
@@ -122,7 +131,12 @@ def apply_quantized_training(
             ):
                 import dataclasses
 
-                config = dataclasses.replace(config, enable_fsdp_float8_all_gather=True)
+                try:
+                    config = dataclasses.replace(
+                        config, enable_fsdp_float8_all_gather=True
+                    )
+                except TypeError:
+                    setattr(config, "enable_fsdp_float8_all_gather", True)
         if config is None:
             convert_to_float8_training(model, module_filter_fn=module_filter)
         else:

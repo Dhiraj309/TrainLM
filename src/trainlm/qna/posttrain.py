@@ -2607,6 +2607,28 @@ def load_preference_jsonl(path: str | Path) -> list[dict[str, Any]]:
     return rows
 
 
+def load_sft_jsonl(path: str | Path) -> list[dict[str, Any]]:
+    """Load SFT/QAD JSONL rows ({'messages'} or {'prompt', 'response'|'chosen'|'completion'})."""
+    target = Path(path).expanduser().resolve()
+    rows: list[dict[str, Any]] = []
+    with target.open("r", encoding="utf-8") as handle:
+        for line_num, raw in enumerate(handle, start=1):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            item = json.loads(stripped)
+            if not isinstance(item, dict) or not (
+                isinstance(item.get("messages"), list)
+                or any(k in item for k in ("response", "chosen", "completion"))
+            ):
+                raise ValueError(
+                    f"Line {line_num} in {target} must be a JSON object with 'messages' or "
+                    "one of 'response', 'chosen', or 'completion'."
+                )
+            rows.append(item)
+    return rows
+
+
 def build_builtin_preference_pairs() -> list[dict[str, Any]]:
     """Return built-in preference pairs covering tool-grounded vs ungrounded answers."""
     return [
@@ -2668,6 +2690,7 @@ __all__ = [
     "fake_quantize_symmetric_per_channel",
     "format_qna_preference_pair",
     "load_preference_jsonl",
+    "load_sft_jsonl",
     "score_tool_rollout",
     "unwrap_qad_fake_quantization",
 ]

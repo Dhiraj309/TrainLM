@@ -845,3 +845,107 @@ def test_packed_bin_uint32_qwen3_vocab_and_uint16_overflow_guards(tmp_path: Path
     assert m16.compatibility_profile == "legacy_1024_uint16"
     assert m16.token_dtype == "uint16"
     assert v16.token_id_max == 32_010
+
+
+def test_collect_moe_stats_cli_into_convert_moe_to_dense_cli_and_router_logits_false(tmp_path: Path) -> None:
+    pytest.importorskip("safetensors")
+    transformers = pytest.importorskip("transformers")
+    OlmoeConfig = getattr(transformers, "OlmoeConfig", None)
+    OlmoeForCausalLM = getattr(transformers, "OlmoeForCausalLM", None)
+    if OlmoeConfig is None or OlmoeForCausalLM is None:
+        pytest.skip("Installed transformers lacks Olmoe classes.")
+
+    collect_mod = _load_collect_moe_stats_module()
+    conv_path = Path(__file__).resolve().parents[2] / "scripts" / "qna" / "convert_moe_to_dense.py"
+    conv_spec = importlib.util.spec_from_file_location("convert_moe_to_dense_cli", conv_path)
+    assert conv_spec is not None and conv_spec.loader is not None
+    convert_mod = importlib.util.module_from_spec(conv_spec)
+    conv_spec.loader.exec_module(convert_mod)
+
+    torch.manual_seed(19)
+    src_cfg = OlmoeConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=16,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        num_experts=4,
+        num_experts_per_tok=2,
+        norm_topk_prob=False,
+        output_router_logits=True,
+        max_position_embeddings=64,
+        eos_token_id=2,
+    )
+    src_dir = tmp_path / "olmoe_cli_src"
+    OlmoeForCausalLM(src_cfg).save_pretrained(src_dir, safe_serialization=True)
+
+    calib_jsonl = tmp_path / "calib.jsonl"
+    calib_jsonl.write_text(
+        "\n".join(json.dumps({"input_ids": [1, 2, 3, 4, 5, 6, 7, 8]}) for _ in range(3)) + "\n",
+        encoding="utf-8",
+    )
+    stats_pt = tmp_path / "stats.pt"
+    assert (
+        collect_mod.main(
+            [
+                "--model",
+                str(src_dir),
+                "--calib-jsonl",
+                str(calib_jsonl),
+                "--output",
+                str(stats_pt),
+                "--max-samples",
+                "3",
+                "--seq-len",
+                "8",
+                "--token-chunk-size",
+                "4",
+                "--dtype",
+                "float32",
+                "--device",
+                "cpu",
+            ]
+        )
+        == 0
+    )
+
+    dst_dir = tmp_path / "olmoe_cli_dst"
+    assert (
+        convert_mod.main(
+            [
+                "--model",
+                str(src_dir),
+                "--output-dir",
+                str(dst_dir),
+                "--scoring",
+                "gld_reap",
+                "--top-k-keep",
+                "2",
+                "--layer-stats-pt",
+                str(stats_pt),
+                "--dtype",
+                "fp32",
+            ]
+        )
+        == 0
+    )
+    dense = OlmoeForCausalLM.from_pretrained(str(dst_dir))
+    assert dense.config.num_experts == 1
+    assert dense.config.num_experts_per_tok == 1
+    assert dense.config.output_router_logits is False
+
+
+def test_quantized_training_blocks_mxfp8_on_sm120(monkeypatch) -> None:
+    from trainlm.optimization.quantized_training import apply_quantized_training
+
+    model = nn.Sequential(nn.Linear(64, 64, bias=False))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _idx=0: (12, 0))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="SM 12.0"):
+            apply_quantized_training(model, mode="fp8", fp8_recipe="mxfp8")
+    assert any("SM 12.0" in str(w.message) for w in caught)
+

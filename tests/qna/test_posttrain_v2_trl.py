@@ -913,3 +913,32 @@ def test_posttrain_stage_v2_cli_flags_and_dry_run_modes() -> None:
                 "--dry-run",
             ]
         )
+
+
+def test_load_sft_jsonl_accepts_messages_and_prompt_response_without_rejected(tmp_path: Path) -> None:
+    import json
+    from trainlm.qna.posttrain import load_preference_jsonl, load_sft_jsonl
+
+    jsonl_path = tmp_path / "sft_rows.jsonl"
+    rows = [
+        {
+            "messages": [
+                {"role": "user", "content": "What is 2 + 2?"},
+                {"role": "assistant", "content": "4"},
+            ]
+        },
+        {"prompt": "Say hello.", "response": "Hello!"},
+        {"prompt": "Pick A.", "chosen": "A", "rejected": "B"},
+    ]
+    jsonl_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    loaded = load_sft_jsonl(jsonl_path)
+    assert len(loaded) == 3
+    assert "messages" in loaded[0]
+    assert loaded[1]["response"] == "Hello!"
+    assert loaded[2]["chosen"] == "A"
+
+    # Strict preference loader still requires 'rejected'.
+    with pytest.raises(ValueError, match="chosen.*rejected"):
+        load_preference_jsonl(jsonl_path)
+

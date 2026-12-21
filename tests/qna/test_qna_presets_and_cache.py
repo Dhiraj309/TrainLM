@@ -317,10 +317,14 @@ def test_trainlm_gradient_checkpointing_transformers_v5_and_backward() -> None:
     model = TrainLMForCausalLM(cfg)
     model.train()
 
-    # 1. Transformers 4.x/5.x gradient_checkpointing_enable() via api.py and presets.py.
+    def _is_ckpt_enabled(m: Any) -> bool:
+        val = getattr(m, "is_activation_checkpointing", None)
+        return bool(val) if val is not None else bool(m.is_gradient_checkpointing)
+
+    # 1. Transformers 4.x/5.x activation_checkpointing_enable()/gradient_checkpointing_enable() via api.py and presets.py.
     _enable_model_gradient_checkpointing(model)
     assert model.config.use_cache is False
-    assert model.is_gradient_checkpointing is True
+    assert _is_ckpt_enabled(model) is True
 
     input_ids = torch.randint(0, 256, (2, 16))
     out = model(input_ids=input_ids, labels=input_ids)
@@ -354,7 +358,7 @@ def test_trainlm_gradient_checkpointing_transformers_v5_and_backward() -> None:
     model2 = TrainLMForCausalLM(cfg)
     model2, _, _ = prepare_qna_model_for_device(model2, device="cpu", dtype="fp32", gradient_checkpointing=True)
     assert model2.config.use_cache is False
-    assert model2.is_gradient_checkpointing is True
+    assert _is_ckpt_enabled(model2) is True
     model2.train()
     model2(input_ids=input_ids, labels=input_ids).loss.backward()
     assert model2.model.layers[0].self_attn.q_proj.weight.grad is not None
@@ -363,6 +367,46 @@ def test_trainlm_gradient_checkpointing_transformers_v5_and_backward() -> None:
     model2._set_gradient_checkpointing(model2.model, False)
     assert model2.model.gradient_checkpointing is False
     _ = functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=False)
+
+    # 5. Prefer activation_checkpointing_enable over deprecated gradient_checkpointing_enable (zero FutureWarning).
+    import warnings
+
+    from trainlm.pretraining import _enable_scratch_gradient_checkpointing
+
+    class _V5CheckpointingStub(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = type("_Cfg", (), {"use_cache": True})()
+            self.enabled_via: str | None = None
+            self.received_kwargs: dict[str, Any] | None = None
+
+        @property
+        def is_activation_checkpointing(self) -> bool:
+            return self.enabled_via is not None
+
+        def activation_checkpointing_enable(self, activation_checkpointing_kwargs=None) -> None:
+            self.enabled_via = "activation_checkpointing_enable"
+            self.received_kwargs = activation_checkpointing_kwargs
+
+        def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None) -> None:
+            warnings.warn("gradient_checkpointing_enable is deprecated", FutureWarning, stacklevel=2)
+            self.enabled_via = "gradient_checkpointing_enable"
+            self.received_kwargs = gradient_checkpointing_kwargs
+
+    for helper in (
+        _enable_model_gradient_checkpointing,
+        _enable_scratch_gradient_checkpointing,
+        lambda m: prepare_qna_model_for_device(m, device="cpu", dtype="fp32", gradient_checkpointing=True),
+    ):
+        stub = _V5CheckpointingStub()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            helper(stub)
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+        assert stub.enabled_via == "activation_checkpointing_enable"
+        assert stub.received_kwargs == {"use_reentrant": False}
+        assert stub.is_activation_checkpointing is True
+        assert stub.config.use_cache is False
 
 
 def test_flex_attention_compile_dispatch_and_sm_fallback(monkeypatch) -> None:

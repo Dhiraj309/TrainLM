@@ -2249,7 +2249,9 @@ def _write_scratch_preparation_cache(
 
 def _enable_scratch_gradient_checkpointing(model: Any) -> None:
     """Enable the Hugging Face checkpointing hook and disable KV caching."""
-    enable = getattr(model, "gradient_checkpointing_enable", None)
+    enable = getattr(model, "activation_checkpointing_enable", None)
+    if not callable(enable):
+        enable = getattr(model, "gradient_checkpointing_enable", None)
     if not callable(enable):
         raise ValueError(
             "The selected Hugging Face model does not support gradient checkpointing."
@@ -2266,7 +2268,9 @@ def _enable_scratch_gradient_checkpointing(model: Any) -> None:
             params = inspect.signature(enable).parameters
         except (TypeError, ValueError):
             params = {}
-        if "gradient_checkpointing_kwargs" in params or any(
+        if "activation_checkpointing_kwargs" in params:
+            enable(activation_checkpointing_kwargs={"use_reentrant": False})
+        elif "gradient_checkpointing_kwargs" in params or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
         ):
             enable(gradient_checkpointing_kwargs={"use_reentrant": False})
