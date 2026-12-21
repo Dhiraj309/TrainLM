@@ -183,6 +183,11 @@ class PackedBinaryShardManifest:
             raise ValueError("token_id_min cannot exceed token_id_max.")
         if self.token_id_max >= self.vocab_size:
             raise ValueError("Token bounds must be within vocab_size.")
+        if self.token_dtype == "uint16" and self.token_id_max > 65_535:
+            raise ValueError(
+                f"token_id_max={self.token_id_max} exceeds uint16 maximum (65535); "
+                "use token_dtype='uint32'."
+            )
         _require_integer("file_size_bytes", self.file_size_bytes, minimum=1)
         _require_sha256("sha256", self.sha256)
         if not isinstance(self.documents, DocumentIndex):

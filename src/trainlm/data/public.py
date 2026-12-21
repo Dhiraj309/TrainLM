@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Literal, Mapping
 
 import torch
 from torch.utils.data import IterableDataset, get_worker_info
@@ -20,12 +20,14 @@ from .gcs import is_gcs_uri, stage_gcs_prefix
 from .huggingface import HuggingFacePackedShardSource, HuggingFaceShardSourceConfig
 from .manifest import (
     PackedBinaryShardManifest,
+    TokenDType,
     ValidatedPackedBinaryShard,
     _read_up_to,
     validate_packed_binary_shard,
 )
 from .partition import PartitionedPackedBatchReader, plan_packed_batch_partition
 from .reader import ContiguousPackedBatchReader
+from .writer import select_packed_token_dtype
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +141,7 @@ class PackedBinDataset(IterableDataset):
         shard_range: tuple[int, int] | range | None = None,
         header_bytes: int = 1024,
         vocab_size: int = 32011,
+        token_dtype: Literal["auto", "uint16", "uint32"] = "auto",
         filesystem: Any = None,
         runner: Any = None,
         which: Any = None,
@@ -189,12 +192,13 @@ class PackedBinDataset(IterableDataset):
             for data_file in bin_files:
                 rel_path = data_file.relative_to(local_root).as_posix()
                 shard_id = data_file.stem
-                manifest, validation = _inspect_legacy_uint16_bin(
+                manifest, validation = _inspect_raw_packed_bin(
                     data_file,
                     shard_id=shard_id,
                     data_path=rel_path,
                     header_bytes=header_bytes,
                     vocab_size=vocab_size,
+                    token_dtype=token_dtype,
                 )
                 resolved.append(
                     _ResolvedPackedShard(
@@ -227,6 +231,7 @@ class PackedBinDataset(IterableDataset):
         filename_template: str = "laughlm-v1/laughlm-v1_shard_{index:05d}.bin",
         header_bytes: int = 1024,
         vocab_size: int = 32011,
+        token_dtype: Literal["auto", "uint16", "uint32"] = "auto",
         cache_dir: str | Path | None = None,
         local_files_only: bool = False,
         **partition: Any,
@@ -235,7 +240,7 @@ class PackedBinDataset(IterableDataset):
 
         Passing ``subfolder`` auto-discovers sorted ``*.bin`` files under that
         directory (for example ``stage1`` or ``stage2``) and derives each shard's
-        ``token_count`` from ``file_size // 2``. ``max_shards`` limits downloads
+        ``token_count`` from ``file_size // item_size``. ``max_shards`` limits downloads
         for single-shard ablations, and ``shard_range`` selects an end-exclusive
         slice of discovered or templated shards.
         """
@@ -256,6 +261,7 @@ class PackedBinDataset(IterableDataset):
                 filename_template=filename_template,
                 header_bytes=header_bytes,
                 vocab_size=vocab_size,
+                token_dtype=token_dtype,
                 cache_dir=cache_dir,
                 local_files_only=local_files_only,
             )
@@ -280,6 +286,7 @@ class PackedBinDataset(IterableDataset):
         filename_template: str,
         header_bytes: int,
         vocab_size: int,
+        token_dtype: Literal["auto", "uint16", "uint32"] = "auto",
         cache_dir: str | Path | None,
         local_files_only: bool,
     ) -> tuple[tuple[_ResolvedPackedShard, ...], str]:
@@ -339,12 +346,13 @@ class PackedBinDataset(IterableDataset):
                 local_files_only=local_files_only,
             )
             shard_id = Path(filename).stem
-            manifest, validation = _inspect_legacy_uint16_bin(
+            manifest, validation = _inspect_raw_packed_bin(
                 data_file,
                 shard_id=shard_id,
                 data_path=filename,
                 header_bytes=header_bytes,
                 vocab_size=vocab_size,
+                token_dtype=token_dtype,
             )
             shards.append(_ResolvedPackedShard(
                 shard_id=shard_id,
@@ -669,14 +677,21 @@ def _download_hub_file(**kwargs: Any) -> Path:
     return path
 
 
-def _inspect_legacy_uint16_bin(
+def _inspect_raw_packed_bin(
     path: Path,
     *,
     shard_id: str,
     data_path: str,
     header_bytes: int,
     vocab_size: int,
+    token_dtype: Literal["auto", "uint16", "uint32"] = "auto",
 ) -> tuple[PackedBinaryShardManifest, ValidatedPackedBinaryShard]:
+    """Inspect and validate a raw headered/headerless ``uint16`` or ``uint32`` ``.bin`` shard.
+
+    Automatically selects ``uint32`` whenever ``vocab_size > 65_536`` under
+    ``token_dtype="auto"`` and raises ``ValueError`` if ``token_dtype="uint16"`` is
+    requested with ``vocab_size > 65_536`` or any token ID ``> 65_535``.
+    """
     if (
         isinstance(header_bytes, bool)
         or not isinstance(header_bytes, int)
@@ -689,10 +704,19 @@ def _inspect_legacy_uint16_bin(
         or vocab_size < 1
     ):
         raise ValueError("vocab_size must be a positive integer.")
+
+    resolved_dtype: TokenDType = select_packed_token_dtype(
+        vocab_size, token_dtype=token_dtype
+    )
+    item_size = 2 if resolved_dtype == "uint16" else 4
+    array_code = "H" if resolved_dtype == "uint16" else "I"
+
     file_size = path.stat().st_size
     payload_bytes = file_size - header_bytes
-    if payload_bytes <= 0 or payload_bytes % 2:
-        raise ValueError("Packed uint16 shard has invalid header/payload geometry.")
+    if payload_bytes <= 0 or payload_bytes % item_size:
+        raise ValueError(
+            f"Packed {resolved_dtype} shard has invalid header/payload geometry."
+        )
     digest = hashlib.sha256()
     minimum: int | None = None
     maximum: int | None = None
@@ -710,22 +734,28 @@ def _inspect_legacy_uint16_bin(
         while read_n := _read_up_to(handle, mv, chunk_cap):
             chunk_mv = mv[:read_n]
             digest.update(chunk_mv)
-            if read_n % 2:
-                raise ValueError("Packed uint16 shard ends with an incomplete token.")
+            if read_n % item_size:
+                raise ValueError(
+                    f"Packed {resolved_dtype} shard ends with an incomplete token."
+                )
             if sys.byteorder == "little":
+                buf_view: memoryview = chunk_mv
+            else:
+                swapped = array(array_code)
+                swapped.frombytes(chunk_mv)
+                swapped.byteswap()
+                buf_view = memoryview(swapped)
+            if resolved_dtype == "uint16":
                 tokens = (
-                    torch.frombuffer(chunk_mv, dtype=torch.int16)
+                    torch.frombuffer(buf_view, dtype=torch.int16)
                     .to(dtype=torch.int32)
                     .bitwise_and_(0xFFFF)
                 )
             else:
-                swapped = array("H")
-                swapped.frombytes(chunk_mv)
-                swapped.byteswap()
                 tokens = (
-                    torch.frombuffer(memoryview(swapped), dtype=torch.int16)
-                    .to(dtype=torch.int32)
-                    .bitwise_and_(0xFFFF)
+                    torch.frombuffer(buf_view, dtype=torch.int32)
+                    .to(dtype=torch.int64)
+                    .bitwise_and_(0xFFFFFFFF)
                 )
             chunk_minimum = int(tokens.min().item())
             chunk_maximum = int(tokens.max().item())
@@ -741,17 +771,24 @@ def _inspect_legacy_uint16_bin(
         raise ValueError(
             f"Packed token {maximum} is outside configured vocab_size={vocab_size}."
         )
-    token_count = payload_bytes // 2
+    if resolved_dtype == "uint16" and maximum > 65_535:
+        raise ValueError(
+            f"Packed token {maximum} overflows uint16 maximum (65535); use token_dtype='uint32'."
+        )
+    token_count = payload_bytes // item_size
     checksum = digest.hexdigest()
+    compatibility_profile = (
+        "legacy_1024_uint16"
+        if (resolved_dtype == "uint16" and header_bytes == 1024)
+        else "explicit_v1"
+    )
     manifest = PackedBinaryShardManifest(
         schema_version=1,
         shard_id=shard_id,
         data_path=data_path,
-        compatibility_profile=(
-            "legacy_1024_uint16" if header_bytes == 1024 else "explicit_v1"
-        ),
+        compatibility_profile=compatibility_profile,
         header_bytes=header_bytes,
-        token_dtype="uint16",
+        token_dtype=resolved_dtype,
         byte_order="little",
         token_count=token_count,
         token_id_min=minimum,
@@ -766,4 +803,22 @@ def _inspect_legacy_uint16_bin(
         token_id_max=maximum,
         sha256=checksum,
         document_count=None,
+    )
+
+
+def _inspect_legacy_uint16_bin(
+    path: Path,
+    *,
+    shard_id: str,
+    data_path: str,
+    header_bytes: int,
+    vocab_size: int,
+) -> tuple[PackedBinaryShardManifest, ValidatedPackedBinaryShard]:
+    return _inspect_raw_packed_bin(
+        path,
+        shard_id=shard_id,
+        data_path=data_path,
+        header_bytes=header_bytes,
+        vocab_size=vocab_size,
+        token_dtype="uint16",
     )

@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Literal
 
 from .manifest import (
     DocumentIndex,
@@ -20,7 +20,54 @@ from .manifest import (
 )
 
 _SHARD_ID = re.compile(r"[A-Za-z0-9._-]{1,96}\Z")
+_UINT16_MAX = 65_535
+_UINT16_LIMIT = 65_536
 _UINT32_LIMIT = 1 << 32
+
+
+def select_packed_token_dtype(
+    vocab_size: int,
+    *,
+    max_token_id: int | None = None,
+    token_dtype: Literal["auto", "uint16", "uint32"] = "auto",
+) -> Literal["uint16", "uint32"]:
+    """Select safe packed-shard token dtype (``'uint16'`` or ``'uint32'``).
+
+    - ``token_dtype='auto'`` selects ``'uint32'`` whenever ``vocab_size > 65_536``
+      or ``max_token_id > 65_535``, and ``'uint16'`` otherwise.
+    - ``token_dtype='uint16'`` raises ``ValueError`` if ``vocab_size > 65_536``
+      or ``max_token_id > 65_535``.
+    - ``token_dtype='uint32'`` validates bounds within ``uint32`` and returns ``'uint32'``.
+    """
+    if (
+        isinstance(vocab_size, bool)
+        or not isinstance(vocab_size, int)
+        or not 1 <= vocab_size <= _UINT32_LIMIT
+    ):
+        raise ValueError("vocab_size must be an integer in [1, 2**32].")
+    if max_token_id is not None:
+        if isinstance(max_token_id, bool) or not isinstance(max_token_id, int) or max_token_id < 0:
+            raise ValueError("max_token_id must be a non-negative integer when provided.")
+        if max_token_id >= _UINT32_LIMIT:
+            raise ValueError(f"max_token_id={max_token_id} exceeds uint32 maximum ({_UINT32_LIMIT - 1}).")
+    if token_dtype not in ("auto", "uint16", "uint32"):
+        raise ValueError(
+            f"Unsupported token_dtype={token_dtype!r}; expected 'auto', 'uint16', or 'uint32'."
+        )
+
+    exceeds_uint16 = vocab_size > _UINT16_LIMIT or (
+        max_token_id is not None and max_token_id > _UINT16_MAX
+    )
+    if token_dtype == "uint16":
+        if exceeds_uint16:
+            raise ValueError(
+                f"Cannot pack tokens into uint16: vocab_size={vocab_size}, "
+                f"max_token_id={max_token_id} exceeds uint16 limit (65535); use token_dtype='uint32' or 'auto'."
+            )
+        return "uint16"
+    if token_dtype == "uint32":
+        return "uint32"
+    return "uint32" if exceeds_uint16 else "uint16"
 
 
 def _write_little_endian(
@@ -46,11 +93,12 @@ def write_packed_binary_shard(
     *,
     shard_id: str,
     vocab_size: int,
+    token_dtype: Literal["uint32", "uint16", "auto"] = "uint32",
     flush_tokens: int = 65_536,
     target_id_documents: Iterable[Iterable[int]] | None = None,
     loss_mask_documents: Iterable[Iterable[int]] | None = None,
 ) -> Path:
-    """Write documents as one little-endian uint32 shard plus a manifest.
+    """Write documents as one little-endian uint32 or uint16 shard plus a manifest.
 
     The source can be a generator, so token IDs are validated and written in
     bounded chunks. An explicit uint64 document-offset file preserves document
@@ -63,20 +111,17 @@ def write_packed_binary_shard(
     """
     if not isinstance(shard_id, str) or not _SHARD_ID.fullmatch(shard_id):
         raise ValueError("shard_id must contain only letters, digits, '.', '_' or '-'.")
-    if (
-        isinstance(vocab_size, bool)
-        or not isinstance(vocab_size, int)
-        or not 1 <= vocab_size <= _UINT32_LIMIT
-    ):
-        raise ValueError("vocab_size must be an integer in [1, 2**32].")
+    resolved_dtype = select_packed_token_dtype(vocab_size, token_dtype=token_dtype)
+    token_typecode = "H" if resolved_dtype == "uint16" else "I"
+    token_itemsize = 2 if resolved_dtype == "uint16" else 4
     if (
         isinstance(flush_tokens, bool)
         or not isinstance(flush_tokens, int)
         or flush_tokens < 1
     ):
         raise ValueError("flush_tokens must be a positive integer.")
-    if array("I").itemsize != 4 or array("Q").itemsize != 8:
-        raise RuntimeError("This platform does not provide 32-bit/64-bit array types.")
+    if array("H").itemsize != 2 or array("I").itemsize != 4 or array("Q").itemsize != 8:
+        raise RuntimeError("This platform does not provide 16-bit/32-bit/64-bit array types.")
     if target_id_documents is not None and array("q").itemsize != 8:
         raise RuntimeError("This platform does not provide 64-bit signed array types.")
     if loss_mask_documents is not None and array("B").itemsize != 1:
@@ -182,6 +227,11 @@ def write_packed_binary_shard(
                         raise ValueError(
                             f"Token id {token} is outside [0, {vocab_size})."
                         )
+                    if resolved_dtype == "uint16" and token > _UINT16_MAX:
+                        raise ValueError(
+                            f"Token id {token} overflows uint16 maximum ({_UINT16_MAX}); "
+                            "use token_dtype='uint32'."
+                        )
                     token_buffer.append(token)
                     token_count += 1
                     document_tokens += 1
@@ -189,7 +239,7 @@ def write_packed_binary_shard(
                     token_max = token if token_max is None else max(token_max, token)
                     if len(token_buffer) >= flush_tokens:
                         _write_little_endian(
-                            data_stream, token_buffer, typecode="I",
+                            data_stream, token_buffer, typecode=token_typecode,
                             digest=token_digest,
                         )
                         token_buffer.clear()
@@ -275,7 +325,7 @@ def write_packed_binary_shard(
                     )
 
             _write_little_endian(
-                data_stream, token_buffer, typecode="I", digest=token_digest
+                data_stream, token_buffer, typecode=token_typecode, digest=token_digest
             )
             _write_little_endian(
                 offsets_stream, offset_buffer, typecode="Q",
@@ -337,13 +387,13 @@ def write_packed_binary_shard(
             data_path=data_path.name,
             compatibility_profile="explicit_v1",
             header_bytes=0,
-            token_dtype="uint32",
+            token_dtype=resolved_dtype,
             byte_order="little",
             token_count=token_count,
             token_id_min=token_min,
             token_id_max=token_max,
             vocab_size=vocab_size,
-            file_size_bytes=token_count * 4,
+            file_size_bytes=token_count * token_itemsize,
             sha256=token_digest.hexdigest(),
             documents=DocumentIndex(
                 storage="uint64_offsets",
@@ -377,4 +427,4 @@ def write_packed_binary_shard(
             path.unlink(missing_ok=True)
 
 
-__all__ = ["write_packed_binary_shard"]
+__all__ = ["select_packed_token_dtype", "write_packed_binary_shard"]

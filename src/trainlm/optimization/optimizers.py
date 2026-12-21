@@ -682,31 +682,70 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                 p_local = _to_local_tensor(param)
                 if _is_dtensor(param):
                     mesh = param.device_mesh
-                    mesh_pg = mesh.get_group()
-                    dp_rank = int(dist.get_rank(mesh_pg))
-                    dp_world = int(dist.get_world_size(mesh_pg))
-                    owner_rank = param_idx % dp_world
-                    if dp_rank == owner_rank:
-                        orth_full = newton_schulz_5(
-                            full_update,
-                            steps=ns_steps,
-                            coefficients=ns_coeffs,
-                            compute_dtype=ns_dtype,
-                        ).to(dtype=param.dtype)
-                    else:
-                        orth_full = torch.empty(
-                            param.shape, dtype=param.dtype, device=p_local.device
+                    mesh_ndim = int(getattr(mesh, "ndim", 1))
+                    if mesh_ndim <= 1:
+                        mesh_pg = mesh.get_group()
+                        dp_rank = int(dist.get_rank(mesh_pg))
+                        dp_world = int(dist.get_world_size(mesh_pg))
+                        owner_rank = param_idx % dp_world
+                        if dp_rank == owner_rank:
+                            orth_full = newton_schulz_5(
+                                full_update,
+                                steps=ns_steps,
+                                coefficients=ns_coeffs,
+                                compute_dtype=ns_dtype,
+                            ).to(dtype=param.dtype)
+                        else:
+                            orth_full = torch.empty(
+                                param.shape, dtype=param.dtype, device=p_local.device
+                            )
+                        owner_global = (
+                            int(dist.get_global_rank(mesh_pg, owner_rank))
+                            if callable(getattr(dist, "get_global_rank", None))
+                            else owner_rank
                         )
-                    owner_global = (
-                        int(dist.get_global_rank(mesh_pg, owner_rank))
-                        if callable(getattr(dist, "get_global_rank", None))
-                        else owner_rank
-                    )
-                    dist.broadcast(orth_full, src=owner_global, group=mesh_pg)
+                        dist.broadcast(orth_full, src=owner_global, group=mesh_pg)
+                        placements_rep = [rep_cls()]
+                    else:
+                        pgs = [mesh.get_group(dim) for dim in range(mesh_ndim)]
+                        coords = [int(dist.get_rank(pg)) for pg in pgs]
+                        sizes = [int(dist.get_world_size(pg)) for pg in pgs]
+                        total_ranks = max(1, math.prod(sizes))
+                        owner_linear = param_idx % total_ranks
+                        owner_coords = [0] * mesh_ndim
+                        rem = owner_linear
+                        for dim in range(mesh_ndim - 1, -1, -1):
+                            owner_coords[dim] = rem % sizes[dim]
+                            rem //= sizes[dim]
+
+                        if coords == owner_coords:
+                            orth_full = newton_schulz_5(
+                                full_update,
+                                steps=ns_steps,
+                                coefficients=ns_coeffs,
+                                compute_dtype=ns_dtype,
+                            ).to(dtype=param.dtype)
+                        else:
+                            orth_full = torch.empty(
+                                param.shape, dtype=param.dtype, device=p_local.device
+                            )
+
+                        for dim in range(mesh_ndim):
+                            if sizes[dim] > 1 and coords[dim + 1 :] == owner_coords[dim + 1 :]:
+                                pg_d = pgs[dim]
+                                owner_d = owner_coords[dim]
+                                owner_global_d = (
+                                    int(dist.get_global_rank(pg_d, owner_d))
+                                    if callable(getattr(dist, "get_global_rank", None))
+                                    else owner_d
+                                )
+                                dist.broadcast(orth_full, src=owner_global_d, group=pg_d)
+                        placements_rep = [rep_cls()] * mesh_ndim
+
                     orth_dt = dt_cls.from_local(
                         orth_full,
                         mesh,
-                        [rep_cls()],
+                        placements_rep,
                         shape=param.shape,
                         stride=param.stride(),
                     ).redistribute(mesh, param.placements)
