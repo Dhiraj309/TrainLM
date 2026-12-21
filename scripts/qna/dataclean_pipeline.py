@@ -103,9 +103,22 @@ def verify_math_answer(text: str, expected_answer: str) -> bool:
     return bool(nums) and nums[-1] == str(expected_answer).strip()
 
 
-def has_clean_stop_turn(trace: str) -> bool:
+DEFAULT_STOP_TOKENS: tuple[str, ...] = (
+    "</s>",
+    "<|end|>",
+    "<|endoftext|>",
+    "<|im_end|>",
+)
+
+
+def has_clean_stop_turn(
+    trace: str,
+    *,
+    extra_stop_tokens: Iterable[str] = (),
+) -> bool:
     stripped = trace.rstrip()
-    return stripped.endswith("</s>") or stripped.endswith("<|end|>")
+    stops = (*DEFAULT_STOP_TOKENS, *(str(tok) for tok in extra_stop_tokens if str(tok)))
+    return any(stripped.endswith(tok) for tok in stops)
 
 
 def apply_fim_transform(code: str, rng: random.Random) -> str:
@@ -126,6 +139,8 @@ def filter_record(
     decontam_index: set[tuple[str, ...]] | None = None,
     fim_prob: float = 0.20,
     rng: random.Random | None = None,
+    chat_format: str = "trainlm",
+    extra_stop_tokens: Iterable[str] = (),
 ) -> dict[str, Any] | None:
     """Validate and clean one raw or teacher-generated record; return None if rejected."""
     text = str(record.get("text", "")).strip()
@@ -147,7 +162,13 @@ def filter_record(
             test_code = record.get("test")
             if test_code and not verify_python_unit_tests(code_body, str(test_code)):
                 return None
-        if domain == "core_code" and fim_prob > 0 and rng is not None and rng.random() < fim_prob:
+        if (
+            domain == "core_code"
+            and chat_format != "olmoe_native"
+            and fim_prob > 0
+            and rng is not None
+            and rng.random() < fim_prob
+        ):
             text = apply_fim_transform(text, rng)
 
     elif domain == "math_reasoning":
@@ -156,7 +177,9 @@ def filter_record(
             return None
 
     elif domain == "tech_docs_and_tools":
-        if record.get("is_tool_trace") and not has_clean_stop_turn(text):
+        if record.get("is_tool_trace") and not has_clean_stop_turn(
+            text, extra_stop_tokens=extra_stop_tokens
+        ):
             return None
         edu_score = record.get("edu_score")
         if edu_score is not None and float(edu_score) < 4.0:
@@ -175,17 +198,35 @@ def build_weighted_poc_corpus(
     max_records: int = 1000,
     decontam_texts: Iterable[str] = (),
     seed: int = 42,
+    chat_format: str = "trainlm",
+    extra_stop_tokens: Iterable[str] = (),
 ) -> list[dict[str, Any]]:
     """Filter, decontaminate, and sample records according to the 40/25/20/15 domain mix."""
+    if chat_format == "olmoe_native":
+        import warnings
+
+        warnings.warn(
+            "Skipping Qwen-style <|fim_prefix|>/<|fim_suffix|>/<|fim_middle|> FIM transform "
+            "under chat_format='olmoe_native' because OLMoE tokenizers do not define FIM sentinel tokens.",
+            UserWarning,
+            stacklevel=2,
+        )
     rng = random.Random(seed)
     index = build_13gram_index(decontam_texts)
+    extra_stops = tuple(extra_stop_tokens)
     cleaned: dict[str, list[dict[str, Any]]] = {}
     for domain, rows in sources_by_domain.items():
         kept: list[dict[str, Any]] = []
         for row in rows:
             item = dict(row)
             item.setdefault("domain", domain)
-            res = filter_record(item, decontam_index=index, rng=rng)
+            res = filter_record(
+                item,
+                decontam_index=index,
+                rng=rng,
+                chat_format=chat_format,
+                extra_stop_tokens=extra_stops,
+            )
             if res is not None:
                 kept.append(res)
         cleaned[domain] = kept
@@ -211,6 +252,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-jsonl", required=True, help="Cleaned output JSONL.")
     parser.add_argument("--max-records", type=int, default=100_000)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--chat-format",
+        default="trainlm",
+        choices=("trainlm", "olmoe_native", "qwen3_coder_xml"),
+        help="Target chat/FIM format (default: trainlm; olmoe_native skips Qwen FIM sentinels).",
+    )
+    parser.add_argument(
+        "--extra-stop-tokens",
+        nargs="*",
+        default=[],
+        help="Additional trailing stop tokens accepted for tool traces alongside </s>, <|end|>, <|endoftext|>, <|im_end|>.",
+    )
     return parser.parse_args(argv)
 
 
@@ -235,6 +288,8 @@ def main(argv: list[str] | None = None) -> int:
         max_records=args.max_records,
         decontam_texts=bench_texts,
         seed=args.seed,
+        chat_format=args.chat_format,
+        extra_stop_tokens=args.extra_stop_tokens,
     )
     out_path = Path(args.output_jsonl).expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)

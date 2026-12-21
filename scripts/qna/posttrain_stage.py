@@ -174,6 +174,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--compile-decode", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument(
+        "--chat-format",
+        default=None,
+        choices=("trainlm", "olmoe_native", "qwen3_coder_xml"),
+        help="Chat/tool prompt and masking format (default: trainlm; use olmoe_native or qwen3_coder_xml for unmodified HF tokenizers).",
+    )
     parser.add_argument("--no-ref-cpu-offload", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args(argv)
@@ -183,6 +189,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     cfg = load_stage4_yaml(args.config)
     mode = str(args.mode or cfg.get("mode", "simpo"))
+    chat_format = str(args.chat_format or cfg.get("chat_format", "trainlm"))
     resolved_dtype = "bf16" if args.bf16 is True else ("fp32" if args.bf16 is False else args.dtype)
     grad_ckpt = bool(
         args.gradient_checkpointing
@@ -334,6 +341,7 @@ def main(argv: list[str] | None = None) -> int:
                     jsd_alpha=float(args.jsd_alpha),
                     opd_mode=args.opd_mode,
                     iw_alpha=float(args.iw_alpha),
+                    chat_format=chat_format,  # type: ignore[arg-type]
                 )
                 trainer = OnPolicyDistillationTrainer(model, teacher, tok, config=opd_cfg, ref_model=ref_m)
                 summary = trainer.train(items)
@@ -356,6 +364,7 @@ def main(argv: list[str] | None = None) -> int:
                     jsd_alpha=float(args.jsd_alpha),
                     kl_chunk_size=int(args.kl_chunk_size),
                     empty_success_fallback=args.empty_success_fallback,
+                    chat_format=chat_format,  # type: ignore[arg-type]
                 )
                 trainer = NativeSDPOTrainer(model, tok, config=sdpo_cfg)
                 summary = trainer.train(items)
@@ -395,6 +404,7 @@ def main(argv: list[str] | None = None) -> int:
                     is_clip_min=float(args.is_clip_min),
                     is_clip_max=float(args.is_clip_max),
                     off_policy_mask_threshold=args.off_policy_mask_threshold,
+                    chat_format=chat_format,  # type: ignore[arg-type]
                 )
                 trainer = ToolGRPOTrainer(model, tok, config=grpo_cfg)
                 summary = trainer.train(items)
@@ -408,6 +418,7 @@ def main(argv: list[str] | None = None) -> int:
                     device=args.device,
                     dtype=resolved_dtype,
                     gradient_checkpointing=grad_ckpt,
+                    chat_format=chat_format,  # type: ignore[arg-type]
                 )
                 trainer = SFTStageTrainer(model, tok, config=sft_cfg)
                 summary = trainer.train(build_builtin_preference_pairs())
@@ -424,6 +435,7 @@ def main(argv: list[str] | None = None) -> int:
                     device=args.device,
                     dtype=resolved_dtype,
                     gradient_checkpointing=grad_ckpt,
+                    chat_format=chat_format,  # type: ignore[arg-type]
                 )
                 trainer = QADTrainer(model, tok, config=qad_cfg)
                 summary = trainer.train(build_builtin_preference_pairs())
@@ -453,6 +465,7 @@ def main(argv: list[str] | None = None) -> int:
                     device=args.device,
                     dtype=resolved_dtype,
                     gradient_checkpointing=grad_ckpt,
+                    chat_format=chat_format,  # type: ignore[arg-type]
                 )
                 trainer = PreferenceStageTrainer(model, tok, config=pref_cfg, ref_model=ref_model)
                 summary = trainer.train(build_builtin_preference_pairs())
@@ -505,6 +518,7 @@ def main(argv: list[str] | None = None) -> int:
             jsd_alpha=float(args.jsd_alpha),
             opd_mode=args.opd_mode,
             iw_alpha=float(args.iw_alpha),
+            chat_format=chat_format,  # type: ignore[arg-type]
         )
         trainer = OnPolicyDistillationTrainer(model, teacher_model, tokenizer, config=opd_cfg, ref_model=ref_model)
         summary = trainer.train(items)
@@ -531,6 +545,7 @@ def main(argv: list[str] | None = None) -> int:
             overlong_penalty=float(
                 args.overlong_penalty if args.overlong_penalty is not None else cfg.get("overlong_penalty", 0.25)
             ),
+            chat_format=chat_format,  # type: ignore[arg-type]
         )
         trainer = NativeSDPOTrainer(model, tokenizer, config=sdpo_cfg)
         summary = trainer.train(items)
@@ -572,6 +587,7 @@ def main(argv: list[str] | None = None) -> int:
             is_clip_min=float(args.is_clip_min),
             is_clip_max=float(args.is_clip_max),
             off_policy_mask_threshold=args.off_policy_mask_threshold,
+            chat_format=chat_format,  # type: ignore[arg-type]
         )
         trainer = ToolGRPOTrainer(model, tokenizer, config=grpo_cfg)
         summary = trainer.train(items)
@@ -615,6 +631,7 @@ def main(argv: list[str] | None = None) -> int:
                 device=args.device,
                 dtype=resolved_dtype,
                 gradient_checkpointing=grad_ckpt,
+                chat_format=chat_format,  # type: ignore[arg-type]
             )
             trainer = SFTStageTrainer(model, tokenizer, config=sft_cfg)
             summary = trainer.train(items_for_distill)
@@ -640,6 +657,7 @@ def main(argv: list[str] | None = None) -> int:
                 device=args.device,
                 dtype=resolved_dtype,
                 gradient_checkpointing=grad_ckpt,
+                chat_format=chat_format,  # type: ignore[arg-type]
             )
             trainer = QADTrainer(model, tokenizer, config=qad_cfg, teacher_model=teacher_model)
             summary = trainer.train(items_for_distill)
@@ -706,6 +724,7 @@ def main(argv: list[str] | None = None) -> int:
             device=args.device,
             dtype=resolved_dtype,
             gradient_checkpointing=grad_ckpt,
+            chat_format=chat_format,  # type: ignore[arg-type]
         )
         trainer = PreferenceStageTrainer(model, tokenizer, config=pref_cfg, ref_model=ref_model)
         summary = trainer.train(pairs)

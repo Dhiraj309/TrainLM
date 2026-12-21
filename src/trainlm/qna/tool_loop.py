@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 import re
-from typing import Any
+from typing import Any, Literal
 
 from .tokenizer import (
     ASSISTANT_TOKEN,
@@ -24,6 +25,35 @@ from .tools import (
     execute_python_sandbox,
     execute_search_tool,
 )
+
+ChatFormat = Literal["trainlm", "olmoe_native", "qwen3_coder_xml"]
+_VALID_CHAT_FORMATS: tuple[str, ...] = ("trainlm", "olmoe_native", "qwen3_coder_xml")
+_OLMOE_EOS_TOKEN = "<|endoftext|>"
+_QWEN_IM_START = "<|im_start|>"
+_QWEN_IM_END = "<|im_end|>"
+_XML_TOOL_CALL_OPEN = "<tool_call>"
+_XML_TOOL_CALL_CLOSE = "</tool_call>"
+_XML_TOOL_RESP_OPEN = "<tool_response>"
+_XML_TOOL_RESP_CLOSE = "</tool_response>"
+_OLMOE_TOOL_OUT_OPEN = "<tool_output>"
+_OLMOE_TOOL_OUT_CLOSE = "</tool_output>"
+
+_XML_FUNC_RE = re.compile(
+    r"<function\s*=\s*([A-Za-z0-9_.-]+)\s*>(.*?)(?:</function>|$)",
+    re.DOTALL,
+)
+_XML_PARAM_RE = re.compile(
+    r"<parameter\s*=\s*([A-Za-z0-9_.-]+)\s*>(.*?)</parameter>",
+    re.DOTALL,
+)
+
+
+def _validate_chat_format(chat_format: str) -> ChatFormat:
+    if chat_format not in _VALID_CHAT_FORMATS:
+        raise ValueError(
+            f"Unsupported chat_format={chat_format!r}; expected one of {_VALID_CHAT_FORMATS}."
+        )
+    return chat_format  # type: ignore[return-value]
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,17 +93,73 @@ def _token_id_or_none(tokenizer: Any, token: str) -> int | None:
     return None
 
 
-def format_qna_prompt(prompt: str) -> str:
-    """Wrap a user question in reserved Q&A turn delimiters."""
-    return f"{USER_TOKEN}{prompt}{END_TOKEN}{ASSISTANT_TOKEN}"
+def format_qna_prompt(
+    prompt: str,
+    *,
+    chat_format: ChatFormat = "trainlm",
+    tokenizer: Any | None = None,
+) -> str:
+    """Wrap a user question in the selected chat format's turn delimiters."""
+    fmt = _validate_chat_format(chat_format)
+    if fmt == "trainlm":
+        return f"{USER_TOKEN}{prompt}{END_TOKEN}{ASSISTANT_TOKEN}"
+    if fmt == "olmoe_native":
+        return f"{_OLMOE_EOS_TOKEN}{USER_TOKEN}\n{prompt}\n{ASSISTANT_TOKEN}\n"
+    # qwen3_coder_xml
+    if (
+        tokenizer is not None
+        and callable(getattr(tokenizer, "apply_chat_template", None))
+        and getattr(tokenizer, "chat_template", None)
+    ):
+        try:
+            rendered = tokenizer.apply_chat_template(
+                [{"role": "user", "content": prompt}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            if isinstance(rendered, str) and rendered:
+                return rendered
+        except Exception:
+            pass
+    return f"{_QWEN_IM_START}user\n{prompt}{_QWEN_IM_END}\n{_QWEN_IM_START}assistant\n"
 
 
-def extract_final_answer(raw_assistant_text: str) -> str:
+def extract_final_answer(
+    raw_assistant_text: str,
+    *,
+    chat_format: ChatFormat = "trainlm",
+) -> str:
     """Extract the final grounded answer text after the last tool output block."""
+    fmt = _validate_chat_format(chat_format)
     text = raw_assistant_text
-    if TOOL_OUT_CLOSE_TOKEN in text:
+    if fmt == "trainlm":
+        if TOOL_OUT_CLOSE_TOKEN in text:
+            text = text.rsplit(TOOL_OUT_CLOSE_TOKEN, 1)[-1]
+        for marker in (END_TOKEN, EOS_TOKEN):
+            if marker in text:
+                text = text.split(marker, 1)[0]
+        return text.strip()
+
+    if fmt == "olmoe_native":
+        for close_tag in (_OLMOE_TOOL_OUT_CLOSE, TOOL_OUT_CLOSE_TOKEN):
+            if close_tag in text:
+                text = text.rsplit(close_tag, 1)[-1]
+        for marker in (_OLMOE_EOS_TOKEN, END_TOKEN, EOS_TOKEN):
+            if marker in text:
+                text = text.split(marker, 1)[0]
+        return text.strip()
+
+    # qwen3_coder_xml
+    if _XML_TOOL_RESP_CLOSE in text:
+        text = text.rsplit(_XML_TOOL_RESP_CLOSE, 1)[-1]
+        asst_hdr = f"{_QWEN_IM_START}assistant\n"
+        if asst_hdr in text:
+            text = text.rsplit(asst_hdr, 1)[-1]
+        elif f"{_QWEN_IM_START}assistant" in text:
+            text = text.rsplit(f"{_QWEN_IM_START}assistant", 1)[-1]
+    elif TOOL_OUT_CLOSE_TOKEN in text:
         text = text.rsplit(TOOL_OUT_CLOSE_TOKEN, 1)[-1]
-    for marker in (END_TOKEN, EOS_TOKEN):
+    for marker in (_QWEN_IM_END, _OLMOE_EOS_TOKEN, END_TOKEN, EOS_TOKEN):
         if marker in text:
             text = text.split(marker, 1)[0]
     return text.strip()
@@ -87,6 +173,54 @@ def _extract_latest_tag_payload(text: str, open_tag: str, close_tag: str) -> str
     if open_idx == -1:
         return None
     return text[open_idx + len(open_tag) : close_idx].strip()
+
+
+def _parse_xml_tool_call(payload: str) -> tuple[str | None, str]:
+    """Parse a Qwen3-Coder XML (or JSON fallback) ``<tool_call>`` payload into ``(tool, arg)``."""
+    stripped = payload.strip()
+    if not stripped:
+        return None, ""
+
+    def _map_tool_name(name: str) -> str | None:
+        low = name.strip().lower()
+        if any(tok in low for tok in ("python", "code", "exec", "repl", "calc")):
+            return "python"
+        if any(tok in low for tok in ("search", "web", "lookup", "browse")):
+            return "search"
+        return None
+
+    m_func = _XML_FUNC_RE.search(stripped)
+    if m_func is not None:
+        tool = _map_tool_name(m_func.group(1))
+        body = m_func.group(2)
+        params = _XML_PARAM_RE.findall(body)
+        if params:
+            # Prefer code/query/command/input parameter, otherwise first parameter value.
+            by_name = {k.strip().lower(): v.strip() for k, v in params}
+            for pref in ("code", "query", "script", "command", "input", "q"):
+                if pref in by_name:
+                    return tool, by_name[pref]
+            return tool, params[0][1].strip()
+        return tool, body.strip()
+
+    # JSON-style tool_call fallback: {"name": "python", "arguments": {"code": "..."}}
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, dict):
+                tool = _map_tool_name(str(obj.get("name", "")))
+                args = obj.get("arguments", obj.get("parameters", ""))
+                if isinstance(args, dict):
+                    for pref in ("code", "query", "script", "command", "input", "q"):
+                        if pref in args:
+                            return tool, str(args[pref]).strip()
+                    if args:
+                        return tool, str(next(iter(args.values()))).strip()
+                return tool, str(args).strip()
+        except Exception:
+            pass
+
+    return None, stripped
 
 
 def _select_next_token(logits: Any, *, temperature: float = 0.0) -> int:
@@ -119,7 +253,7 @@ def _maybe_compile_decode_model(model: Any) -> Any:
 
 
 class ToolLoopRunner:
-    """Incremental KV-cached decode loop with stop-token ``<|search|>`` and ``<|python|>`` execution."""
+    """Incremental KV-cached decode loop with stop-token tool execution across chat formats."""
 
     def __init__(
         self,
@@ -135,6 +269,7 @@ class ToolLoopRunner:
         search_timeout_s: float = 5.0,
         search_max_results: int = 3,
         compile_decode: bool = False,
+        chat_format: ChatFormat = "trainlm",
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -147,6 +282,7 @@ class ToolLoopRunner:
         self.search_timeout_s = float(search_timeout_s)
         self.search_max_results = int(search_max_results)
         self.compile_decode = bool(compile_decode)
+        self.chat_format: ChatFormat = _validate_chat_format(chat_format)
         self._decode_model = (
             _maybe_compile_decode_model(model) if self.compile_decode else model
         )
@@ -170,6 +306,18 @@ class ToolLoopRunner:
             pass
         return torch.float32
 
+    def _format_tool_injection(self, output: str) -> str:
+        if self.chat_format == "trainlm":
+            return f"{TOOL_OUT_OPEN_TOKEN}{output}{TOOL_OUT_CLOSE_TOKEN}"
+        if self.chat_format == "olmoe_native":
+            return f"\n{_OLMOE_TOOL_OUT_OPEN}\n{output}\n{_OLMOE_TOOL_OUT_CLOSE}\n"
+        # qwen3_coder_xml
+        return (
+            f"{_QWEN_IM_END}\n{_QWEN_IM_START}user\n"
+            f"{_XML_TOOL_RESP_OPEN}\n{output}\n{_XML_TOOL_RESP_CLOSE}"
+            f"{_QWEN_IM_END}\n{_QWEN_IM_START}assistant\n"
+        )
+
     def run(
         self,
         prompt: str,
@@ -187,7 +335,9 @@ class ToolLoopRunner:
 
         cfg = getattr(self.model, "config", None)
         cfg_max_len = int(getattr(cfg, "max_position_embeddings", 2048) or 2048)
-        prompt_text = format_qna_prompt(prompt)
+        prompt_text = format_qna_prompt(
+            prompt, chat_format=self.chat_format, tokenizer=self.tokenizer
+        )
         prompt_ids = _encode_special_or_text(self.tokenizer, prompt_text)
         if not prompt_ids:
             raise ValueError("Formatted prompt produced empty token sequence.")
@@ -208,10 +358,24 @@ class ToolLoopRunner:
         if hasattr(self.model, "eval"):
             self.model.eval()
 
-        end_id = _token_id_or_none(self.tokenizer, END_TOKEN)
         eos_id = getattr(self.tokenizer, "eos_token_id", None)
+        if self.chat_format == "trainlm":
+            end_id = _token_id_or_none(self.tokenizer, END_TOKEN)
+            stop_suffixes: tuple[str, ...] = ()
+        elif self.chat_format == "olmoe_native":
+            end_id = _token_id_or_none(self.tokenizer, _OLMOE_EOS_TOKEN)
+            stop_suffixes = (_OLMOE_EOS_TOKEN,)
+        else:
+            end_id = _token_id_or_none(self.tokenizer, _QWEN_IM_END)
+            stop_suffixes = (_QWEN_IM_END, _OLMOE_EOS_TOKEN)
+
         search_close_id = _token_id_or_none(self.tokenizer, SEARCH_CLOSE_TOKEN)
         python_close_id = _token_id_or_none(self.tokenizer, PYTHON_CLOSE_TOKEN)
+        xml_tool_close_id = (
+            _token_id_or_none(self.tokenizer, _XML_TOOL_CALL_CLOSE)
+            if self.chat_format != "trainlm"
+            else None
+        )
 
         cache = None
         if hasattr(self.model, "allocate_kv_cache"):
@@ -288,7 +452,12 @@ class ToolLoopRunner:
                     raw_text = self.tokenizer.decode(
                         generated_ids, skip_special_tokens=False
                     )
+                    if stop_suffixes and any(raw_text.endswith(s) for s in stop_suffixes):
+                        stopped_reason = "end_token"
+                        break
+
                     triggered_tool: str | None = None
+                    triggered_payload: str | None = None
                     if search_close_id is not None and next_id == search_close_id:
                         triggered_tool = "search"
                     elif python_close_id is not None and next_id == python_close_id:
@@ -297,14 +466,30 @@ class ToolLoopRunner:
                         triggered_tool = "search"
                     elif raw_text.endswith(PYTHON_CLOSE_TOKEN):
                         triggered_tool = "python"
+                    elif self.chat_format != "trainlm" and (
+                        (xml_tool_close_id is not None and next_id == xml_tool_close_id)
+                        or raw_text.endswith(_XML_TOOL_CALL_CLOSE)
+                    ):
+                        xml_body = _extract_latest_tag_payload(
+                            raw_text, _XML_TOOL_CALL_OPEN, _XML_TOOL_CALL_CLOSE
+                        )
+                        if xml_body is not None:
+                            parsed_tool, parsed_arg = _parse_xml_tool_call(xml_body)
+                            if parsed_tool in {"search", "python"}:
+                                triggered_tool = parsed_tool
+                                triggered_payload = parsed_arg
 
                     if triggered_tool is not None:
                         if tool_hops >= hop_budget:
                             stopped_reason = "max_tool_hops"
                             break
                         if triggered_tool == "search":
-                            query = _extract_latest_tag_payload(
-                                raw_text, SEARCH_OPEN_TOKEN, SEARCH_CLOSE_TOKEN
+                            query = (
+                                triggered_payload
+                                if triggered_payload is not None
+                                else _extract_latest_tag_payload(
+                                    raw_text, SEARCH_OPEN_TOKEN, SEARCH_CLOSE_TOKEN
+                                )
                             )
                             tool_res: ToolExecutionResult = execute_search_tool(
                                 query or "",
@@ -313,8 +498,12 @@ class ToolLoopRunner:
                                 timeout_s=self.search_timeout_s,
                             )
                         else:
-                            code = _extract_latest_tag_payload(
-                                raw_text, PYTHON_OPEN_TOKEN, PYTHON_CLOSE_TOKEN
+                            code = (
+                                triggered_payload
+                                if triggered_payload is not None
+                                else _extract_latest_tag_payload(
+                                    raw_text, PYTHON_OPEN_TOKEN, PYTHON_CLOSE_TOKEN
+                                )
                             )
                             tool_res = execute_python_sandbox(
                                 code or "",
@@ -332,7 +521,7 @@ class ToolLoopRunner:
                                 timed_out=tool_res.timed_out,
                             )
                         )
-                        inj_text = f"{TOOL_OUT_OPEN_TOKEN}{tool_res.output}{TOOL_OUT_CLOSE_TOKEN}"
+                        inj_text = self._format_tool_injection(tool_res.output)
                         inj_ids = _encode_special_or_text(self.tokenizer, inj_text)
                         if cur_pos + len(inj_ids) >= resolved_cache_len:
                             stopped_reason = "max_cache_len"
@@ -345,7 +534,7 @@ class ToolLoopRunner:
                 self.model.train()
 
         raw_assistant = self.tokenizer.decode(generated_ids, skip_special_tokens=False)
-        answer = extract_final_answer(raw_assistant)
+        answer = extract_final_answer(raw_assistant, chat_format=self.chat_format)
         return ToolLoopTrace(
             prompt=prompt,
             answer=answer,
@@ -361,6 +550,7 @@ class ToolLoopRunner:
 
 
 __all__ = [
+    "ChatFormat",
     "ToolCallEvent",
     "ToolLoopRunner",
     "ToolLoopTrace",

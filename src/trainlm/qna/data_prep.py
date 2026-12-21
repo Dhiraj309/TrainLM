@@ -13,11 +13,14 @@ import random
 import re
 import shutil
 import subprocess
-from typing import Any
+from typing import Any, Literal
 import urllib.request
 import warnings
 
 from trainlm.data.writer import write_packed_binary_shard
+
+ChatFormat = Literal["trainlm", "olmoe_native", "qwen3_coder_xml"]
+VALID_CHAT_FORMATS: tuple[str, ...] = ("trainlm", "olmoe_native", "qwen3_coder_xml")
 
 from .tokenizer import (
     ASSISTANT_TOKEN,
@@ -290,32 +293,80 @@ def format_stage2_conversation(
     return "".join(parts)
 
 
-def encode_sft_trajectory(
+def _encode_special_or_text_token(tokenizer: Any, token: str) -> list[int]:
+    vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
+    if token in vocab:
+        return [int(vocab[token])]
+    return _encode_text_no_special(tokenizer, token)
+
+
+def _longest_common_prefix_len(a: Sequence[int], b: Sequence[int]) -> int:
+    limit = min(len(a), len(b))
+    idx = 0
+    while idx < limit and a[idx] == b[idx]:
+        idx += 1
+    return idx
+
+
+def _render_qwen3_coder_xml_fallback(
+    messages: Sequence[Mapping[str, str]],
+    *,
+    add_generation_prompt: bool = False,
+) -> str:
+    parts: list[str] = []
+    for msg in messages:
+        role = msg["role"]
+        content = msg["content"]
+        if role == "tool":
+            parts.append(
+                f"<|im_start|>user\n<tool_response>\n{content}\n</tool_response><|im_end|>\n"
+            )
+        else:
+            parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+    if add_generation_prompt:
+        parts.append("<|im_start|>assistant\n")
+    return "".join(parts)
+
+
+def _render_qwen3_coder_messages(
+    tokenizer: Any,
+    messages: Sequence[Mapping[str, str]],
+    *,
+    add_generation_prompt: bool = False,
+) -> str:
+    apply_fn = getattr(tokenizer, "apply_chat_template", None)
+    if callable(apply_fn) and getattr(tokenizer, "chat_template", None):
+        try:
+            rendered = apply_fn(
+                list(messages),
+                tokenize=False,
+                add_generation_prompt=add_generation_prompt,
+            )
+            if isinstance(rendered, str) and (rendered or not messages):
+                return rendered
+        except Exception:
+            pass
+    return _render_qwen3_coder_xml_fallback(
+        messages, add_generation_prompt=add_generation_prompt
+    )
+
+
+def _encode_olmoe_native_trajectory(
     turns: Sequence[Mapping[str, Any]],
     tokenizer: Any,
     *,
-    max_length: int = 2048,
     include_document_eos: bool = True,
-    skip_if_exceeds_max_length: bool = True,
-) -> dict[str, list[int]] | None:
-    """Encode a multi-turn Stage 3 SFT trajectory with strict TokenSidecar masking.
-
-    Invariants:
-    - All ``<|user|>...<|end|>`` prompt tokens receive ``loss_mask=0``, ``target_id=-100``.
-    - All ``<|tool_out|>...</|tool_out|>`` tokens receive ``loss_mask=0``, ``target_id=-100``.
-    - The ``<|assistant|>`` role header receives ``loss_mask=0``, ``target_id=-100``.
-    - Assistant tool calls, assistant answers, and assistant ``<|end|>`` receive
-      ``loss_mask=1`` and ``target_id=token_id``.
-    - Trailing document ``<|eos|>`` boundary receives ``loss_mask=0``, ``target_id=-100``.
-    - By default (``skip_if_exceeds_max_length=True``), trajectories longer than
-      ``max_length`` return ``None`` rather than being truncated mid-turn.
-    """
-    user_id = _special_token_id(tokenizer, USER_TOKEN)
-    assistant_id = _special_token_id(tokenizer, ASSISTANT_TOKEN)
-    tool_open_id = _special_token_id(tokenizer, TOOL_OUT_OPEN_TOKEN)
-    tool_close_id = _special_token_id(tokenizer, TOOL_OUT_CLOSE_TOKEN)
-    end_id = _special_token_id(tokenizer, END_TOKEN)
-    eos_id = int(tokenizer.eos_token_id)
+) -> tuple[list[int], list[int], list[int]]:
+    """Encode OLMoE native format ``<|endoftext|><|user|>\\n...\\n<|assistant|>\\n...<|endoftext|>``."""
+    olmoe_eos_str = "<|endoftext|>"
+    vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
+    eos_id_attr = getattr(tokenizer, "eos_token_id", None)
+    if olmoe_eos_str in vocab:
+        eos_toks = [int(vocab[olmoe_eos_str])]
+    elif eos_id_attr is not None:
+        eos_toks = [int(eos_id_attr)]
+    else:
+        eos_toks = _encode_text_no_special(tokenizer, olmoe_eos_str)
 
     input_ids: list[int] = []
     target_ids: list[int] = []
@@ -334,45 +385,239 @@ def encode_sft_trajectory(
                 target_ids.append(-100)
                 loss_mask.append(0)
 
+    if turns and eos_toks:
+        _append_masked(eos_toks, False)
+
     prev_role: str | None = None
     for idx, turn in enumerate(turns):
-        role = str(turn.get("role", "")).strip().lower()
+        raw_role = str(turn.get("role", "")).strip().lower()
         content = str(turn.get("content", ""))
-        if role == "user":
-            _append_masked([user_id], False)
-            _append_masked(_encode_text_no_special(tokenizer, content), False)
-            _append_masked([end_id], False)
-        elif role == "tool_out":
-            _append_masked([tool_open_id], False)
-            _append_masked(_encode_text_no_special(tokenizer, content), False)
-            _append_masked([tool_close_id], False)
-        elif role == "assistant":
+        next_role = (
+            str(turns[idx + 1].get("role", "")).strip().lower()
+            if idx + 1 < len(turns)
+            else None
+        )
+        if raw_role == "system":
+            _append_masked(_encode_special_or_text_token(tokenizer, "<|system|>"), False)
+            _append_masked(_encode_text_no_special(tokenizer, f"\n{content}\n"), False)
+            prev_role = "system"
+        elif raw_role == "user":
+            _append_masked(_encode_special_or_text_token(tokenizer, USER_TOKEN), False)
+            _append_masked(_encode_text_no_special(tokenizer, f"\n{content}\n"), False)
+            prev_role = "user"
+        elif raw_role in {"tool", "tool_out", "observation"}:
+            _append_masked(
+                _encode_text_no_special(tokenizer, f"\n<tool_output>\n{content}\n</tool_output>\n"),
+                False,
+            )
+            prev_role = "tool_out"
+        elif raw_role == "assistant":
             if prev_role != "tool_out":
-                _append_masked([assistant_id], False)
+                _append_masked(_encode_special_or_text_token(tokenizer, ASSISTANT_TOKEN), False)
+                _append_masked(_encode_text_no_special(tokenizer, "\n"), False)
             body_ids = _encode_text_no_special(tokenizer, content)
             _append_masked(body_ids, True)
-            next_role = (
-                str(turns[idx + 1].get("role", "")).strip().lower()
-                if idx + 1 < len(turns)
-                else None
-            )
             explicit_end = turn.get("end")
             should_end = (
                 bool(explicit_end)
                 if explicit_end is not None
-                else (next_role != "tool_out")
+                else (next_role not in {"tool", "tool_out", "observation"})
             )
-            if should_end and (not body_ids or body_ids[-1] != end_id):
-                _append_masked([end_id], True)
+            if should_end and eos_toks:
+                if len(body_ids) < len(eos_toks) or body_ids[-len(eos_toks) :] != eos_toks:
+                    _append_masked(eos_toks, True)
+                if next_role is not None:
+                    _append_masked(_encode_text_no_special(tokenizer, "\n"), False)
+            prev_role = "assistant"
         else:
-            raise ValueError(f"Unsupported SFT turn role {role!r}.")
-        prev_role = role
+            raise ValueError(f"Unsupported SFT turn role {raw_role!r}.")
+
+    if include_document_eos and eos_toks:
+        if len(input_ids) < len(eos_toks) or input_ids[-len(eos_toks) :] != eos_toks:
+            _append_masked(eos_toks, False)
+
+    return input_ids, target_ids, loss_mask
+
+
+def _encode_qwen3_coder_xml_trajectory(
+    turns: Sequence[Mapping[str, Any]],
+    tokenizer: Any,
+    *,
+    include_document_eos: bool = True,
+) -> tuple[list[int], list[int], list[int]]:
+    """Encode Qwen3-Coder ChatML + XML tool trajectory with prefix-diffed assistant-only mask."""
+    messages: list[dict[str, str]] = []
+    for turn in turns:
+        raw_role = str(turn.get("role", "")).strip().lower()
+        content = str(turn.get("content", ""))
+        if raw_role == "system":
+            role = "system"
+        elif raw_role == "user":
+            role = "user"
+        elif raw_role in {"tool", "tool_out", "observation"}:
+            role = "tool"
+        elif raw_role == "assistant":
+            role = "assistant"
+        else:
+            raise ValueError(f"Unsupported SFT turn role {raw_role!r}.")
+        messages.append({"role": role, "content": content})
+
+    if not messages:
+        return [], [], []
+
+    full_text = _render_qwen3_coder_messages(
+        tokenizer, messages, add_generation_prompt=False
+    )
+    full_ids = _encode_text_no_special(tokenizer, full_text)
+    target_ids = [-100] * len(full_ids)
+    loss_mask = [0] * len(full_ids)
+
+    vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
+    im_end_id = int(vocab["<|im_end|>"]) if "<|im_end|>" in vocab else None
+
+    for idx, msg in enumerate(messages):
+        if msg["role"] != "assistant":
+            continue
+        prefix_text = _render_qwen3_coder_messages(
+            tokenizer, messages[:idx], add_generation_prompt=True
+        )
+        upto_text = _render_qwen3_coder_messages(
+            tokenizer, messages[: idx + 1], add_generation_prompt=False
+        )
+        prefix_ids = _encode_text_no_special(tokenizer, prefix_text)
+        upto_ids = _encode_text_no_special(tokenizer, upto_text)
+
+        start = _longest_common_prefix_len(full_ids, prefix_ids)
+        end = _longest_common_prefix_len(full_ids, upto_ids)
+
+        # Exclude trailing inter-turn newline after <|im_end|> from assistant supervision.
+        if (
+            im_end_id is not None
+            and end - start >= 2
+            and full_ids[end - 1] != im_end_id
+            and full_ids[end - 2] == im_end_id
+        ):
+            end -= 1
+
+        for pos in range(start, end):
+            target_ids[pos] = int(full_ids[pos])
+            loss_mask[pos] = 1
 
     if include_document_eos:
-        _append_masked([eos_id], False)
+        eos_id = getattr(tokenizer, "eos_token_id", None)
+        if eos_id is not None and (not full_ids or full_ids[-1] != int(eos_id)):
+            full_ids.append(int(eos_id))
+            target_ids.append(-100)
+            loss_mask.append(0)
 
+    return full_ids, target_ids, loss_mask
+
+
+def encode_sft_trajectory(
+    turns: Sequence[Mapping[str, Any]],
+    tokenizer: Any,
+    *,
+    max_length: int = 2048,
+    include_document_eos: bool = True,
+    skip_if_exceeds_max_length: bool = True,
+    chat_format: ChatFormat = "trainlm",
+) -> dict[str, list[int]] | None:
+    """Encode a multi-turn Stage 3 SFT trajectory with strict TokenSidecar masking.
+
+    Supports ``chat_format="trainlm"`` (default), ``"olmoe_native"``, and
+    ``"qwen3_coder_xml"`` without mutating or resizing pretrained HF vocabularies.
+
+    Invariants (``chat_format="trainlm"``):
+    - All ``<|user|>...<|end|>`` prompt tokens receive ``loss_mask=0``, ``target_id=-100``.
+    - All ``<|tool_out|>...</|tool_out|>`` tokens receive ``loss_mask=0``, ``target_id=-100``.
+    - The ``<|assistant|>`` role header receives ``loss_mask=0``, ``target_id=-100``.
+    - Assistant tool calls, assistant answers, and assistant ``<|end|>`` receive
+      ``loss_mask=1`` and ``target_id=token_id``.
+    - Trailing document ``<|eos|>`` boundary receives ``loss_mask=0``, ``target_id=-100``.
+    - By default (``skip_if_exceeds_max_length=True``), trajectories longer than
+      ``max_length`` return ``None`` rather than being truncated mid-turn.
+    """
+    if chat_format not in VALID_CHAT_FORMATS:
+        raise ValueError(
+            f"Unsupported chat_format={chat_format!r}; expected one of {VALID_CHAT_FORMATS}."
+        )
     if max_length < 2:
         raise ValueError("max_length must be >= 2.")
+
+    if chat_format == "olmoe_native":
+        input_ids, target_ids, loss_mask = _encode_olmoe_native_trajectory(
+            turns,
+            tokenizer,
+            include_document_eos=include_document_eos,
+        )
+    elif chat_format == "qwen3_coder_xml":
+        input_ids, target_ids, loss_mask = _encode_qwen3_coder_xml_trajectory(
+            turns,
+            tokenizer,
+            include_document_eos=include_document_eos,
+        )
+    else:
+        user_id = _special_token_id(tokenizer, USER_TOKEN)
+        assistant_id = _special_token_id(tokenizer, ASSISTANT_TOKEN)
+        tool_open_id = _special_token_id(tokenizer, TOOL_OUT_OPEN_TOKEN)
+        tool_close_id = _special_token_id(tokenizer, TOOL_OUT_CLOSE_TOKEN)
+        end_id = _special_token_id(tokenizer, END_TOKEN)
+        eos_id = int(tokenizer.eos_token_id)
+
+        input_ids = []
+        target_ids = []
+        loss_mask = []
+
+        def _append_masked(tokens: Sequence[int], supervise: bool) -> None:
+            if supervise:
+                for tok in tokens:
+                    tid = int(tok)
+                    input_ids.append(tid)
+                    target_ids.append(tid)
+                    loss_mask.append(1)
+            else:
+                for tok in tokens:
+                    input_ids.append(int(tok))
+                    target_ids.append(-100)
+                    loss_mask.append(0)
+
+        prev_role: str | None = None
+        for idx, turn in enumerate(turns):
+            role = str(turn.get("role", "")).strip().lower()
+            content = str(turn.get("content", ""))
+            if role == "user":
+                _append_masked([user_id], False)
+                _append_masked(_encode_text_no_special(tokenizer, content), False)
+                _append_masked([end_id], False)
+            elif role == "tool_out":
+                _append_masked([tool_open_id], False)
+                _append_masked(_encode_text_no_special(tokenizer, content), False)
+                _append_masked([tool_close_id], False)
+            elif role == "assistant":
+                if prev_role != "tool_out":
+                    _append_masked([assistant_id], False)
+                body_ids = _encode_text_no_special(tokenizer, content)
+                _append_masked(body_ids, True)
+                next_role = (
+                    str(turns[idx + 1].get("role", "")).strip().lower()
+                    if idx + 1 < len(turns)
+                    else None
+                )
+                explicit_end = turn.get("end")
+                should_end = (
+                    bool(explicit_end)
+                    if explicit_end is not None
+                    else (next_role != "tool_out")
+                )
+                if should_end and (not body_ids or body_ids[-1] != end_id):
+                    _append_masked([end_id], True)
+            else:
+                raise ValueError(f"Unsupported SFT turn role {role!r}.")
+            prev_role = role
+
+        if include_document_eos:
+            _append_masked([eos_id], False)
+
     if len(input_ids) > max_length:
         if skip_if_exceeds_max_length:
             return None
@@ -398,6 +643,7 @@ def pack_stage3_sft_trajectories(
     vocab_size: int | None = None,
     shard_tokens: int = 10_000_000,
     skip_if_exceeds_max_length: bool = True,
+    chat_format: ChatFormat = "trainlm",
 ) -> PackedShardSummary:
     """Pack Stage 3 multi-turn tool-use trajectories into TokenSidecar shards."""
     resolved_vocab = int(vocab_size if vocab_size is not None else len(tokenizer))
@@ -411,6 +657,7 @@ def pack_stage3_sft_trajectories(
             tokenizer,
             max_length=max_length,
             skip_if_exceeds_max_length=skip_if_exceeds_max_length,
+            chat_format=chat_format,
         )
         if item is None:
             continue
@@ -2997,11 +3244,13 @@ __all__ = [
     "SMOLTALK2_SFT_ENGLISH_ALLOWLIST",
     "SMOLLM_PYTHON_EDU_SUBSET",
     "SOFTWARE_HERITAGE_S3_BASE",
+    "ChatFormat",
     "STAGE1_SMOLLM_SUBSETS",
     "STAGE1_STARCODER_DEFAULT_WEIGHTS",
     "STARCODERDATA_REPO",
     "SWALLOW_CODE_V2_REPO",
     "SWALLOW_MATH_V2_REPO",
+    "VALID_CHAT_FORMATS",
     "build_builtin_stage2_traces",
     "build_builtin_stage3_trajectories",
     "build_disjoint_grpo_prompts",

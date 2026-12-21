@@ -12,10 +12,10 @@ from pathlib import Path
 from typing import Any, Literal
 import warnings
 
-from .data_prep import encode_sft_trajectory
+from .data_prep import ChatFormat, VALID_CHAT_FORMATS, encode_sft_trajectory
 from .eval_harness import QnAItemGrade, build_mock_search_backend_for_item, grade_qna_prediction
 from .presets import prepare_qna_model_for_device
-from .tool_loop import ToolLoopRunner, ToolLoopTrace
+from .tool_loop import ToolLoopRunner, ToolLoopTrace, format_qna_prompt
 
 PreferenceMode = Literal["simpo", "dpo", "apo_zero"]
 PostTrainMode = Literal["simpo", "dpo", "apo_zero", "grpo", "opd", "sdpo", "sft", "qad"]
@@ -29,6 +29,13 @@ QADBackend = Literal["auto", "ste", "torchao"]
 _VALID_GRPO_LOSS_TYPES = frozenset({"grpo", "dapo", "dr_grpo", "cispo", "sapo", "luspo"})
 _VALID_IS_LEVELS = frozenset({"token", "sequence"})
 _VALID_IS_MISMATCH_MODES = frozenset({"none", "token_mask", "sequence_truncate"})
+
+
+def _validate_chat_format_option(chat_format: str) -> None:
+    if chat_format not in VALID_CHAT_FORMATS:
+        raise ValueError(
+            f"Unsupported chat_format={chat_format!r}; expected one of {VALID_CHAT_FORMATS}."
+        )
 
 
 def _validate_grpo_loss_options(
@@ -99,6 +106,7 @@ class PreferenceConfig:
     device: str = "auto"
     dtype: str = "auto"
     gradient_checkpointing: bool = False
+    chat_format: ChatFormat = "trainlm"
 
     def __post_init__(self) -> None:
         if self.mode not in {"simpo", "dpo", "apo_zero"}:
@@ -111,6 +119,7 @@ class PreferenceConfig:
             raise ValueError("max_length must be >= 4.")
         if self.batch_size < 1 or self.gradient_accumulation_steps < 1:
             raise ValueError("batch_size and gradient_accumulation_steps must be >= 1.")
+        _validate_chat_format_option(self.chat_format)
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +152,7 @@ class GRPOConfig:
     is_clip_min: float = 0.5
     is_clip_max: float = 2.0
     off_policy_mask_threshold: float | None = None
+    chat_format: ChatFormat = "trainlm"
 
     def __post_init__(self) -> None:
         if self.group_size < 2:
@@ -153,6 +163,7 @@ class GRPOConfig:
             raise ValueError("kl_beta must be >= 0.")
         if self.max_candidate_multiplier < 1:
             raise ValueError("max_candidate_multiplier must be >= 1.")
+        _validate_chat_format_option(self.chat_format)
         _validate_grpo_loss_options(
             loss_type=self.loss_type,
             importance_sampling_level=self.importance_sampling_level,
@@ -192,6 +203,7 @@ class OPDConfig:
     iw_alpha: float = 0.5
     iw_clip_min: float = 0.05
     iw_clip_max: float = 10.0
+    chat_format: ChatFormat = "trainlm"
 
     def __post_init__(self) -> None:
         if self.max_new_tokens < 4:
@@ -211,6 +223,7 @@ class OPDConfig:
                 f"iw_clip_min and iw_clip_max must satisfy 0 < iw_clip_min < iw_clip_max, "
                 f"got ({self.iw_clip_min}, {self.iw_clip_max})."
             )
+        _validate_chat_format_option(self.chat_format)
         if self.exopd_lambda >= 1.5:
             warnings.warn(
                 f"exopd_lambda={self.exopd_lambda} >= 1.5 can destabilize on-policy distillation; "
@@ -244,6 +257,7 @@ class SDPOConfig:
     empty_success_fallback: Literal["traceback_teacher", "grpo", "skip"] = "traceback_teacher"
     include_environment_feedback: bool = True
     overlong_penalty: float = 0.25
+    chat_format: ChatFormat = "trainlm"
 
     def __post_init__(self) -> None:
         if self.group_size < 2:
@@ -256,6 +270,7 @@ class SDPOConfig:
             raise ValueError(f"Unsupported empty_success_fallback={self.empty_success_fallback!r}.")
         if self.kl_chunk_size < 1:
             raise ValueError("kl_chunk_size must be >= 1.")
+        _validate_chat_format_option(self.chat_format)
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,6 +287,7 @@ class SFTConfig:
     device: str = "auto"
     dtype: str = "auto"
     gradient_checkpointing: bool = False
+    chat_format: ChatFormat = "trainlm"
 
     def __post_init__(self) -> None:
         if self.loss_type not in {"ce", "dft"}:
@@ -282,6 +298,7 @@ class SFTConfig:
             raise ValueError("batch_size and gradient_accumulation_steps must be >= 1.")
         if self.max_steps < 1:
             raise ValueError("max_steps must be >= 1.")
+        _validate_chat_format_option(self.chat_format)
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,6 +320,7 @@ class QADConfig:
     device: str = "auto"
     dtype: str = "auto"
     gradient_checkpointing: bool = False
+    chat_format: ChatFormat = "trainlm"
 
     def __post_init__(self) -> None:
         if self.bits not in {4, 8}:
@@ -319,6 +337,7 @@ class QADConfig:
             raise ValueError("batch_size and gradient_accumulation_steps must be >= 1.")
         if self.max_steps < 1:
             raise ValueError("max_steps must be >= 1.")
+        _validate_chat_format_option(self.chat_format)
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,16 +349,21 @@ class RolloutScore:
     overlong_penalty: float = 0.0
 
 
-def _coerce_prompt_turns(prompt: Any) -> list[dict[str, str]]:
+def _coerce_prompt_turns(prompt: Any, *, preserve_system: bool = False) -> list[dict[str, str]]:
     if isinstance(prompt, list):
         turns: list[dict[str, str]] = []
         for msg in prompt:
             if not isinstance(msg, Mapping):
                 continue
             raw_role = str(msg.get("role", "user")).strip().lower()
-            role = "tool_out" if raw_role in {"tool", "tool_out", "observation"} else (
-                "assistant" if raw_role == "assistant" else "user"
-            )
+            if raw_role in {"tool", "tool_out", "observation"}:
+                role = "tool_out"
+            elif raw_role == "assistant":
+                role = "assistant"
+            elif preserve_system and raw_role == "system":
+                role = "system"
+            else:
+                role = "user"
             turns.append({"role": role, "content": str(msg.get("content", ""))})
         return turns or [{"role": "user", "content": ""}]
     return [{"role": "user", "content": str(prompt)}]
@@ -365,17 +389,27 @@ def format_qna_preference_pair(
     tokenizer: Any,
     *,
     max_length: int = 2048,
+    chat_format: ChatFormat = "trainlm",
 ) -> dict[str, list[int]] | None:
-    """Encode a preference pair strictly masking prompts and ``<|tool_out|>`` spans."""
-    prompt_turns = _coerce_prompt_turns(item.get("prompt", ""))
+    """Encode a preference pair strictly masking prompts and tool-output spans."""
+    preserve_sys = chat_format != "trainlm"
+    prompt_turns = _coerce_prompt_turns(item.get("prompt", ""), preserve_system=preserve_sys)
     chosen_turns = prompt_turns + _coerce_response_turns(item.get("chosen", ""))
     rejected_turns = prompt_turns + _coerce_response_turns(item.get("rejected", ""))
 
     chosen_enc = encode_sft_trajectory(
-        chosen_turns, tokenizer, max_length=max_length, include_document_eos=False
+        chosen_turns,
+        tokenizer,
+        max_length=max_length,
+        include_document_eos=False,
+        chat_format=chat_format,
     )
     rejected_enc = encode_sft_trajectory(
-        rejected_turns, tokenizer, max_length=max_length, include_document_eos=False
+        rejected_turns,
+        tokenizer,
+        max_length=max_length,
+        include_document_eos=False,
+        chat_format=chat_format,
     )
     if chosen_enc is None or rejected_enc is None:
         return None
@@ -637,7 +671,10 @@ class PreferenceStageTrainer:
         encoded = []
         for item in preference_items:
             pair = format_qna_preference_pair(
-                item, self.tokenizer, max_length=self.config.max_length
+                item,
+                self.tokenizer,
+                max_length=self.config.max_length,
+                chat_format=self.config.chat_format,
             )
             if pair is not None:
                 encoded.append(pair)
@@ -766,14 +803,18 @@ def _format_sft_example(
     tokenizer: Any,
     *,
     max_length: int = 2048,
+    chat_format: ChatFormat = "trainlm",
 ) -> dict[str, list[int]] | None:
+    preserve_sys = chat_format != "trainlm"
     if isinstance(item, Sequence) and not isinstance(item, (str, bytes)):
-        turns = _coerce_prompt_turns(list(item))
+        turns = _coerce_prompt_turns(list(item), preserve_system=preserve_sys)
     elif isinstance(item, Mapping):
         if "messages" in item and isinstance(item["messages"], Sequence):
-            turns = _coerce_prompt_turns(list(item["messages"]))
+            turns = _coerce_prompt_turns(list(item["messages"]), preserve_system=preserve_sys)
         else:
-            prompt_turns = _coerce_prompt_turns(item.get("prompt", ""))
+            prompt_turns = _coerce_prompt_turns(
+                item.get("prompt", ""), preserve_system=preserve_sys
+            )
             raw_resp = item.get("response", item.get("chosen", item.get("completion", "")))
             turns = prompt_turns + _coerce_response_turns(raw_resp)
     else:
@@ -784,6 +825,7 @@ def _format_sft_example(
         tokenizer,
         max_length=max_length,
         include_document_eos=False,
+        chat_format=chat_format,
     )
     if enc is None or sum(enc["loss_mask"]) == 0:
         return None
@@ -871,7 +913,12 @@ class SFTStageTrainer:
         pad_id = int(getattr(self.tokenizer, "pad_token_id", 0) or 0)
         encoded = []
         for item in sft_items:
-            ex = _format_sft_example(item, self.tokenizer, max_length=self.config.max_length)
+            ex = _format_sft_example(
+                item,
+                self.tokenizer,
+                max_length=self.config.max_length,
+                chat_format=self.config.chat_format,
+            )
             if ex is not None:
                 encoded.append(ex)
         if not encoded:
@@ -1532,6 +1579,7 @@ class ToolGRPOTrainer:
             max_tool_hops=self.config.max_tool_hops,
             temperature=self.config.temperature,
             compile_decode=self.config.compile_decode,
+            chat_format=self.config.chat_format,
         )
 
         all_traces: list[ToolLoopTrace] = []
@@ -1896,6 +1944,7 @@ class OnPolicyDistillationTrainer:
             max_tool_hops=self.config.max_tool_hops,
             temperature=self.config.temperature,
             compile_decode=self.config.compile_decode,
+            chat_format=self.config.chat_format,
         )
         device = self._model_device()
         teacher_device = self._module_device(self.teacher_model)
@@ -2113,6 +2162,7 @@ class NativeSDPOTrainer:
             max_tool_hops=self.config.max_tool_hops,
             temperature=self.config.temperature,
             compile_decode=self.config.compile_decode,
+            chat_format=self.config.chat_format,
         )
         device = self._model_device()
         self.model.train()
@@ -2172,11 +2222,19 @@ class NativeSDPOTrainer:
                 # default: "traceback_teacher" (proceed with traceback-reprompted self-teacher)
                 fallback_used += 1
 
-            reprompt_prefix = (
+            reprompt_body = (
                 f"{student_prompt}\n\n[Feedback for self-correction]\n{priv_ctx}\n\n"
                 if priv_ctx and self.config.include_environment_feedback
                 else f"{student_prompt}\n\n"
             )
+            if self.config.chat_format == "trainlm":
+                reprompt_prefix = reprompt_body
+            else:
+                reprompt_prefix = format_qna_prompt(
+                    reprompt_body.strip(),
+                    chat_format=self.config.chat_format,
+                    tokenizer=self.tokenizer,
+                )
             prefix_ids = [int(t) for t in self.tokenizer.encode(reprompt_prefix, add_special_tokens=False)]
 
             for tr in traces:
@@ -2540,7 +2598,12 @@ class QADTrainer:
         pad_id = int(getattr(self.tokenizer, "pad_token_id", 0) or 0)
         encoded = []
         for item in items:
-            ex = _format_sft_example(item, self.tokenizer, max_length=self.config.max_length)
+            ex = _format_sft_example(
+                item,
+                self.tokenizer,
+                max_length=self.config.max_length,
+                chat_format=self.config.chat_format,
+            )
             if ex is not None:
                 encoded.append(ex)
         if not encoded:
