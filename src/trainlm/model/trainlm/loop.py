@@ -290,6 +290,8 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
             if kv_cache_mode is not None
             else getattr(past_key_values, "kv_cache_mode", "per_loop")
         )
+        if resolved_kv_mode == "shared_last":
+            resolved_kv_mode = "last_loop"
         if resolved_kv_mode not in VALID_KV_CACHE_MODES:
             raise ValueError(
                 f"kv_cache_mode must be one of {VALID_KV_CACHE_MODES}, got {resolved_kv_mode!r}."
