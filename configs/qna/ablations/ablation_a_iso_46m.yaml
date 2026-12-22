@@ -22,4 +22,8 @@ torch_compile: true
 compile_mode: regional
 dtype: bf16
 data_format: uint16
-tokenizer_mode: bpe
+tokenizer_mode: superbpe
+data_dir: data/nano_ablation/shards_superbpe/train
+val_dir: data/nano_ablation/shards_superbpe/val
+save_steps: 2000
+logging_steps: 25

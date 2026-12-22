@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+from trainlm.data import PackedBinDataset
+from trainlm.qna.tokenizer import (
+    QNA_SPECIAL_TOKENS,
+    build_qna_bpe_tokenizer,
+    build_qna_superbpe_tokenizer,
+    validate_qna_tokenizer,
+)
+
+
+def test_fast_rust_pua_superbpe_merges_and_roundtrip() -> None:
+    docs = [
+        "In everyday practice, urban gardening and soil moisture retention matter greatly. " * 4,
+        "Coastal breezes regulate afternoon temperatures in small harbor towns during summer. " * 4,
+        "<|user|> What is the weather today? <|end|> <|assistant|> <|search|> weather today </|search|> <|tool_out|> sunny 25C </|tool_out|> It is sunny and 25C. <|end|>",
+    ] * 8
+
+    bpe = build_qna_bpe_tokenizer(docs, vocab_size=512, min_frequency=2)
+    t0 = time.perf_counter()
+    sbpe = build_qna_superbpe_tokenizer(docs, vocab_size=512, stage1_ratio=0.75, min_frequency=2)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 10.0, f"Rust PUA SuperBPE should be fast, took {elapsed:.2f}s"
+
+    validate_qna_tokenizer(sbpe)
+    for tok in QNA_SPECIAL_TOKENS:
+        assert len(sbpe.encode(tok, add_special_tokens=False)) == 1
+
+    cross_ws = [t for t in sbpe.get_vocab() if "Ġ" in t[1:]]
+    assert len(cross_ws) > 0, "Stage 2 SuperBPE must learn cross-whitespace merges"
+
+    sample = "In everyday practice, urban gardening and soil moisture retention matter greatly."
+    ids = sbpe.encode(sample, add_special_tokens=False)
+    assert sbpe.decode(ids) == sample
+    assert len(ids) <= len(bpe.encode(sample, add_special_tokens=False))
+
+
+def test_build_nano_data_synthetic_smoke_and_train_stage_1step(tmp_path: Path) -> None:
+    out_dir = tmp_path / "nano_smoke"
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/qna/build_nano_data.py",
+            "--stage",
+            "all",
+            "--synthetic-smoke",
+            "--output-dir",
+            str(out_dir),
+        ],
+        check=True,
+    )
+
+    summary = json.loads((out_dir / "build_summary.json").read_text(encoding="utf-8"))
+    assert summary["train_val_disjointness"]["exact_sha1_hits"] == 0
+    assert summary["sft_disjointness"]["exact_sha1_hits"] == 0
+    assert (out_dir / "sft.jsonl").is_file()
+    assert (out_dir / "pref.jsonl").is_file()
+    assert (out_dir / "rl_prompts.jsonl").is_file()
+    assert (out_dir / "val_meta.json").is_file()
+
+    # Verify PackedBinDataset reads uint16 shards produced by build_nano_data.py
+    ds = PackedBinDataset.from_directory(out_dir / "shards_superbpe" / "train", sequence_length=32)
+    assert len(ds) > 0
+    row = next(iter(ds))
+    assert "input_ids" in row and len(row["input_ids"]) == 32
+
+    # 1-step train_stage.py CPU dry-run smoke on ablation_c
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/qna/train_stage.py",
+            "--config",
+            "configs/qna/ablations/ablation_c_loop_plain.yaml",
+            "--dry-run",
+            "--max-steps",
+            "1",
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "1",
+            "--max-seq-len",
+            "32",
+            "--output-dir",
+            str(tmp_path / "train_smoke"),
+        ],
+        check=True,
+    )
+
+
+def test_kaggle_and_5090_launcher_syntax() -> None:
+    subprocess.run(["bash", "-n", "scripts/qna/runs/run_nano_ablation_5090.sh"], check=True)
+    subprocess.run(
+        ["bash", "scripts/qna/runs/run_nano_ablation_5090.sh", "--dry-run"],
+        check=True,
+    )
+    subprocess.run(
+        [sys.executable, "-m", "py_compile", "scripts/qna/runs/kaggle_build_nano_data.py"],
+        check=True,
+    )

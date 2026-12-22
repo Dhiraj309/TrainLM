@@ -16,3 +16,7 @@ compile_mode: regional
 dtype: bf16
 data_format: uint16
 tokenizer_mode: bpe
+data_dir: data/nano_ablation/shards_bpe/train
+val_dir: data/nano_ablation/shards_bpe/val
+save_steps: 2000
+logging_steps: 25
