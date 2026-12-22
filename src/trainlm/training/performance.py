@@ -195,9 +195,10 @@ _CUDA_PEAK_FLOPS_RULES: tuple[tuple[str, tuple[str, ...], float, str], ...] = (
         "https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5090/",
     ),
     (
+        # RTX PRO 6000 Blackwell Workstation Edition (96 GB, ~504 TFLOPS dense BF16, 1.792 TB/s BW)
         "RTX PRO 6000",
         ("bf16", "fp16"),
-        250_000_000_000_000.0,
+        504_000_000_000_000.0,
         "https://www.nvidia.com/en-us/design-visualization/rtx-pro-6000/",
     ),
     (

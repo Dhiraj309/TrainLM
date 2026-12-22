@@ -285,6 +285,11 @@ class Trainer:
                 )
 
                 previous_epoch = self.state.epoch
+                if (
+                    getattr(getattr(self, "config", None), "compile_mode", None) == "reduce-overhead"
+                    and hasattr(torch.compiler, "cudagraph_mark_step_begin")
+                ):
+                    torch.compiler.cudagraph_mark_step_begin()
                 self._train_step()
                 self._epoch_end_pending = self.state.epoch > previous_epoch
 

@@ -2085,7 +2085,10 @@ class TrainLMTrainer:
             if isinstance(layers, nn.ModuleList):
                 compile_mode = getattr(self.args, "torch_compile_mode", "default")
                 for layer in layers:
-                    layer.compile(mode=compile_mode)
+                    try:
+                        layer.compile(mode=compile_mode, dynamic=False)
+                    except TypeError:
+                        layer.compile(mode=compile_mode)
             if hasattr(self.runtime, "_compile_enabled"):
                 self.runtime._compile_enabled = False
         train_loader = self._make_loader(

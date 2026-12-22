@@ -115,9 +115,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--compile-mode",
-        choices=("full", "regional", "none"),
+        choices=("full", "regional", "none", "default", "reduce-overhead", "max-autotune-no-cudagraphs"),
         default="full",
-        help="torch.compile scope: full (default), regional (per-layer compile), or none.",
+        help="torch.compile scope (full, regional, none) or Inductor mode (default, reduce-overhead, max-autotune-no-cudagraphs; uses regional scope).",
+    )
+    parser.add_argument(
+        "--profile-steps",
+        type=int,
+        default=0,
+        help="Opt-in torch.profiler active steps after short warmup (0 disables profiler).",
     )
     parser.add_argument(
         "--fp8-recipe",
@@ -435,8 +441,17 @@ def build_stage_training_arguments(
         ),
         compile_scope=(
             "none"
-            if no_compile
-            else (str(compile_mode_override) if compile_mode_override is not None else "full")
+            if no_compile or compile_mode_override == "none"
+            else (
+                "regional"
+                if compile_mode_override in {"default", "reduce-overhead", "max-autotune-no-cudagraphs"}
+                else (str(compile_mode_override) if compile_mode_override is not None else "full")
+            )
+        ),
+        torch_compile_mode=(
+            str(compile_mode_override)
+            if compile_mode_override in {"default", "reduce-overhead", "max-autotune-no-cudagraphs"}
+            else str(cfg.get("torch_compile_mode", "default"))
         ),
         fsdp_reshard_after_forward=bool(
             fsdp_reshard_after_forward_override
@@ -953,7 +968,25 @@ def main(argv: list[str] | None = None) -> int:
     rank_zero = is_rank_zero_runtime(getattr(trainer, "runtime", None))
 
     try:
-        state = trainer.train(resume_from_checkpoint=effective_resume)
+        if int(getattr(args, "profile_steps", 0) or 0) > 0:
+            import torch
+
+            activities = [torch.profiler.ProfilerActivity.CPU]
+            has_cuda = torch.cuda.is_available()
+            if has_cuda:
+                activities.append(torch.profiler.ProfilerActivity.CUDA)
+            with torch.profiler.profile(
+                activities=activities,
+                schedule=torch.profiler.schedule(wait=2, warmup=1, active=int(args.profile_steps), repeat=1),
+                record_shapes=False,
+                with_stack=False,
+            ) as prof:
+                state = trainer.train(resume_from_checkpoint=effective_resume)
+                prof.step()
+            sort_key = "cuda_time_total" if has_cuda else "cpu_time_total"
+            print(prof.key_averages().table(sort_by=sort_key, row_limit=15))
+        else:
+            state = trainer.train(resume_from_checkpoint=effective_resume)
     except BaseException as exc:
         if rank_zero:
             send_notify_webhook(

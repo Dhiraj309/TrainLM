@@ -40,33 +40,59 @@ from trainlm.qna.tokenizer import (
     build_qna_superbpe_tokenizer,
 )
 
+DEFAULT_FINEWEB_REPO = "HuggingFaceFW/fineweb_edu_100BT"
+DEFAULT_FINEWEB_FALLBACK = ("HuggingFaceFW/fineweb-edu", "sample-100BT")
+DEFAULT_DCLM_REPO = "HuggingFaceFW/dclm_100BT"
+DEFAULT_COSMOPEDIA_REPO = "HuggingFaceTB/smollm-corpus"
+DEFAULT_COSMOPEDIA_CONFIG = "cosmopedia-v2"
+
+
+def build_pretrain_sources(
+    *,
+    fineweb_repo: str = DEFAULT_FINEWEB_REPO,
+    dclm_repo: str = DEFAULT_DCLM_REPO,
+    cosmopedia_ratio: float = 0.05,
+) -> tuple[dict[str, Any], ...]:
+    """Return normalized pretraining blend (default ~57% FineWeb-Edu / 38% DCLM / 5% Cosmopedia v2)."""
+    cosmo = max(0.0, min(0.5, float(cosmopedia_ratio)))
+    rem = 1.0 - cosmo
+    sources: list[dict[str, Any]] = [
+        {
+            "repo_id": fineweb_repo,
+            "config": "sample-100BT" if fineweb_repo == "HuggingFaceFW/fineweb-edu" else None,
+            "fallback": DEFAULT_FINEWEB_FALLBACK if fineweb_repo == DEFAULT_FINEWEB_REPO else None,
+            "split": "train",
+            "weight": round(rem * 0.60, 6),
+            "license": "ODC-By-1.0",
+            "text_field": "text",
+        },
+        {
+            "repo_id": dclm_repo,
+            "config": None,
+            "fallback": None,
+            "split": "train",
+            "weight": round(rem * 0.40, 6),
+            "license": "ODC-By-1.0" if "dclm_100BT" in dclm_repo else "CC-BY-4.0",
+            "text_field": "text",
+        },
+    ]
+    if cosmo > 0.0:
+        sources.append(
+            {
+                "repo_id": DEFAULT_COSMOPEDIA_REPO,
+                "config": DEFAULT_COSMOPEDIA_CONFIG,
+                "fallback": None,
+                "split": "train",
+                "weight": round(cosmo, 6),
+                "license": "Apache-2.0",
+                "text_field": "text",
+            }
+        )
+    return tuple(sources)
+
+
 # Dataset blend metadata (weights + licenses for reproducibility/audit).
-PRETRAIN_SOURCES: tuple[dict[str, Any], ...] = (
-    {
-        "repo_id": "HuggingFaceFW/fineweb-edu",
-        "config": "sample-100BT",
-        "split": "train",
-        "weight": 0.55,
-        "license": "ODC-By-1.0",
-        "text_field": "text",
-    },
-    {
-        "repo_id": "mlfoundations/dclm-baseline-1.0",
-        "config": None,
-        "split": "train",
-        "weight": 0.37,
-        "license": "CC-BY-4.0",
-        "text_field": "text",
-    },
-    {
-        "repo_id": "HuggingFaceTB/cosmopedia",
-        "config": "web_samples_v2",
-        "split": "train",
-        "weight": 0.08,
-        "license": "Apache-2.0",
-        "text_field": "text",
-    },
-)
+PRETRAIN_SOURCES: tuple[dict[str, Any], ...] = build_pretrain_sources()
 
 MIDTRAIN_QA_SOURCES: tuple[dict[str, Any], ...] = (
     {"repo_id": "google-research-datasets/natural_questions", "config": "default", "license": "CC-BY-SA-3.0"},
@@ -302,7 +328,11 @@ def _pack_docs_to_uint16_shards(
     }
 
 
-def _stream_hf_pretrain_docs(max_docs: int, seed: int) -> list[str]:
+def _stream_hf_pretrain_docs(
+    max_docs: int,
+    seed: int,
+    sources: tuple[dict[str, Any], ...] = PRETRAIN_SOURCES,
+) -> list[str]:
     """Stream general English pretrain blend from Hugging Face Hub."""
     try:
         from datasets import load_dataset  # type: ignore[import-not-found]
@@ -313,13 +343,19 @@ def _stream_hf_pretrain_docs(max_docs: int, seed: int) -> list[str]:
 
     rng = random.Random(seed)
     docs: list[str] = []
-    for src in PRETRAIN_SOURCES:
+    for src in sources:
         quota = max(1, int(max_docs * float(src["weight"])))
         kwargs: dict[str, Any] = {"split": src["split"], "streaming": True}
-        if src["config"] is not None:
-            ds = load_dataset(src["repo_id"], src["config"], **kwargs)
-        else:
-            ds = load_dataset(src["repo_id"], **kwargs)
+        try:
+            if src["config"] is not None:
+                ds = load_dataset(src["repo_id"], src["config"], **kwargs)
+            else:
+                ds = load_dataset(src["repo_id"], **kwargs)
+        except Exception:
+            fb = src.get("fallback")
+            if not fb:
+                raise
+            ds = load_dataset(fb[0], fb[1], **kwargs)
         taken = 0
         for row in ds:
             txt = str(row.get(src["text_field"]) or "").strip()
@@ -364,12 +400,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Build lean general-chat + <|search|> datasets.")
     p.add_argument(
         "--stage",
-        choices=("tokenizer", "ablation", "pretrain", "midtrain", "anneal", "sft", "pref", "rl", "all"),
+        choices=("tokenizer", "tokenizer_sweep", "ablation", "pretrain", "midtrain", "anneal", "sft", "pref", "rl", "all"),
         default="ablation",
     )
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--vocab-size", type=int, default=16384)
     p.add_argument("--stage1-ratio", type=float, default=0.8)
+    p.add_argument("--fineweb-repo", type=str, default=DEFAULT_FINEWEB_REPO)
+    p.add_argument("--dclm-repo", type=str, default=DEFAULT_DCLM_REPO)
+    p.add_argument("--cosmopedia-ratio", type=float, default=0.05)
     p.add_argument("--max-tokens", type=int, default=1_000_000_000)
     p.add_argument("--val-max-tokens", type=int, default=2_000_000)
     p.add_argument("--max-docs", type=int, default=200_000)
@@ -381,11 +420,72 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _run_tokenizer_sweep(
+    train_docs: list[str],
+    val_docs: list[str],
+    *,
+    vocab_size: int,
+    out: Path,
+) -> list[dict[str, Any]]:
+    import time
+    from trainlm.qna.tokenizer import QNA_SPECIAL_TOKENS
+
+    val_bytes = sum(len(d.encode("utf-8")) for d in val_docs)
+    rows: list[dict[str, Any]] = []
+    configs = (
+        ("bpe", None),
+        ("superbpe_0.80", 0.80),
+        ("superbpe_0.90", 0.90),
+    )
+    print(f"{'name':<16} {'vocab':>7} {'cross_ws':>9} {'sec':>7} {'bytes/tok':>10} {'special_ok':>11}")
+    for name, ratio in configs:
+        t0 = time.perf_counter()
+        if ratio is None:
+            tok = build_qna_bpe_tokenizer(
+                train_docs, vocab_size=vocab_size, min_frequency=2, output_dir=out / f"sweep_{name}"
+            )
+        else:
+            tok = build_qna_superbpe_tokenizer(
+                train_docs,
+                vocab_size=vocab_size,
+                stage1_ratio=ratio,
+                min_frequency=2,
+                output_dir=out / f"sweep_{name}",
+            )
+        elapsed = time.perf_counter() - t0
+        val_toks = sum(len(tok.encode(d, add_special_tokens=False)) for d in val_docs)
+        bpt = (val_bytes / val_toks) if val_toks > 0 else 0.0
+        cross_ws = sum(1 for t in tok.get_vocab() if "Ġ" in t[1:])
+        special_ok = all(len(tok.encode(st, add_special_tokens=False)) == 1 for st in QNA_SPECIAL_TOKENS)
+        row = {
+            "name": name,
+            "stage1_ratio": ratio,
+            "vocab_actual": len(tok),
+            "cross_ws_merges": cross_ws,
+            "seconds": round(elapsed, 3),
+            "bytes_per_token": round(bpt, 4),
+            "special_ok": special_ok,
+        }
+        rows.append(row)
+        print(
+            f"{name:<16} {row['vocab_actual']:>7d} {cross_ws:>9d} {elapsed:>7.2f} "
+            f"{bpt:>10.4f} {str(special_ok):>11}"
+        )
+    (out / "tokenizer_sweep.json").write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+    return rows
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     out = args.output_dir
     out.mkdir(parents=True, exist_ok=True)
     offline = bool(args.synthetic_smoke or args.mock_local_dir is not None)
+
+    sources = build_pretrain_sources(
+        fineweb_repo=args.fineweb_repo,
+        dclm_repo=args.dclm_repo,
+        cosmopedia_ratio=args.cosmopedia_ratio,
+    )
 
     vocab_size = 512 if (args.synthetic_smoke and args.vocab_size == 16384) else int(args.vocab_size)
     max_tokens = 25_000 if (args.synthetic_smoke and args.max_tokens == 1_000_000_000) else int(args.max_tokens)
@@ -397,7 +497,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.synthetic_smoke:
         all_docs = _synthetic_prose_docs(80, seed=args.seed)
     else:
-        all_docs = _stream_hf_pretrain_docs(args.max_docs, seed=args.seed)
+        all_docs = _stream_hf_pretrain_docs(args.max_docs, seed=args.seed, sources=sources)
 
     split_idx = max(1, int(len(all_docs) * 0.9))
     train_docs = all_docs[:split_idx]
@@ -415,9 +515,19 @@ def main(argv: list[str] | None = None) -> int:
         "stage": args.stage,
         "offline": offline,
         "vocab_size": vocab_size,
-        "pretrain_sources": list(PRETRAIN_SOURCES),
+        "stage1_ratio": float(args.stage1_ratio),
+        "cosmopedia_ratio": float(args.cosmopedia_ratio),
+        "pretrain_sources": list(sources),
         "midtrain_qa_sources": list(MIDTRAIN_QA_SOURCES),
     }
+
+    if args.stage == "tokenizer_sweep":
+        summary["tokenizer_sweep"] = _run_tokenizer_sweep(
+            train_docs, val_docs, vocab_size=vocab_size, out=out
+        )
+        (out / "build_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        print(f"[build_nano_data] stage=tokenizer_sweep offline={offline} -> {out}")
+        return 0
 
     # 1. Build tokenizers (bpe + superbpe)
     tok_bpe_dir = out / "tokenizer_bpe"
@@ -455,14 +565,20 @@ def main(argv: list[str] | None = None) -> int:
             val_docs, tok_sbpe, out / "shards_superbpe" / "val",
             vocab_size=vocab_size, max_tokens=val_max_tokens, tokens_per_shard=args.tokens_per_shard, prefix="val",
         )
-        # Save held-out val UTF-8 byte counts for exact BPB evaluation
+        # Save held-out val UTF-8 byte counts + raw SHA-1 proving exact raw-string parity
+        val_raw_sha1 = hashlib.sha1("\n".join(val_docs).encode("utf-8")).hexdigest()
+        val_utf8_bytes = sum(len(d.encode("utf-8")) for d in val_docs)
         (out / "val_meta.json").write_text(
             json.dumps(
                 {
                     "val_docs": len(val_docs),
-                    "val_utf8_bytes": sum(len(d.encode("utf-8")) for d in val_docs),
+                    "val_utf8_bytes": val_utf8_bytes,
+                    "val_raw_sha1": val_raw_sha1,
                     "bpe_val_bytes": summary["bpe_val"]["total_bytes"],
                     "superbpe_val_bytes": summary["superbpe_val"]["total_bytes"],
+                    "val_bytes_match": (
+                        summary["bpe_val"]["total_bytes"] == summary["superbpe_val"]["total_bytes"]
+                    ),
                 },
                 indent=2,
             ) + "\n",

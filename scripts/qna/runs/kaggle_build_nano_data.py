@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -27,6 +26,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Kaggle headless Nano-Loop data builder.")
     p.add_argument("--stage", default="ablation")
     p.add_argument("--vocab-size", type=int, default=16384)
+    p.add_argument("--stage1-ratio", type=float, default=0.8)
+    p.add_argument("--fineweb-repo", type=str, default="HuggingFaceFW/fineweb_edu_100BT")
+    p.add_argument("--dclm-repo", type=str, default="HuggingFaceFW/dclm_100BT")
+    p.add_argument("--cosmopedia-ratio", type=float, default=0.05)
     p.add_argument("--max-tokens", type=int, default=1_000_000_000)
     p.add_argument("--output-dir", type=Path, default=Path("/kaggle/working/nano_data"))
     p.add_argument("--hf-upload-repo", type=str, default=None)
@@ -44,6 +47,14 @@ def main(argv: list[str] | None = None) -> int:
         args.stage,
         "--vocab-size",
         str(args.vocab_size),
+        "--stage1-ratio",
+        str(args.stage1_ratio),
+        "--fineweb-repo",
+        args.fineweb_repo,
+        "--dclm-repo",
+        args.dclm_repo,
+        "--cosmopedia-ratio",
+        str(args.cosmopedia_ratio),
         "--max-tokens",
         str(args.max_tokens),
         "--output-dir",

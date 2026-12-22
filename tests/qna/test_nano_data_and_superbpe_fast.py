@@ -93,13 +93,79 @@ def test_build_nano_data_synthetic_smoke_and_train_stage_1step(tmp_path: Path) -
     )
 
 
-def test_kaggle_and_5090_launcher_syntax() -> None:
+def test_kaggle_and_launchers_syntax() -> None:
     subprocess.run(["bash", "-n", "scripts/qna/runs/run_nano_ablation_5090.sh"], check=True)
     subprocess.run(
         ["bash", "scripts/qna/runs/run_nano_ablation_5090.sh", "--dry-run"],
+        check=True,
+    )
+    subprocess.run(["bash", "-n", "scripts/qna/runs/run_nano_ablation_pro6000.sh"], check=True)
+    subprocess.run(
+        ["bash", "scripts/qna/runs/run_nano_ablation_pro6000.sh", "--mode", "bench", "--dry-run"],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "bash",
+            "scripts/qna/runs/run_nano_ablation_pro6000.sh",
+            "--mode",
+            "ablation",
+            "--mps-parallel",
+            "--dry-run",
+        ],
         check=True,
     )
     subprocess.run(
         [sys.executable, "-m", "py_compile", "scripts/qna/runs/kaggle_build_nano_data.py"],
         check=True,
     )
+
+
+def test_tokenizer_sweep_cosmopedia_ratio_and_val_parity(tmp_path: Path) -> None:
+    from scripts.qna.build_nano_data import build_pretrain_sources
+
+    s_default = build_pretrain_sources(cosmopedia_ratio=0.05)
+    assert len(s_default) == 3
+    assert abs(sum(float(x["weight"]) for x in s_default) - 1.0) < 1e-4
+
+    s_zero = build_pretrain_sources(cosmopedia_ratio=0.0)
+    assert len(s_zero) == 2
+    assert abs(float(s_zero[0]["weight"]) - 0.60) < 1e-6
+    assert abs(float(s_zero[1]["weight"]) - 0.40) < 1e-6
+
+    out_sweep = tmp_path / "sweep"
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/qna/build_nano_data.py",
+            "--stage",
+            "tokenizer_sweep",
+            "--synthetic-smoke",
+            "--cosmopedia-ratio",
+            "0.05",
+            "--output-dir",
+            str(out_sweep),
+        ],
+        check=True,
+    )
+    sweep_rows = json.loads((out_sweep / "tokenizer_sweep.json").read_text(encoding="utf-8"))
+    assert [r["name"] for r in sweep_rows] == ["bpe", "superbpe_0.80", "superbpe_0.90"]
+    assert all(r["special_ok"] for r in sweep_rows)
+
+    out_abl = tmp_path / "abl"
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/qna/build_nano_data.py",
+            "--stage",
+            "ablation",
+            "--synthetic-smoke",
+            "--output-dir",
+            str(out_abl),
+        ],
+        check=True,
+    )
+    val_meta = json.loads((out_abl / "val_meta.json").read_text(encoding="utf-8"))
+    assert val_meta["val_bytes_match"] is True
+    assert val_meta["bpe_val_bytes"] == val_meta["superbpe_val_bytes"] == val_meta["val_utf8_bytes"]
+    assert len(val_meta["val_raw_sha1"]) == 40
