@@ -169,3 +169,58 @@ def test_tokenizer_sweep_cosmopedia_ratio_and_val_parity(tmp_path: Path) -> None
     assert val_meta["val_bytes_match"] is True
     assert val_meta["bpe_val_bytes"] == val_meta["superbpe_val_bytes"] == val_meta["val_utf8_bytes"]
     assert len(val_meta["val_raw_sha1"]) == 40
+
+
+def test_cudagraph_mark_step_begin_hook_under_reduce_overhead(monkeypatch) -> None:
+    import torch
+    from types import SimpleNamespace
+    from trainlm.training.trainer import Trainer
+
+    calls: list[int] = []
+    monkeypatch.setattr(
+        torch.compiler,
+        "cudagraph_mark_step_begin",
+        lambda: calls.append(1),
+    )
+
+    dummy = SimpleNamespace(
+        _sigterm_event=SimpleNamespace(clear=lambda: None),
+        prepare=lambda: None,
+        state=SimpleNamespace(
+            transition=lambda *_: None,
+            is_training=False,
+            epoch=0,
+            mark_failed=lambda *_: None,
+        ),
+        _install_sigterm_handler=lambda: None,
+        _restore_sigterm_handler=lambda: None,
+        _initialize_global_token_budget=lambda: None,
+        model=SimpleNamespace(train=lambda: None),
+        runtime=SimpleNamespace(on_train_begin=lambda: None),
+        callback_handler=SimpleNamespace(
+            on_train_begin=lambda *_: None,
+            on_step_begin=lambda *_: None,
+            on_step_end=lambda *_: None,
+        ),
+        _start_performance_measurement=lambda: None,
+        control=SimpleNamespace(reset=lambda: None),
+        _train_step=lambda: None,
+        _epoch_end_pending=False,
+        _emit_step_metrics=lambda: None,
+        _run_scheduled_actions=lambda: None,
+        _finish_training=lambda: None,
+        config=SimpleNamespace(compile_mode="reduce-overhead"),
+    )
+    step_iter = iter([False, True])
+    dummy._should_stop = lambda: next(step_iter)
+
+    Trainer.train(dummy)  # type: ignore[arg-type]
+    assert calls == [1]
+
+    # When compile_mode != "reduce-overhead", hook must not be called.
+    calls.clear()
+    dummy.config = SimpleNamespace(compile_mode="default")
+    step_iter2 = iter([False, True])
+    dummy._should_stop = lambda: next(step_iter2)
+    Trainer.train(dummy)  # type: ignore[arg-type]
+    assert calls == []
