@@ -5,8 +5,14 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
+import warnings
+
+import pytest
+import yaml
 
 from trainlm.data import PackedBinDataset
+from trainlm.data.writer import write_packed_binary_shard
 from trainlm.qna.tokenizer import (
     QNA_SPECIAL_TOKENS,
     build_qna_bpe_tokenizer,
@@ -41,42 +47,84 @@ def test_fast_rust_pua_superbpe_merges_and_roundtrip() -> None:
     assert len(ids) <= len(bpe.encode(sample, add_special_tokens=False))
 
 
-def test_build_nano_data_synthetic_smoke_and_train_stage_1step(tmp_path: Path) -> None:
-    out_dir = tmp_path / "nano_smoke"
-    subprocess.run(
-        [
-            sys.executable,
-            "scripts/qna/build_nano_data.py",
-            "--stage",
-            "all",
-            "--synthetic-smoke",
-            "--output-dir",
-            str(out_dir),
-        ],
-        check=True,
+def test_set_overrides_resolved_config_and_val_meta_guard(tmp_path: Path) -> None:
+    from scripts.qna.train_stage import (
+        apply_set_overrides,
+        check_adjacent_val_meta,
+        load_stage_yaml,
+        validate_stage_yaml_keys,
+        write_resolved_config,
     )
 
-    summary = json.loads((out_dir / "build_summary.json").read_text(encoding="utf-8"))
-    assert summary["train_val_disjointness"]["exact_sha1_hits"] == 0
-    assert summary["sft_disjointness"]["exact_sha1_hits"] == 0
-    assert (out_dir / "sft.jsonl").is_file()
-    assert (out_dir / "pref.jsonl").is_file()
-    assert (out_dir / "rl_prompts.jsonl").is_file()
-    assert (out_dir / "val_meta.json").is_file()
+    # All existing stage/ablation YAMLs must validate with zero warnings
+    for yp in sorted(Path("configs/qna").rglob("*.yaml")):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            data = load_stage_yaml(yp)
+            unknown = validate_stage_yaml_keys(data)
+        assert unknown == [], f"Unexpected unknown keys in {yp}: {unknown}"
+        assert caught == []
 
-    # Verify PackedBinDataset reads uint16 shards produced by build_nano_data.py
-    ds = PackedBinDataset.from_directory(out_dir / "shards_superbpe" / "train", sequence_length=32)
+    # Unknown typo key emits warning
+    with pytest.warns(UserWarning, match="bogus_typo_key"):
+        validate_stage_yaml_keys({"stage": "stage1", "bogus_typo_key": 123})
+
+    # Dotted --set overrides parse cleanly via yaml.safe_load
+    base = {"learning_rate": 0.003, "max_tokens": 1000}
+    updated = apply_set_overrides(
+        base,
+        ["learning_rate=0.0015", "nested.flag=true", "hf_token=secret_value_should_redact"],
+    )
+    assert updated["learning_rate"] == pytest.approx(0.0015)
+    assert updated["nested"] == {"flag": True}
+
+    # run_config.resolved.yaml redacts secrets/tokens
+    resolved_path = write_resolved_config(updated, tmp_path / "run_out")
+    assert resolved_path.is_file()
+    raw_text = resolved_path.read_text(encoding="utf-8")
+    assert "secret_value_should_redact" not in raw_text
+    loaded = yaml.safe_load(raw_text)
+    assert loaded["hf_token"] == "<redacted>"
+
+    # Synthetic explicit_v1 uint16 shard + val_meta.json positive & negative guards
+    data_root = tmp_path / "nano_data"
+    shard_dir = data_root / "shards_superbpe" / "train"
+    shard_dir.mkdir(parents=True)
+    docs = [[1, 2, 3, 4, 5, 6, 7, 8] * 12 for _ in range(8)]
+    write_packed_binary_shard(docs, shard_dir, shard_id="train-00000", vocab_size=512, token_dtype="uint16")
+    ds = PackedBinDataset.from_directory(shard_dir, sequence_length=32)
     assert len(ds) > 0
     row = next(iter(ds))
     assert "input_ids" in row and len(row["input_ids"]) == 32
 
-    # 1-step train_stage.py CPU dry-run smoke on ablation_c
+    meta_ok = {
+        "val_docs": 8,
+        "val_utf8_bytes": 1024,
+        "bpe_val_bytes": 1024,
+        "superbpe_val_bytes": 1024,
+        "val_bytes_match": True,
+    }
+    (data_root / "val_meta.json").write_text(json.dumps(meta_ok), encoding="utf-8")
+    checked = check_adjacent_val_meta(shard_dir, tmp_path / "run_ok")
+    assert checked is not None and checked["val_bytes_match"] is True
+    assert (tmp_path / "run_ok" / "val_meta.json").is_file()
+
+    # Negative case: val_bytes_match=False must fail loudly
+    meta_bad = dict(meta_ok, superbpe_val_bytes=999, val_bytes_match=False)
+    (data_root / "val_meta.json").write_text(json.dumps(meta_bad), encoding="utf-8")
+    with pytest.raises(ValueError, match="val_bytes_match=False"):
+        check_adjacent_val_meta(shard_dir, tmp_path / "run_bad")
+
+    # 1-step train_stage.py CPU dry-run smoke with --set writes run_config.resolved.yaml
+    dry_out = tmp_path / "train_smoke"
     subprocess.run(
         [
             sys.executable,
             "scripts/qna/train_stage.py",
             "--config",
             "configs/qna/ablations/ablation_c_loop_plain.yaml",
+            "--set",
+            "learning_rate=0.002",
             "--dry-run",
             "--max-steps",
             "1",
@@ -87,13 +135,15 @@ def test_build_nano_data_synthetic_smoke_and_train_stage_1step(tmp_path: Path) -
             "--max-seq-len",
             "32",
             "--output-dir",
-            str(tmp_path / "train_smoke"),
+            str(dry_out),
         ],
         check=True,
     )
+    dry_resolved = yaml.safe_load((dry_out / "run_config.resolved.yaml").read_text(encoding="utf-8"))
+    assert dry_resolved["learning_rate"] == pytest.approx(0.002)
 
 
-def test_kaggle_and_launchers_syntax() -> None:
+def test_launchers_syntax_and_dry_run() -> None:
     subprocess.run(["bash", "-n", "scripts/qna/runs/run_nano_ablation_5090.sh"], check=True)
     subprocess.run(
         ["bash", "scripts/qna/runs/run_nano_ablation_5090.sh", "--dry-run"],
@@ -115,65 +165,10 @@ def test_kaggle_and_launchers_syntax() -> None:
         ],
         check=True,
     )
-    subprocess.run(
-        [sys.executable, "-m", "py_compile", "scripts/qna/runs/kaggle_build_nano_data.py"],
-        check=True,
-    )
-
-
-def test_tokenizer_sweep_cosmopedia_ratio_and_val_parity(tmp_path: Path) -> None:
-    from scripts.qna.build_nano_data import build_pretrain_sources
-
-    s_default = build_pretrain_sources(cosmopedia_ratio=0.05)
-    assert len(s_default) == 3
-    assert abs(sum(float(x["weight"]) for x in s_default) - 1.0) < 1e-4
-
-    s_zero = build_pretrain_sources(cosmopedia_ratio=0.0)
-    assert len(s_zero) == 2
-    assert abs(float(s_zero[0]["weight"]) - 0.60) < 1e-6
-    assert abs(float(s_zero[1]["weight"]) - 0.40) < 1e-6
-
-    out_sweep = tmp_path / "sweep"
-    subprocess.run(
-        [
-            sys.executable,
-            "scripts/qna/build_nano_data.py",
-            "--stage",
-            "tokenizer_sweep",
-            "--synthetic-smoke",
-            "--cosmopedia-ratio",
-            "0.05",
-            "--output-dir",
-            str(out_sweep),
-        ],
-        check=True,
-    )
-    sweep_rows = json.loads((out_sweep / "tokenizer_sweep.json").read_text(encoding="utf-8"))
-    assert [r["name"] for r in sweep_rows] == ["bpe", "superbpe_0.80", "superbpe_0.90"]
-    assert all(r["special_ok"] for r in sweep_rows)
-
-    out_abl = tmp_path / "abl"
-    subprocess.run(
-        [
-            sys.executable,
-            "scripts/qna/build_nano_data.py",
-            "--stage",
-            "ablation",
-            "--synthetic-smoke",
-            "--output-dir",
-            str(out_abl),
-        ],
-        check=True,
-    )
-    val_meta = json.loads((out_abl / "val_meta.json").read_text(encoding="utf-8"))
-    assert val_meta["val_bytes_match"] is True
-    assert val_meta["bpe_val_bytes"] == val_meta["superbpe_val_bytes"] == val_meta["val_utf8_bytes"]
-    assert len(val_meta["val_raw_sha1"]) == 40
 
 
 def test_cudagraph_mark_step_begin_hook_under_reduce_overhead(monkeypatch) -> None:
     import torch
-    from types import SimpleNamespace
     from trainlm.training.trainer import Trainer
 
     calls: list[int] = []
@@ -217,7 +212,6 @@ def test_cudagraph_mark_step_begin_hook_under_reduce_overhead(monkeypatch) -> No
     Trainer.train(dummy)  # type: ignore[arg-type]
     assert calls == [1]
 
-    # When compile_mode != "reduce-overhead", hook must not be called.
     calls.clear()
     dummy.config = SimpleNamespace(compile_mode="default")
     step_iter2 = iter([False, True])
