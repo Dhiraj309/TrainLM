@@ -2,15 +2,17 @@
 set -euo pipefail
 
 # Sequential 1x RTX 5090 Nano-Loop 4/5-way ablation launcher.
-# Computes held-out loss AND bits-per-byte (BPB) so BPE vs SuperBPE compare fairly.
+# Aligned with DataClean's artifact contract (Dhiraj45/nano-ablation-1b @ nano_1b).
 
 DRY_RUN=0
 ARMS="a_iso_46m,b_superbpe,c_loop_plain,d_loop_upgraded,a_base_bpe"
 TOKENS=1000000000
 DATA_ROOT="data/nano_ablation"
 OUT_ROOT="runs/nano_ablation_5090"
-HF_DATA_REPO=""
-HF_OUT_REPO=""
+HF_DATA_REPO="Dhiraj45/nano-ablation-1b"
+HF_DATA_PREFIX="nano_1b"
+HF_OUT_REPO="Dhiraj45/trainlm-nano-ablation-runs"
+SKIP_DOWNLOAD=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -38,9 +40,17 @@ while [[ $# -gt 0 ]]; do
       HF_DATA_REPO="$2"
       shift 2
       ;;
+    --hf-data-prefix)
+      HF_DATA_PREFIX="$2"
+      shift 2
+      ;;
     --hf-out-repo)
       HF_OUT_REPO="$2"
       shift 2
+      ;;
+    --skip-download)
+      SKIP_DOWNLOAD=1
+      shift
       ;;
     *)
       echo "Unknown flag: $1" >&2
@@ -56,13 +66,109 @@ run_cmd() {
   fi
 }
 
+decompress_zst_shards() {
+  local root="$1"
+  echo "[run_nano_ablation_5090] Decompressing any .bin.zst shards under $root (idempotent)"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[run_nano_ablation_5090] (dry-run) would decompress *.bin.zst -> *.bin keeping .manifest.json and .documents.u64 aligned"
+    return 0
+  fi
+  python3 - "$root" <<'PY'
+import shutil, subprocess, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+zst_files = sorted(root.rglob("*.bin.zst"))
+if not zst_files:
+    print("[decompress] No .bin.zst files found.")
+    sys.exit(0)
+
+has_zstd_cli = shutil.which("zstd") is not None
+for zf in zst_files:
+    out_bin = zf.with_suffix("")
+    if out_bin.is_file() and out_bin.stat().st_size > 0:
+        continue
+    if has_zstd_cli:
+        subprocess.run(["zstd", "-d", "--keep", "-f", str(zf), "-o", str(out_bin)], check=True)
+    else:
+        try:
+            import zstandard  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                f"Found {zf} but neither 'zstd' CLI nor Python 'zstandard' is installed."
+            ) from exc
+        dctx = zstandard.ZstdDecompressor()
+        with zf.open("rb") as src, out_bin.open("wb") as dst:
+            dctx.copy_stream(src, dst)
+    print(f"[decompress] {zf} -> {out_bin}")
+PY
+}
+
+verify_val_meta() {
+  local root="$1"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[run_nano_ablation_5090] (dry-run) would verify val_bytes_match=true in $root/val_meta.json"
+    return 0
+  fi
+  python3 - "$root" <<'PY'
+import json, sys
+from pathlib import Path
+
+meta_path = Path(sys.argv[1]) / "val_meta.json"
+if not meta_path.is_file():
+    print(f"[val_meta] Warning: {meta_path} not found.")
+    sys.exit(0)
+meta = json.loads(meta_path.read_text(encoding="utf-8"))
+if meta.get("val_bytes_match") is not True:
+    raise RuntimeError(
+        f"val_meta.json check failed: val_bytes_match={meta.get('val_bytes_match')!r}"
+    )
+print(f"[val_meta] OK: val_bytes_match=True (utf8_bytes={meta.get('val_utf8_bytes')})")
+PY
+}
+
 mkdir -p "$OUT_ROOT"
 
-if [[ -n "$HF_DATA_REPO" ]]; then
-  run_cmd python3 -c "from huggingface_hub import snapshot_download; snapshot_download('$HF_DATA_REPO', repo_type='dataset', local_dir='$DATA_ROOT')"
+if [[ "$SKIP_DOWNLOAD" -eq 0 && -n "$HF_DATA_REPO" ]]; then
+  echo "[run_nano_ablation_5090] Pulling $HF_DATA_REPO (prefix=$HF_DATA_PREFIX) -> $DATA_ROOT"
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    python3 - "$HF_DATA_REPO" "$HF_DATA_PREFIX" "$DATA_ROOT" <<'PY'
+import shutil, sys
+from pathlib import Path
+from huggingface_hub import snapshot_download
+
+repo, prefix, dest = sys.argv[1], sys.argv[2].strip("/"), Path(sys.argv[3])
+patterns = [
+    f"{prefix}/shards_bpe/*",
+    f"{prefix}/shards_bpe/**/*",
+    f"{prefix}/shards_superbpe/*",
+    f"{prefix}/shards_superbpe/**/*",
+    f"{prefix}/tokenizer_bpe/*",
+    f"{prefix}/tokenizer_superbpe/*",
+    f"{prefix}/val_meta.json",
+    f"{prefix}/filter_stats.json",
+    f"{prefix}/tokenizer_sweep.json",
+    f"{prefix}/run_config.resolved.yaml",
+] if prefix else None
+local_snap = Path(snapshot_download(repo, repo_type="dataset", allow_patterns=patterns))
+src_root = (local_snap / prefix) if prefix and (local_snap / prefix).is_dir() else local_snap
+dest.mkdir(parents=True, exist_ok=True)
+for item in src_root.iterdir():
+    target = dest / item.name
+    if item.is_dir():
+        shutil.copytree(item, target, dirs_exist_ok=True)
+    else:
+        shutil.copy2(item, target)
+print(f"[download] Synced {src_root} -> {dest}")
+PY
+  else
+    echo "[run_nano_ablation_5090] (dry-run) snapshot_download $HF_DATA_REPO ($HF_DATA_PREFIX) -> $DATA_ROOT"
+  fi
+  decompress_zst_shards "$DATA_ROOT"
 fi
 
-# 1. Quick 3-minute throughput probe on ablation_c
+verify_val_meta "$DATA_ROOT"
+
 echo "[run_nano_ablation_5090] Step 1: throughput probe on ablation_c_loop_plain"
 run_cmd python3 scripts/qna/train_stage.py \
   --config configs/qna/ablations/ablation_c_loop_plain.yaml \
@@ -71,7 +177,6 @@ run_cmd python3 scripts/qna/train_stage.py \
   --max-tokens 2000000 \
   --logging-steps 10
 
-# 2. Run requested ablation arms sequentially
 IFS=',' read -r -a ARM_LIST <<< "$ARMS"
 for arm in "${ARM_LIST[@]}"; do
   cfg="configs/qna/ablations/ablation_${arm}.yaml"
@@ -81,10 +186,8 @@ for arm in "${ARM_LIST[@]}"; do
   fi
   if [[ "$arm" == "a_base_bpe" ]]; then
     shard_dir="$DATA_ROOT/shards_bpe/train"
-    val_dir="$DATA_ROOT/shards_bpe/val"
   else
     shard_dir="$DATA_ROOT/shards_superbpe/train"
-    val_dir="$DATA_ROOT/shards_superbpe/val"
   fi
   out_dir="$OUT_ROOT/ablation_${arm}"
   echo "[run_nano_ablation_5090] Running arm=$arm ($cfg) -> $out_dir"
@@ -97,7 +200,6 @@ for arm in "${ARM_LIST[@]}"; do
     --save-steps 2000
 done
 
-# 3. Smoke-test Android Qwen3 export on ablation_c if trained
 if [[ -d "$OUT_ROOT/ablation_c_loop_plain/final_model" || "$DRY_RUN" -eq 1 ]]; then
   run_cmd python3 scripts/qna/export_android.py \
     --src-dir "$OUT_ROOT/ablation_c_loop_plain/final_model" \
@@ -105,7 +207,6 @@ if [[ -d "$OUT_ROOT/ablation_c_loop_plain/final_model" || "$DRY_RUN" -eq 1 ]]; t
     --target-arch qwen3
 fi
 
-# 4. Write ablation summary JSON (BPB helper reads val_meta.json UTF-8 bytes)
 if [[ "$DRY_RUN" -eq 0 ]]; then
   PYTHONPATH=src python3 -c "
 import json, math
@@ -113,7 +214,14 @@ from pathlib import Path
 out_root = Path('$OUT_ROOT')
 val_meta_p = Path('$DATA_ROOT/val_meta.json')
 val_meta = json.loads(val_meta_p.read_text()) if val_meta_p.is_file() else {}
-summary = {'tokens_per_arm': int('$TOKENS'), 'val_meta': val_meta, 'arms': {}}
+summary = {
+    'hardware': 'RTX 5090 (32 GB)',
+    'hf_data_repo': '$HF_DATA_REPO',
+    'hf_data_prefix': '$HF_DATA_PREFIX',
+    'tokens_per_arm': int('$TOKENS'),
+    'val_meta': val_meta,
+    'arms': {},
+}
 for arm in '$ARMS'.split(','):
     mpath = out_root / f'ablation_{arm}' / 'metrics.jsonl'
     last = {}
@@ -122,14 +230,15 @@ for arm in '$ARMS'.split(','):
         if lines:
             last = json.loads(lines[-1])
     loss = last.get('loss')
-    entry = {'last_loss': loss, 'last_step': last.get('step')}
-    if isinstance(loss, (int, float)) and val_meta:
-        tok_key = 'bpe_val_bytes' if arm == 'a_base_bpe' else 'superbpe_val_bytes'
-        val_bytes = val_meta.get(tok_key) or val_meta.get('val_utf8_bytes')
-        if val_bytes:
-            # Approximate BPB conversion when tokens/bytes ratio is recorded
-            entry['val_utf8_bytes'] = val_bytes
-            entry['bpb_formula'] = 'loss / ln(2) / bytes_per_token'
+    tok_key = 'bpe_val_bytes' if arm == 'a_base_bpe' else 'superbpe_val_bytes'
+    val_bytes = val_meta.get(tok_key) or val_meta.get('val_utf8_bytes')
+    tok_count_key = 'bpe_val_tokens' if arm == 'a_base_bpe' else 'superbpe_val_tokens'
+    val_tokens = val_meta.get(tok_count_key)
+    entry = {'last_loss': loss, 'last_step': last.get('step'), 'val_bytes': val_bytes}
+    if isinstance(loss, (int, float)) and val_bytes and val_tokens:
+        bpt = float(val_bytes) / float(val_tokens)
+        entry['bytes_per_token'] = round(bpt, 4)
+        entry['approx_bpb'] = round(float(loss) / math.log(2.0) / bpt, 4)
     summary['arms'][arm] = entry
 (out_root / 'ablation_summary.json').write_text(json.dumps(summary, indent=2) + '\n')
 print('[run_nano_ablation_5090] Wrote ablation_summary.json')
@@ -138,7 +247,6 @@ else
   echo "[run_nano_ablation_5090] (dry-run) would write $OUT_ROOT/ablation_summary.json"
 fi
 
-# 5. Optional HF upload
 if [[ -n "$HF_OUT_REPO" ]]; then
   run_cmd python3 -c "from huggingface_hub import HfApi; api = HfApi(); api.create_repo('$HF_OUT_REPO', repo_type='model', private=True, exist_ok=True); api.upload_folder(folder_path='$OUT_ROOT', repo_id='$HF_OUT_REPO', repo_type='model')"
 fi

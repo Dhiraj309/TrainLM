@@ -49,12 +49,132 @@ def load_stage_yaml(path: str | Path) -> dict[str, Any]:
     return dict(data)
 
 
+_KNOWN_STAGE_YAML_KEYS: frozenset[str] = frozenset(
+    {
+        "arch_preset", "arloop_window", "batch_size", "beta", "bf16",
+        "clip_high", "clip_low", "compile_mode", "data_dir", "data_format",
+        "distributed_strategy", "dtype", "dynamic_sampling", "ema_decay",
+        "gradient_accumulation_steps", "group_size", "grpo_learning_rate",
+        "intermediate_size", "kl_beta", "kv_cache_mode", "learning_rate",
+        "logging_steps", "logits_chunk_size", "loop_stochastic_depth",
+        "loss_implementation", "loss_rematerialization", "lr_scheduler_type",
+        "max_candidate_multiplier", "max_grad_norm", "max_length",
+        "max_new_tokens", "max_steps", "max_tokens", "max_tool_hops",
+        "min_lr_ratio", "mlp_activation", "mode", "num_loop_iterations",
+        "num_train_epochs", "optim", "overlong_penalty",
+        "pack_doc_boundary_mask", "per_device_train_batch_size",
+        "ref_offload_to_cpu", "rope_theta", "save_steps", "save_strategy",
+        "save_total_limit", "selective_op_sac", "sequence_length",
+        "simpo_gamma", "stage", "temperature", "tokenizer_mode",
+        "torch_compile", "torch_compile_mode", "tpu_compile_cache_dir",
+        "train_max_loops", "train_min_loops", "use_arloop",
+        "use_input_injection", "use_value_embeddings", "value_embed_dim_mode",
+        "val_dir", "vocab_size", "warmup_ratio", "warmup_steps",
+        "weight_decay", "wsd_decay_style", "wsd_stable_fraction",
+        "z_loss_weight",
+    }
+)
+
+
+_SECRET_KEY_PARTS = ("token", "secret", "password", "api_key")
+
+
+def apply_set_overrides(cfg: dict[str, Any], overrides: list[str] | None) -> dict[str, Any]:
+    """Apply repeatable dotted ``key=value`` overrides parsed via ``yaml.safe_load``."""
+    import yaml
+
+    out = dict(cfg)
+    for item in overrides or ():
+        if "=" not in item:
+            raise ValueError(f"Invalid --set override {item!r}; expected key=value.")
+        raw_key, raw_val = item.split("=", 1)
+        key_path = raw_key.strip()
+        if not key_path:
+            raise ValueError(f"Empty key in --set override {item!r}.")
+        val = yaml.safe_load(raw_val)
+        parts = key_path.split(".")
+        cursor = out
+        for seg in parts[:-1]:
+            if seg not in cursor or not isinstance(cursor[seg], dict):
+                cursor[seg] = {}
+            cursor = cursor[seg]
+        cursor[parts[-1]] = val
+    return out
+
+
+def validate_stage_yaml_keys(cfg: dict[str, Any]) -> list[str]:
+    """Warn gently on unknown top-level config keys (returns unknown key list)."""
+    import warnings
+
+    unknown = sorted(k for k in cfg.keys() if k not in _KNOWN_STAGE_YAML_KEYS)
+    if unknown:
+        warnings.warn(
+            f"Unknown top-level config key(s) in stage YAML: {unknown}",
+            UserWarning,
+            stacklevel=2,
+        )
+    return unknown
+
+
+def _redact_secrets(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            k: ("<redacted>" if any(p in str(k).lower() for p in _SECRET_KEY_PARTS) else _redact_secrets(v))
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_redact_secrets(x) for x in obj]
+    return obj
+
+
+def write_resolved_config(cfg: dict[str, Any], out_root: Path) -> Path:
+    """Write ``run_config.resolved.yaml`` (redacting any secret/token keys)."""
+    import yaml
+
+    out_root.mkdir(parents=True, exist_ok=True)
+    target = out_root / "run_config.resolved.yaml"
+    safe_cfg = _redact_secrets(cfg)
+    target.write_text(yaml.safe_dump(safe_cfg, sort_keys=True), encoding="utf-8")
+    return target
+
+
+def check_adjacent_val_meta(data_dir: str | Path | None, out_root: Path | None = None) -> dict[str, Any] | None:
+    """Locate adjacent ``val_meta.json``, copy to ``out_root`` if given, and fail if ``val_bytes_match`` is False."""
+    import json
+
+    if data_dir is None:
+        return None
+    d = Path(data_dir)
+    for candidate in (d / "val_meta.json", d.parent / "val_meta.json", d.parent.parent / "val_meta.json"):
+        if candidate.is_file():
+            meta = json.loads(candidate.read_text(encoding="utf-8"))
+            if isinstance(meta, dict) and meta.get("val_bytes_match") is False:
+                raise ValueError(
+                    f"val_meta.json at {candidate} reports val_bytes_match=False "
+                    f"(bpe_val_bytes={meta.get('bpe_val_bytes')}, "
+                    f"superbpe_val_bytes={meta.get('superbpe_val_bytes')}). "
+                    "Refusing comparative BPB run on mismatched held-out shards."
+                )
+            if out_root is not None:
+                out_root.mkdir(parents=True, exist_ok=True)
+                (out_root / "val_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+            return meta if isinstance(meta, dict) else None
+    return None
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run Q&A Stage 1/2/3 training with TrainLMTrainer."
     )
     parser.add_argument("--stage", default="stage1", choices=("stage1", "stage2", "stage3"))
     parser.add_argument("--config", default=None, help="Path to YAML config under configs/qna/.")
+    parser.add_argument(
+        "--set",
+        dest="set_overrides",
+        action="append",
+        default=[],
+        help="Dotted key=value YAML override applied on top of --config (repeatable).",
+    )
     parser.add_argument("--arch-preset", default=None, choices=QNA_ARCH_PRESETS)
     parser.add_argument("--vocab-size", type=int, default=None)
     parser.add_argument(
@@ -498,6 +618,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     cfg_path = Path(args.config) if args.config else DEFAULT_STAGE_CONFIGS[args.stage]
     cfg = load_stage_yaml(cfg_path)
+    if args.set_overrides:
+        cfg = apply_set_overrides(cfg, args.set_overrides)
+    validate_stage_yaml_keys(cfg)
     arch_preset = str(args.arch_preset or cfg.get("arch_preset", "trainlm_qna_85m"))
     if args.vocab_size is not None:
         vocab_size = int(args.vocab_size)
@@ -583,6 +706,8 @@ def main(argv: list[str] | None = None) -> int:
                 callbacks=callbacks,
             )
             state = trainer.train()
+            if args.output_dir is not None:
+                write_resolved_config(cfg, Path(args.output_dir))
             print(
                 f"[qna-train:{args.stage}:dry-run] arch={arch_preset} step={state.step} loss={state.loss}",
                 flush=True,
@@ -595,6 +720,8 @@ def main(argv: list[str] | None = None) -> int:
     accel_kind = detect_accelerator_kind()
     output_dir = args.output_dir or f"runs/qna_{args.stage}_{arch_preset}"
     out_root = Path(output_dir)
+    check_adjacent_val_meta(args.data_dir, out_root)
+    write_resolved_config(cfg, out_root)
 
     def _has_local_ckpt(root: Path) -> bool:
         return any(
