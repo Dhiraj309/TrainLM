@@ -171,7 +171,6 @@ def build_qna_superbpe_tokenizer(
     if not (0.1 <= float(stage1_ratio) <= 0.99):
         raise ValueError("stage1_ratio must be in [0.1, 0.99].")
     try:
-        from collections import Counter
         from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers, trainers
         from transformers import PreTrainedTokenizerFast
     except ImportError as exc:
@@ -207,49 +206,73 @@ def build_qna_superbpe_tokenizer(
         for m in raw_merges
     ]
 
-    # Stage 2: relax whitespace barrier (pre-tokenize each doc as one ByteLevel stream)
-    # and continue incremental BPE merges seeded from Stage 1's vocab & merges.
+    # Stage 2: relax whitespace barrier and train remaining merges in Rust by mapping
+    # each non-special Stage-1 token ID to a unique Supplementary PUA-A codepoint
+    # (U+F0000 + tid), splitting only on special tokens / newlines so merges never
+    # absorb special tokens.
+    PUA_BASE = 0xF0000
     special_set = set(QNA_SPECIAL_TOKENS)
-    doc_tokens: list[list[str]] = []
+    special_id_set = {vocab[tok] for tok in QNA_SPECIAL_TOKENS if tok in vocab}
+    id_to_tok: dict[int, str] = {tid: tok for tok, tid in vocab.items()}
+
+    pua_segments: list[str] = []
+    present_pua: set[str] = set()
+    # Split on special tokens and newlines before PUA encoding so multi-word spans
+    # within a paragraph/turn can merge freely without crossing special boundaries.
     for doc in corpus:
         enc = s1_backend.encode(doc, add_special_tokens=False)
-        toks = [t for t in enc.tokens if t not in special_set]
-        if len(toks) >= 2:
-            doc_tokens.append(toks)
+        seg: list[str] = []
+        for tid, tok_str in zip(enc.ids, enc.tokens):
+            if tid in special_id_set or tok_str in special_set:
+                if len(seg) >= 2:
+                    pua_segments.append("".join(seg))
+                seg = []
+                continue
+            ch = chr(PUA_BASE + tid)
+            seg.append(ch)
+            present_pua.add(ch)
+            # Break segment at newline tokens (ByteLevel maps '\n' to 'Ċ')
+            if "Ċ" in tok_str:
+                if len(seg) >= 2:
+                    pua_segments.append("".join(seg))
+                seg = []
+        if len(seg) >= 2:
+            pua_segments.append("".join(seg))
 
-    min_freq = max(1, int(min_frequency))
-    while len(vocab) < vocab_size:
-        pair_counts: Counter[tuple[str, str]] = Counter()
-        for toks in doc_tokens:
-            for i in range(len(toks) - 1):
-                pair_counts[(toks[i], toks[i + 1])] += 1
-        if not pair_counts:
-            break
-        best_pair, best_freq = pair_counts.most_common(1)[0]
-        if best_freq < min_freq:
-            break
-        merged = best_pair[0] + best_pair[1]
-        if merged in vocab:
-            # Avoid infinite loop if token already exists
-            break
-        vocab[merged] = len(vocab)
-        merges.append(best_pair)
-        a, b = best_pair
-        new_docs: list[list[str]] = []
-        for toks in doc_tokens:
-            out: list[str] = []
-            i = 0
-            n = len(toks)
-            while i < n:
-                if i < n - 1 and toks[i] == a and toks[i + 1] == b:
-                    out.append(merged)
-                    i += 2
-                else:
-                    out.append(toks[i])
-                    i += 1
-            if len(out) >= 2:
-                new_docs.append(out)
-        doc_tokens = new_docs
+    num_new_merges = max(0, vocab_size - len(vocab))
+    if pua_segments and num_new_merges > 0:
+        s2_rust = Tokenizer(models.BPE())
+        # No regex splitting on spaces/punctuation: PUA codepoints form a single unit.
+        s2_rust.pre_tokenizer = pre_tokenizers.Split(pattern="\n", behavior="removed")
+        s2_rust_trainer = trainers.BpeTrainer(
+            vocab_size=len(present_pua) + num_new_merges,
+            min_frequency=max(1, int(min_frequency)),
+            initial_alphabet=sorted(present_pua),
+        )
+        s2_rust.train_from_iterator(pua_segments, trainer=s2_rust_trainer)
+
+        s2_rust_json = json.loads(s2_rust.to_str())
+        s2_raw_merges = s2_rust_json["model"]["merges"]
+        pua_to_tok: dict[str, str] = {
+            chr(PUA_BASE + tid): tok_str for tid, tok_str in id_to_tok.items()
+        }
+        for raw_m in s2_raw_merges:
+            if len(vocab) >= vocab_size:
+                break
+            if isinstance(raw_m, str):
+                pa, pb = raw_m.split(" ", 1)
+            else:
+                pa, pb = raw_m[0], raw_m[1]
+            tok_a = pua_to_tok.get(pa)
+            tok_b = pua_to_tok.get(pb)
+            if tok_a is None or tok_b is None:
+                continue
+            merged_tok = tok_a + tok_b
+            pua_to_tok[pa + pb] = merged_tok
+            if merged_tok in vocab or merged_tok in special_set:
+                continue
+            vocab[merged_tok] = len(vocab)
+            merges.append((tok_a, tok_b))
 
     s2_backend = Tokenizer(models.BPE(vocab=vocab, merges=merges, unk_token=UNK_TOKEN))
     s2_backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
