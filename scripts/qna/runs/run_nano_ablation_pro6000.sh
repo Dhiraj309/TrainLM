@@ -79,9 +79,9 @@ run_cmd() {
 
 decompress_zst_shards() {
   local root="$1"
-  echo "[run_nano_ablation_pro6000] Decompressing any .bin.zst shards under $root (idempotent)"
+  echo "[run_nano_ablation_pro6000] Decompressing any *.zst shards/indexes (*.bin.zst, *.documents.u64.zst) under $root (idempotent)"
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[run_nano_ablation_pro6000] (dry-run) would decompress *.bin.zst -> *.bin keeping .manifest.json and .documents.u64 aligned"
+    echo "[run_nano_ablation_pro6000] (dry-run) would decompress *.zst (*.bin.zst, *.documents.u64.zst) -> raw files keeping .manifest.json aligned"
     return 0
   fi
   python3 - "$root" <<'PY'
@@ -89,18 +89,18 @@ import shutil, subprocess, sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
-zst_files = sorted(root.rglob("*.bin.zst"))
+zst_files = sorted(root.rglob("*.zst"))
 if not zst_files:
-    print("[decompress] No .bin.zst files found.")
+    print("[decompress] No *.zst files found.")
     sys.exit(0)
 
 has_zstd_cli = shutil.which("zstd") is not None
 for zf in zst_files:
-    out_bin = zf.with_suffix("")  # strip .zst -> .bin
-    if out_bin.is_file() and out_bin.stat().st_size > 0:
+    out_file = zf.with_suffix("")  # strip .zst -> .bin or .documents.u64
+    if out_file.is_file() and out_file.stat().st_size > 0:
         continue
     if has_zstd_cli:
-        subprocess.run(["zstd", "-d", "--keep", "-f", str(zf), "-o", str(out_bin)], check=True)
+        subprocess.run(["zstd", "-d", "--keep", "-f", str(zf), "-o", str(out_file)], check=True)
     else:
         try:
             import zstandard  # type: ignore[import-not-found]
@@ -109,9 +109,9 @@ for zf in zst_files:
                 f"Found {zf} but neither 'zstd' CLI nor Python 'zstandard' is installed."
             ) from exc
         dctx = zstandard.ZstdDecompressor()
-        with zf.open("rb") as src, out_bin.open("wb") as dst:
+        with zf.open("rb") as src, out_file.open("wb") as dst:
             dctx.copy_stream(src, dst)
-    print(f"[decompress] {zf} -> {out_bin}")
+    print(f"[decompress] {zf} -> {out_file}")
 PY
 }
 
