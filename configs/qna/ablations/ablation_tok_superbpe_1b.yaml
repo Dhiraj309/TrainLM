@@ -1,0 +1,35 @@
+# Matched 1B tokenizer ablation — SuperBPE stage1_ratio=0.90 (train_00004..train_00023)
+# Remote train/manifest.json only listed 4 entries and shards 02-03 are missing;
+# rebuild from per-shard train_*.manifest.json for indices 4..23 (= 1,000,001,926 tokens).
+stage: stage1
+arch_preset: trainlm_nano_loop_47m
+vocab_size: 16384
+sequence_length: 2048
+max_tokens: 1000000000
+batch_size: 16
+gradient_accumulation_steps: 4
+optim: muon
+learning_rate: 0.003
+lr_scheduler_type: wsd
+warmup_ratio: 0.01
+min_lr_ratio: 0.1
+weight_decay: 0.1
+use_input_injection: true
+selective_op_sac: true
+torch_compile: true
+compile_mode: regional
+dtype: bf16
+data_format: uint16
+tokenizer_mode: superbpe
+data_dir: data/nano_ablation/shards_superbpe/train
+val_dir: data/nano_ablation/shards_superbpe/val
+save_steps: 2000
+logging_steps: 25
+# Matched ablation metadata (consumed by ablation runner / telemetry):
+# seed: 42
+# shard_range: [4, 23]  (20 shards, 1,000,001,926 tokens)
+# bytes_per_token: 4.9265
+# eval_every_tokens: 50000000
+# drop_last_eval: false
+# val_utf8_bytes: 1046876
+# val_doc_count: 191
