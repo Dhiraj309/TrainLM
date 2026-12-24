@@ -111,6 +111,7 @@ class PackedBinDataset(IterableDataset):
         *,
         sequence_length: int,
         manifest_pattern: str = "*.manifest.json",
+        shard_indices: Iterable[int] | None = None,
         **partition: Any,
     ) -> "PackedBinDataset":
         if is_gcs_uri(directory):
@@ -128,6 +129,24 @@ class PackedBinDataset(IterableDataset):
             raise FileNotFoundError(
                 f"No packed shard manifests matching {manifest_pattern!r} in {root}"
             )
+        if shard_indices is not None:
+            import re as _re
+
+            wanted = set(int(i) for i in shard_indices)
+            idx_re = _re.compile(r"(\d+)\.manifest\.json$")
+            filtered: list[Path] = []
+            found: set[int] = set()
+            for p in manifest_files:
+                m = idx_re.search(p.name)
+                if m is not None and int(m.group(1)) in wanted:
+                    filtered.append(p)
+                    found.add(int(m.group(1)))
+            missing = sorted(wanted - found)
+            if missing:
+                raise FileNotFoundError(
+                    f"Missing requested shard_indices {missing} in {root}"
+                )
+            manifest_files = tuple(filtered)
         shards = tuple(cls._resolve_local_manifest(root, path) for path in manifest_files)
         cls._require_unique_shards(shards)
         dataset = cls(shards, sequence_length=sequence_length, **partition)

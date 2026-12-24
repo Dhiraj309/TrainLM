@@ -72,6 +72,9 @@ _KNOWN_STAGE_YAML_KEYS: frozenset[str] = frozenset(
         "val_dir", "vocab_size", "warmup_ratio", "warmup_steps",
         "weight_decay", "wsd_decay_style", "wsd_stable_fraction",
         "z_loss_weight",
+        "shard_indices", "expected_shard_count", "min_total_tokens",
+        "max_total_tokens", "telemetry_jsonl", "bytes_per_token",
+        "eval_bpb_every_steps",
     }
 )
 
@@ -162,6 +165,165 @@ def check_adjacent_val_meta(data_dir: str | Path | None, out_root: Path | None =
     return None
 
 
+def parse_shard_indices(spec: str | list[int] | None) -> list[int] | None:
+    """Parse shard index specs like ``'4..23'``, ``'4-23'``, or ``'0,1,4..23'``."""
+    if spec is None:
+        return None
+    if isinstance(spec, list):
+        return [int(x) for x in spec]
+    text = str(spec).strip()
+    if not text:
+        return None
+    indices: list[int] = []
+    for part in text.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if ".." in tok:
+            a_s, b_s = tok.split("..", 1)
+            indices.extend(range(int(a_s), int(b_s) + 1))
+        elif "-" in tok:
+            a_s, b_s = tok.split("-", 1)
+            indices.extend(range(int(a_s), int(b_s) + 1))
+        else:
+            indices.append(int(tok))
+    return sorted(set(indices))
+
+
+def _resolve_val_bin_path(val_dir: Path | None) -> Path | None:
+    if val_dir is None or not val_dir.is_dir():
+        return None
+    bins = sorted(val_dir.glob("val_*.bin"))
+    if bins:
+        return bins[0]
+    bins = sorted(val_dir.glob("*.bin"))
+    return bins[0] if bins else None
+
+
+class _TelemetryAndBpbCallback:
+    """Lightweight TrainLM callback emitting telemetry JSONL and periodic/final exact val_bpb."""
+
+    def on_train_begin(self, state: Any, control: Any) -> None:
+        pass
+
+    def on_step_begin(self, state: Any, control: Any) -> None:
+        pass
+
+    def on_step_end(self, state: Any, control: Any) -> None:
+        pass
+
+    def on_epoch_begin(self, state: Any, control: Any) -> None:
+        pass
+
+    def on_epoch_end(self, state: Any, control: Any) -> None:
+        pass
+
+    def on_save_checkpoint(self, state: Any, control: Any) -> None:
+        pass
+
+    def on_evaluate(self, state: Any, control: Any, metrics: Any = None) -> None:
+        pass
+
+    def __init__(
+        self,
+        *,
+        out_root: Path,
+        telemetry_path: Path | None = None,
+        bytes_per_token: float | None = None,
+        val_bin_path: Path | None = None,
+        val_utf8_bytes: int | None = None,
+        seq_len: int = 2048,
+        eval_bpb_every_steps: int = 0,
+        trainer_holder: dict[str, Any] | None = None,
+    ) -> None:
+        self.out_root = out_root
+        self.telemetry_path = telemetry_path
+        self.val_bin_path = val_bin_path
+        self.val_utf8_bytes = val_utf8_bytes
+        self.seq_len = int(seq_len)
+        self.eval_bpb_every_steps = max(0, int(eval_bpb_every_steps))
+        self.trainer_holder = trainer_holder if trainer_holder is not None else {}
+        self.last_bpb: dict[str, Any] | None = None
+        self._logger: Any = None
+        if telemetry_path is not None:
+            from trainlm.training.telemetry import TelemetryLogger
+
+            self._logger = TelemetryLogger(telemetry_path, bytes_per_token=bytes_per_token)
+
+    def _run_val_bpb(self, step: int) -> dict[str, Any] | None:
+        import json
+
+        if self.val_bin_path is None or not self.val_utf8_bytes:
+            return None
+        trainer = self.trainer_holder.get("trainer")
+        model = getattr(trainer, "model", None) if trainer is not None else None
+        if model is None:
+            return None
+        from trainlm.qna.ablation_eval import compute_exact_val_bpb
+
+        res = compute_exact_val_bpb(
+            model,
+            self.val_bin_path,
+            val_utf8_bytes=int(self.val_utf8_bytes),
+            seq_len=self.seq_len,
+            dtype="uint16",
+            batch_size=4,
+        )
+        res["step"] = int(step)
+        self.out_root.mkdir(parents=True, exist_ok=True)
+        (self.out_root / "val_bpb.json").write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+        with (self.out_root / "val_bpb_history.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(res) + "\n")
+        self.last_bpb = res
+        print(
+            f"[val_bpb] step={step} val_loss={res['val_loss']:.4f} val_bpb={res['val_bpb']:.5f} "
+            f"scored={res['val_tokens_scored']} dropped={res['dropped_tokens']}",
+            flush=True,
+        )
+        return res
+
+    def on_metrics(self, state: Any, control: Any, metrics: dict[str, Any]) -> None:
+        step = int(getattr(state, "step", 0) or 0)
+        if self._logger is not None:
+            lr_groups: dict[str, float] | None = None
+            trainer = self.trainer_holder.get("trainer")
+            opt = getattr(getattr(trainer, "engine", None), "optimizer", None) if trainer is not None else None
+            if opt is not None and hasattr(opt, "param_groups"):
+                lr_groups = {
+                    f"group_{i}": float(g.get("lr", 0.0))
+                    for i, g in enumerate(opt.param_groups)
+                }
+            loss_val = metrics.get("loss")
+            if loss_val is None:
+                loss_val = getattr(state, "loss", None)
+            self._logger.log_step(
+                step=step,
+                tokens_per_sec=metrics.get("tokens_per_second") or metrics.get("tok_per_sec"),
+                mfu_bf16_pct=metrics.get("mfu") or metrics.get("mfu_bf16_pct"),
+                step_ms=metrics.get("step_ms"),
+                data_ms=metrics.get("data_ms"),
+                fwd_bwd_ms=metrics.get("fwd_bwd_ms"),
+                opt_ms=metrics.get("opt_ms"),
+                train_loss=float(loss_val) if isinstance(loss_val, (int, float)) else None,
+                grad_norm=float(metrics["grad_norm"]) if isinstance(metrics.get("grad_norm"), (int, float)) else None,
+                lr_groups=lr_groups,
+                query_nvml=True,
+            )
+        if self.eval_bpb_every_steps > 0 and step > 0 and step % self.eval_bpb_every_steps == 0:
+            self._run_val_bpb(step)
+
+    def on_train_end(self, state: Any, control: Any) -> None:
+        step = int(getattr(state, "step", 0) or 0)
+        if self._logger is not None and self._logger.step_ms_window == [] and not self._logger.output_path.is_file():
+            loss_val = getattr(state, "loss", None)
+            self._logger.log_step(
+                step=step,
+                train_loss=float(loss_val) if isinstance(loss_val, (int, float)) else None,
+                query_nvml=True,
+            )
+        self._run_val_bpb(step)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run Q&A Stage 1/2/3 training with TrainLMTrainer."
@@ -175,6 +337,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=[],
         help="Dotted key=value YAML override applied on top of --config (repeatable).",
     )
+    parser.add_argument(
+        "--shard-indices",
+        default=None,
+        help="Optional shard index filter (e.g. '4..23' or '0,1,4..23') enforced via select_and_rebuild_shard_manifests.",
+    )
+    parser.add_argument("--expected-shard-count", type=int, default=None)
+    parser.add_argument("--min-total-tokens", type=int, default=None)
+    parser.add_argument("--max-total-tokens", type=int, default=None)
+    parser.add_argument(
+        "--telemetry-jsonl",
+        default=None,
+        help="Optional path to append structured TelemetryLogger JSONL rows.",
+    )
+    parser.add_argument("--bytes-per-token", type=float, default=None)
+    parser.add_argument("--val-dir", default=None)
+    parser.add_argument("--eval-bpb-every-steps", type=int, default=0)
     parser.add_argument("--arch-preset", default=None, choices=QNA_ARCH_PRESETS)
     parser.add_argument("--vocab-size", type=int, default=None)
     parser.add_argument(
@@ -720,7 +898,7 @@ def main(argv: list[str] | None = None) -> int:
     accel_kind = detect_accelerator_kind()
     output_dir = args.output_dir or f"runs/qna_{args.stage}_{arch_preset}"
     out_root = Path(output_dir)
-    check_adjacent_val_meta(args.data_dir, out_root)
+    val_meta = check_adjacent_val_meta(args.data_dir, out_root)
     write_resolved_config(cfg, out_root)
 
     def _has_local_ckpt(root: Path) -> bool:
@@ -852,9 +1030,52 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         pass
 
+    parsed_shard_indices = parse_shard_indices(
+        args.shard_indices if args.shard_indices is not None else cfg.get("shard_indices")
+    )
+    expected_shard_count = (
+        args.expected_shard_count
+        if args.expected_shard_count is not None
+        else cfg.get("expected_shard_count")
+    )
+    min_total_tokens = (
+        args.min_total_tokens
+        if args.min_total_tokens is not None
+        else cfg.get("min_total_tokens")
+    )
+    max_total_tokens = (
+        args.max_total_tokens
+        if args.max_total_tokens is not None
+        else cfg.get("max_total_tokens")
+    )
+    if (
+        parsed_shard_indices is not None
+        or expected_shard_count is not None
+        or min_total_tokens is not None
+        or max_total_tokens is not None
+    ):
+        from trainlm.qna.ablation_eval import select_and_rebuild_shard_manifests
+
+        shard_summary = select_and_rebuild_shard_manifests(
+            args.data_dir,
+            shard_indices=parsed_shard_indices,
+            expected_shard_count=(
+                int(expected_shard_count) if expected_shard_count is not None else None
+            ),
+            min_total_tokens=(int(min_total_tokens) if min_total_tokens is not None else None),
+            max_total_tokens=(int(max_total_tokens) if max_total_tokens is not None else None),
+            write_summary_path=out_root / "rebuilt_manifest.json",
+        )
+        print(
+            f"[qna-train:{args.stage}] Validated {shard_summary['shard_count']} shards "
+            f"({shard_summary['total_tokens']:,} tokens) -> {out_root / 'rebuilt_manifest.json'}",
+            flush=True,
+        )
+
     train_dataset = PackedBinDataset.from_directory(
         args.data_dir,
         sequence_length=effective_seq_len,
+        shard_indices=parsed_shard_indices,
         rank=dp_rank,
         world_size=dp_world_size,
     )
@@ -1081,6 +1302,36 @@ def main(argv: list[str] | None = None) -> int:
                 is_rank_zero_fn=lambda: is_rank_zero_runtime(
                     getattr(trainer_holder.get("trainer"), "runtime", None)
                 ),
+            )
+        )
+
+    telemetry_arg = args.telemetry_jsonl or cfg.get("telemetry_jsonl")
+    telemetry_path = Path(str(telemetry_arg)) if telemetry_arg else None
+    raw_val_dir = args.val_dir or cfg.get("val_dir")
+    val_bin_path = _resolve_val_bin_path(Path(str(raw_val_dir))) if raw_val_dir else None
+    val_utf8_bytes = (
+        int(val_meta["val_utf8_bytes"])
+        if isinstance(val_meta, dict) and val_meta.get("val_utf8_bytes")
+        else None
+    )
+    bpt_val = args.bytes_per_token if args.bytes_per_token is not None else cfg.get("bytes_per_token")
+    if bpt_val is None and isinstance(val_meta, dict):
+        is_bpe = str(cfg.get("tokenizer_mode", "")).lower() == "bpe"
+        meta_bpt = val_meta.get("bpe_bytes_per_token" if is_bpe else "superbpe_bytes_per_token")
+        if isinstance(meta_bpt, (int, float)) and meta_bpt > 0:
+            bpt_val = float(meta_bpt)
+    eval_bpb_every = int(args.eval_bpb_every_steps or cfg.get("eval_bpb_every_steps") or 0)
+    if telemetry_path is not None or (val_bin_path is not None and val_utf8_bytes is not None):
+        callbacks.append(
+            _TelemetryAndBpbCallback(
+                out_root=out_root,
+                telemetry_path=telemetry_path,
+                bytes_per_token=float(bpt_val) if bpt_val is not None else None,
+                val_bin_path=val_bin_path,
+                val_utf8_bytes=val_utf8_bytes,
+                seq_len=effective_seq_len,
+                eval_bpb_every_steps=eval_bpb_every,
+                trainer_holder=trainer_holder,
             )
         )
 

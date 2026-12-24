@@ -178,3 +178,94 @@ def test_matched_1b_tok_ablation_yamls_and_bench_dry_run() -> None:
         ],
         check=True,
     )
+
+
+def test_train_stage_shard_indices_telemetry_and_val_bpb_smoke(tmp_path: Path) -> None:
+    from trainlm.data.writer import write_packed_binary_shard
+    from trainlm.data import PackedBinDataset
+    from scripts.qna.train_stage import parse_shard_indices
+
+    assert parse_shard_indices("4..6") == [4, 5, 6]
+    assert parse_shard_indices("0,1,4-6") == [0, 1, 4, 5, 6]
+
+    data_root = tmp_path / "nano_data"
+    train_dir = data_root / "shards_superbpe" / "train"
+    val_dir = data_root / "shards_superbpe" / "val"
+    train_dir.mkdir(parents=True)
+    val_dir.mkdir(parents=True)
+
+    # Create shards 0, 1, 4, 5 (simulating gap at 2-3); filter to 4..5
+    for idx in (0, 1, 4, 5):
+        docs = [[1, 2, 3, 4, 5, 6, 7, 8] * 12 for _ in range(4)]
+        write_packed_binary_shard(
+            docs, train_dir, shard_id=f"train_{idx:05d}", vocab_size=256, token_dtype="uint16"
+        )
+    # Verify PackedBinDataset.from_directory filters cleanly to [4, 5]
+    ds = PackedBinDataset.from_directory(train_dir, sequence_length=32, shard_indices=[4, 5])
+    assert len(ds.shards) == 2
+
+    val_tokens = np.arange(50, dtype=np.uint16) % 256
+    val_tokens.tofile(val_dir / "val_00000.bin")
+    (data_root / "val_meta.json").write_text(
+        json.dumps(
+            {
+                "val_docs": 1,
+                "val_utf8_bytes": 200,
+                "bpe_val_bytes": 200,
+                "superbpe_val_bytes": 200,
+                "superbpe_bytes_per_token": 4.9265,
+                "val_bytes_match": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "smoke_out"
+    telemetry_path = out_dir / "telemetry.jsonl"
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/qna/train_stage.py",
+            "--config",
+            "configs/qna/ablations/ablation_tok_superbpe_1b.yaml",
+            "--data-dir",
+            str(train_dir),
+            "--val-dir",
+            str(val_dir),
+            "--output-dir",
+            str(out_dir),
+            "--shard-indices",
+            "4..5",
+            "--expected-shard-count",
+            "2",
+            "--telemetry-jsonl",
+            str(telemetry_path),
+            "--eval-bpb-every-steps",
+            "1",
+            "--set",
+            "vocab_size=256",
+            "--set",
+            "batch_size=1",
+            "--set",
+            "gradient_accumulation_steps=1",
+            "--max-seq-len",
+            "32",
+            "--max-steps",
+            "1",
+            "--logging-steps",
+            "1",
+            "--no-compile",
+            "--no-bf16",
+        ],
+        check=True,
+    )
+    assert (out_dir / "rebuilt_manifest.json").is_file()
+    rebuilt = json.loads((out_dir / "rebuilt_manifest.json").read_text(encoding="utf-8"))
+    assert rebuilt["shard_indices"] == [4, 5]
+    assert rebuilt["shard_count"] == 2
+    assert telemetry_path.is_file()
+    tel_lines = [json.loads(l) for l in telemetry_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(tel_lines) >= 1 and "utf8_bytes_per_sec" in tel_lines[0]
+    assert (out_dir / "val_bpb.json").is_file()
+    bpb = json.loads((out_dir / "val_bpb.json").read_text(encoding="utf-8"))
+    assert bpb["dropped_tokens"] == 0 and bpb["val_utf8_bytes"] == 200
