@@ -1,5 +1,24 @@
 # TrainLM notebooks
 
+## Numbered `trainlm_nano_loop_47m` End-to-End Suite (`feat/nano-loop-clean`)
+
+All notebooks use [`nb_utils.py`](nb_utils.py) to auto-detect `colab` / `kaggle` / `local`, compute exact `gbs = 131,072` batch geometry across `1`/`2`/`4` GPUs, and **discover every HF dataset repo, backup repo, model repo, tokenizer/vocab spec, and upstream checkpoint from `HF_TOKEN` login (`whoami()`)** — zero hardcoded usernames and zero raw secrets printed. All mutating toggles default to `False`.
+
+| # | Notebook | Stage / Purpose | Direct Colab Link | Deferred Gates |
+|---|---|---|---|---|
+| **01** | [`01_preflight_and_smoke_test.ipynb`](01_preflight_and_smoke_test.ipynb) | CUDA-13/`cuBLAS`/`sm_120` audit, shard check, `0→20→40` resume + 5-step Stage 2 handoff + `telemetry.jsonl` check | [Open in Colab](https://colab.research.google.com/github/Dhiraj309/TrainLM/blob/feat/nano-loop-clean/notebooks/01_preflight_and_smoke_test.ipynb) | None |
+| **02** | [`02_stage1_pretrain.ipynb`](02_stage1_pretrain.ipynb) | Stage 1 constant-LR `WSO` pretrain (`10b_gate`: `8.5B`/`64,850` steps or `20b`: `17B`/`129,700` steps) + pinned pre-anneal snapshot | [Open in Colab](https://colab.research.google.com/github/Dhiraj309/TrainLM/blob/feat/nano-loop-clean/notebooks/02_stage1_pretrain.ipynb) | None |
+| **03** | [`03_stage2_anneal.ipynb`](03_stage2_anneal.ipynb) | Stage 2 linear anneal (`3.00e-3 → 0.0`, `1.5B`/`11,444` or `3B`/`22,888` steps) via `--init-optimizer-from` | [Open in Colab](https://colab.research.google.com/github/Dhiraj309/TrainLM/blob/feat/nano-loop-clean/notebooks/03_stage2_anneal.ipynb) | None |
+| **04** | [`04_stage3_sft.ipynb`](04_stage3_sft.ipynb) | Stage 3 SFT (`train_stage.py --stage stage3 --arch-preset trainlm_nano_loop_47m`) | [Open in Colab](https://colab.research.google.com/github/Dhiraj309/TrainLM/blob/feat/nano-loop-clean/notebooks/04_stage3_sft.ipynb) | `FIX-10` (if KD enabled) |
+| **05** | [`05_stage4_dpo_preference.ipynb`](05_stage4_dpo_preference.ipynb) | Optional Stage 4 Preference (`simpo` / `dpo` / `apo_zero`) via `posttrain_stage.py` | [Open in Colab](https://colab.research.google.com/github/Dhiraj309/TrainLM/blob/feat/nano-loop-clean/notebooks/05_stage4_dpo_preference.ipynb) | None |
+| **06** | [`06_stage5_rlvr_posttrain.ipynb`](06_stage5_rlvr_posttrain.ipynb) | Optional Stage 5 RLVR (`grpo` / `opd` / `sdpo`) — **hard-gated** | [Open in Colab](https://colab.research.google.com/github/Dhiraj309/TrainLM/blob/feat/nano-loop-clean/notebooks/06_stage5_rlvr_posttrain.ipynb) | **`FIX-18..21` (`ALLOW_DEFERRED_BLOCKERS=False`)** |
+| **07** | [`07_eval_export_and_hf_release.ipynb`](07_eval_export_and_hf_release.ipynb) | Cross-stage audit, model card, private HF model publish (`<namespace>/trainlm-nano-loop-47m`), Android readiness | [Open in Colab](https://colab.research.google.com/github/Dhiraj309/TrainLM/blob/feat/nano-loop-clean/notebooks/07_eval_export_and_hf_release.ipynb) | `FIX-22..24` (read-only Android notice) |
+
+### Platform & HF Discovery Notes
+- **Colab:** Set `USE_GOOGLE_DRIVE = True` only if you want run logs persisted to `/content/drive/MyDrive/TrainLM_runs`. Never install `flash-attn` on CUDA 13 (`cu13`).
+- **Kaggle:** Keep decompressed shards in `/kaggle/temp/trainlm_data` (automatically selected by `nb_utils.resolve_work_paths`) and enable `ENABLE_HF_CKPT_SYNC = True` so rolling checkpoints sync to `<namespace>/nano-pretrain-20b-runs`.
+- **CloudRift / Local multi-GPU:** `build_launch_cmd()` automatically invokes `torchrun --nproc_per_node=<world_size>` when `gpu_count > 1`.
+
 ## User training quickstarts
 
 - [Pretrain from scratch](TrainLM_Native_TorchTPU_From_Scratch.ipynb) ([open in Colab](https://colab.research.google.com/github/Dhiraj309/TrainLM/blob/main/notebooks/TrainLM_Native_TorchTPU_From_Scratch.ipynb) · [open in Kaggle](https://kaggle.com/kernels/welcome?src=https://raw.githubusercontent.com/Dhiraj309/TrainLM/main/notebooks/TrainLM_Native_TorchTPU_From_Scratch.ipynb)) uses
