@@ -42,7 +42,7 @@ val_dir: data/nano_pretrain_20b/val
 init_optimizer_from: runs/nano_47m_20b_stage1/pinned_pre_anneal
 eval_bpb_every_steps: 500
 save_strategy: steps
-save_steps: 5000
+save_steps: 1000  # ~5.5-6.8 min recovery window on 4x RTX 5090 (use --save-steps 500 on 1-2x)
 save_total_limit: 2
 logging_steps: 50
 telemetry_jsonl: runs/nano_47m_20b_stage2/telemetry.jsonl

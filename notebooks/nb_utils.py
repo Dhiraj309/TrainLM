@@ -53,31 +53,20 @@ def detect_runtime_env() -> str:
 def resolve_work_paths(
     *,
     env_name: str | None = None,
-    use_google_drive: bool = False,
     project_name: str = "TrainLM_runs",
 ) -> dict[str, Path]:
-    """Return standardized ``runs_root``, ``data_root``, ``cache_root``, and ``logs_root``."""
+    """Return ephemeral scratch paths (``runs_root``, ``data_root``, ``cache_root``, ``logs_root``).
+
+    Storage policy: HF-only persistence. Local disk is strictly ephemeral scratch
+    (no Google Drive mounting or persistent local storage assumptions).
+    """
     env = env_name or detect_runtime_env()
     if env == "colab":
-        if use_google_drive:
-            drive_root = Path("/content/drive/MyDrive")
-            if not drive_root.exists():
-                try:
-                    from google.colab import drive  # type: ignore[import-not-found]
-
-                    drive.mount("/content/drive")
-                except Exception as exc:
-                    print(f"[nb_utils] Google Drive mount skipped ({type(exc).__name__}); using local /content.")
-            if drive_root.exists():
-                runs_root = drive_root / project_name
-            else:
-                runs_root = Path("/content") / project_name
-        else:
-            runs_root = Path("/content") / project_name
+        runs_root = Path("/content") / project_name
         data_root = Path("/content/trainlm_data")
         cache_root = Path("/content/hf_cache")
     elif env == "kaggle":
-        runs_root = Path("/kaggle/working") / project_name
+        runs_root = Path("/kaggle/temp") / project_name
         data_root = Path("/kaggle/temp/trainlm_data")
         cache_root = Path("/kaggle/temp/hf_cache")
     else:
@@ -601,83 +590,143 @@ def hf_ensure_repo(
     return repo_id
 
 
-def start_hf_sync_watcher(
+def recommended_save_steps(
+    *,
+    gpu_count: int = 1,
+    measured_tokens_per_sec: float | None = None,
+    target_minutes: float = 5.0,
+    global_batch_tokens: int = GLOBAL_BATCH_TOKENS,
+) -> int:
+    """Return a ~3-10 minute recovery checkpoint cadence in optimizer steps."""
+    if measured_tokens_per_sec is not None and measured_tokens_per_sec > 0:
+        raw = (float(measured_tokens_per_sec) * float(target_minutes) * 60.0) / float(global_batch_tokens)
+        if raw >= 750:
+            return max(500, int(round(raw / 500.0)) * 500)
+        return max(100, int(round(raw / 100.0)) * 100)
+    if int(gpu_count) >= 4:
+        return 1000
+    return 500
+
+
+def hf_verify_and_prune_local_checkpoints(
+    run_dir: str | Path,
+    repo_id: str,
+    remote_subdir: str,
+    *,
+    token: str,
+    keep_local: int = 1,
+) -> list[str]:
+    """Delete older local rolling checkpoints ONLY after remote existence + byte-size verification."""
+    from huggingface_hub import HfApi
+
+    root = Path(run_dir)
+    if not root.is_dir():
+        return []
+    clean_sub = remote_subdir.strip("/")
+    api = HfApi(token=token)
+    try:
+        tree = list(
+            api.list_repo_tree(
+                repo_id=repo_id,
+                repo_type="dataset",
+                path_in_repo=clean_sub,
+                recursive=True,
+                token=token,
+            )
+        )
+    except Exception:
+        return []
+
+    remote_sizes: dict[str, int] = {}
+    for entry in tree:
+        rpath = getattr(entry, "rfilename", None) or getattr(entry, "path", None)
+        size = getattr(entry, "size", None)
+        if rpath and isinstance(size, int):
+            remote_sizes[str(rpath)] = size
+
+    local_ckpts: list[tuple[int, Path]] = []
+    for child in root.iterdir():
+        m = ROLLING_CKPT_RE.match(child.name)
+        if m is not None and is_complete_checkpoint_dir(child):
+            local_ckpts.append((int(m.group(1)), child))
+    local_ckpts.sort(key=lambda item: item[0])
+
+    if len(local_ckpts) <= max(0, int(keep_local)):
+        return []
+
+    candidates = local_ckpts[:-keep_local] if keep_local > 0 else local_ckpts
+    pruned: list[str] = []
+    for _, ckpt_dir in candidates:
+        marker_file = next(
+            (ckpt_dir / m for m in CHECKPOINT_MARKERS if (ckpt_dir / m).is_file()),
+            None,
+        )
+        if marker_file is None:
+            continue
+        expected_rpath = f"{clean_sub}/{ckpt_dir.name}/{marker_file.name}"
+        remote_size = remote_sizes.get(expected_rpath)
+        local_size = marker_file.stat().st_size
+        if remote_size is not None and remote_size == local_size:
+            shutil.rmtree(ckpt_dir, ignore_errors=True)
+            pruned.append(str(ckpt_dir))
+    return pruned
+
+
+def start_hf_telemetry_watcher(
     *,
     run_dir: str | Path,
     repo_id: str,
     remote_subdir: str,
     token: str,
-    keep_last_rolling: int = 2,
-    poll_seconds: float = 30.0,
+    log_path: str | Path | None = None,
+    poll_seconds: float = 90.0,
 ) -> tuple[threading.Event, threading.Thread, Callable[[], None]]:
-    """Background daemon uploading completed rolling checkpoints and live logs.
+    """Lightweight daemon uploading ONLY telemetry/metrics/logs (never checkpoints!).
 
-    NEVER deletes ``pinned_pre_anneal/``. Returns ``(stop_event, thread, final_sync_fn)``.
+    Single-uploader rule: ``scripts/qna/train_stage.py``'s ``HFCheckpointSyncCallback``
+    is the sole authoritative checkpoint uploader, preventing HF commit races.
+    Returns ``(stop_event, thread, final_sync_fn)`` for ``try ... finally`` flush.
     """
     from huggingface_hub import HfApi
 
     root = Path(run_dir)
     clean_sub = remote_subdir.strip("/")
     api = HfApi(token=token)
-    uploaded_steps: set[int] = set()
     stop_event = threading.Event()
+    extra_log = Path(log_path) if log_path is not None else None
 
     def _sync_once() -> None:
-        if not root.is_dir():
-            return
-        # 1. Sync live logs/metrics
-        for name in ("telemetry.jsonl", "metrics.jsonl", "val_bpb.json", "val_bpb_history.jsonl", "run_config.resolved.yaml"):
-            fp = root / name
-            if fp.is_file():
-                try:
-                    api.upload_file(
-                        path_or_fileobj=str(fp),
-                        path_in_repo=f"{clean_sub}/{name}",
-                        repo_id=repo_id,
-                        repo_type="dataset",
-                        commit_message=f"Sync {name}",
-                    )
-                except Exception as exc:
-                    print(f"[hf-sync] skipped {name}: {type(exc).__name__}")
-        # 2. Upload newly completed rolling checkpoints
-        for child in sorted(root.iterdir()):
-            m = ROLLING_CKPT_RE.match(child.name)
-            if m is None or not is_complete_checkpoint_dir(child):
-                continue
-            step = int(m.group(1))
-            if step in uploaded_steps:
-                continue
+        files_to_sync: list[tuple[Path, str]] = []
+        if root.is_dir():
+            for name in (
+                "telemetry.jsonl",
+                "metrics.jsonl",
+                "val_bpb.json",
+                "val_bpb_history.jsonl",
+                "run_config.resolved.yaml",
+            ):
+                fp = root / name
+                if fp.is_file():
+                    files_to_sync.append((fp, f"{clean_sub}/{name}"))
+        if extra_log is not None and extra_log.is_file():
+            files_to_sync.append((extra_log, f"{clean_sub}/logs/{extra_log.name}"))
+        for local_fp, remote_fp in files_to_sync:
             try:
-                api.upload_folder(
-                    folder_path=str(child),
-                    path_in_repo=f"{clean_sub}/{child.name}",
+                api.upload_file(
+                    path_or_fileobj=str(local_fp),
+                    path_in_repo=remote_fp,
                     repo_id=repo_id,
                     repo_type="dataset",
-                    commit_message=f"Backup {child.name}",
+                    commit_message=f"Sync {local_fp.name}",
                 )
-                uploaded_steps.add(step)
             except Exception as exc:
-                print(f"[hf-sync] failed {child.name}: {type(exc).__name__}")
-        # 3. Prune old remote rolling checkpoints (never touching pinned_pre_anneal/)
-        if keep_last_rolling > 0:
-            remote_ckpts = _list_remote_checkpoint_steps(repo_id, clean_sub, token)
-            if len(remote_ckpts) > keep_last_rolling:
-                for _, old_prefix in remote_ckpts[:-keep_last_rolling]:
-                    try:
-                        api.delete_folder(
-                            path_in_repo=old_prefix,
-                            repo_id=repo_id,
-                            repo_type="dataset",
-                            commit_message=f"Prune old rolling checkpoint {old_prefix}",
-                        )
-                    except Exception:
-                        pass
+                print(f"[hf-telemetry] skipped {local_fp.name}: {type(exc).__name__}")
 
     def _loop() -> None:
         while not stop_event.wait(poll_seconds):
             _sync_once()
 
-    thread = threading.Thread(target=_loop, name="trainlm-hf-sync", daemon=True)
+    thread = threading.Thread(target=_loop, name="trainlm-hf-telemetry", daemon=True)
     thread.start()
 
     def _final_sync() -> None:
@@ -688,8 +737,8 @@ def start_hf_sync_watcher(
     return stop_event, thread, _final_sync
 
 
-def decompress_zst_tree(directory: str | Path) -> int:
-    """Idempotently decompress all ``*.zst`` files using ``zstandard`` or ``zstd`` CLI."""
+def decompress_zst_tree(directory: str | Path, *, delete_archive: bool = True) -> int:
+    """Idempotently decompress all ``*.zst`` files and optionally remove archives immediately."""
     root = Path(directory)
     if not root.is_dir():
         return 0
@@ -702,18 +751,22 @@ def decompress_zst_tree(directory: str | Path) -> int:
     count = 0
     for src in sorted(root.rglob("*.zst")):
         dst = src.with_suffix("")
-        if dst.is_file() and dst.stat().st_size > 0:
-            continue
-        if zstd_mod is not None:
-            dctx = zstd_mod.ZstdDecompressor()
-            with src.open("rb") as fin, dst.open("wb") as fout:
-                dctx.copy_stream(fin, fout)
-            count += 1
-        elif shutil.which("zstd") is not None:
-            subprocess.check_call(["zstd", "-d", "--keep", "-f", str(src), "-o", str(dst)])
-            count += 1
-        else:
-            raise RuntimeError("Decompressing .zst shards requires 'zstandard' package or 'zstd' CLI.")
+        if not (dst.is_file() and dst.stat().st_size > 0):
+            if zstd_mod is not None:
+                dctx = zstd_mod.ZstdDecompressor()
+                with src.open("rb") as fin, dst.open("wb") as fout:
+                    dctx.copy_stream(fin, fout)
+                count += 1
+            elif shutil.which("zstd") is not None:
+                subprocess.check_call(["zstd", "-d", "--keep", "-f", str(src), "-o", str(dst)])
+                count += 1
+            else:
+                raise RuntimeError("Decompressing .zst shards requires 'zstandard' package or 'zstd' CLI.")
+        if delete_archive and dst.is_file() and dst.stat().st_size > 0:
+            try:
+                src.unlink()
+            except OSError:
+                pass
     return count
 
 

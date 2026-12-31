@@ -9,6 +9,14 @@ TrainLM is a **pure-Python**, Hugging Face-native LLM pretraining and post-train
 
 The product goal is to bring a Hugging Face model, tokenizer, and raw or packed dataset; train from random weights or continue pretrained weights; then save, optionally publish, and evaluate through Transformers ([HF user workflows](docs/HF_USER_WORKFLOWS.md)).
 
+## Storage & Resume Policy (HF-Only — No Local / No Drive)
+
+- **HF-only persistence (no Google Drive, no persistent local storage):** Do not add or re-enable `USE_GOOGLE_DRIVE` or rely on Colab/Kaggle/CloudRift local disks surviving disconnects.
+- **Ephemeral scratch only:** Local disk holds only in-flight shards and active checkpoint work; delete `.zst` archives after decompression and prune old local checkpoints only after verified HF upload (remote path exists + matching byte size).
+- **~3–10 min recovery cadence:** Default `save_steps` to roughly a ~3–10 min loss window (`1000` steps / ~5.5–6.8 min on `4× RTX 5090`, `500` steps on fewer/slower GPUs, or smoke-measured target). Keep the last `2` rolling checkpoints on HF; never delete `pinned_pre_anneal/`, `final_model/`, `telemetry.jsonl`, or `metrics.jsonl`.
+- **Single authoritative HF uploader:** Keep strictly ONE checkpoint uploader active (`scripts/qna/train_stage.py` `HFCheckpointSyncCallback` via `--hf-checkpoint-repo` — never run a second notebook checkpoint-upload daemon concurrently). Lightweight telemetry/log sync runs separately and flushes in `try ... finally` on exit/interrupt/error.
+- **Native HF resume & dynamic discovery:** On startup, pull the newest complete checkpoint (`trainer_state.pt` / `manifest.json`) from HF and resume via `--resume-from-checkpoint`. Derive namespace, datasets, runs repo, and model repo from `HF_TOKEN` (`whoami()["name"]`) — never hardcode usernames in notebook code, and never print, log, or commit `HF_TOKEN`, `GH_TOKEN`, or raw `whoami()` dicts.
+
 ## Verified Cloud `TPU v5e-1` Benchmarks (`LaughLM-Nano-31M`)
 
 Measured on a single **Google Cloud TPU v5e-1** (`16 GiB` HBM, `197.0 TFLOP/s` dense BF16 peak) using [`Dhiraj45/laughlm-ablation-8k-vs-49k`](https://huggingface.co/datasets/Dhiraj45/laughlm-ablation-8k-vs-49k):

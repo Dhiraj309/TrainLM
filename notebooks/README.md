@@ -14,9 +14,31 @@ All notebooks use [`nb_utils.py`](nb_utils.py) to auto-detect `colab` / `kaggle`
 | **06** | [`06_stage5_rlvr_posttrain.ipynb`](06_stage5_rlvr_posttrain.ipynb) | Optional Stage 5 RLVR (`grpo` / `opd` / `sdpo`) — **hard-gated** | [Open in Colab](https://colab.research.google.com/github/Dhiraj309/TrainLM/blob/feat/nano-loop-clean/notebooks/06_stage5_rlvr_posttrain.ipynb) | **`FIX-18..21` (`ALLOW_DEFERRED_BLOCKERS=False`)** |
 | **07** | [`07_eval_export_and_hf_release.ipynb`](07_eval_export_and_hf_release.ipynb) | Cross-stage audit, model card, private HF model publish (`<namespace>/trainlm-nano-loop-47m`), Android readiness | [Open in Colab](https://colab.research.google.com/github/Dhiraj309/TrainLM/blob/feat/nano-loop-clean/notebooks/07_eval_export_and_hf_release.ipynb) | `FIX-22..24` (read-only Android notice) |
 
-### Platform & HF Discovery Notes
-- **Colab:** Set `USE_GOOGLE_DRIVE = True` only if you want run logs persisted to `/content/drive/MyDrive/TrainLM_runs`. Never install `flash-attn` on CUDA 13 (`cu13`).
-- **Kaggle:** Keep decompressed shards in `/kaggle/temp/trainlm_data` (automatically selected by `nb_utils.resolve_work_paths`) and enable `ENABLE_HF_CKPT_SYNC = True` so rolling checkpoints sync to `<namespace>/nano-pretrain-20b-runs`.
+## Storage & Resume Policy (HF-Only — No Local / No Drive)
+
+- **HF-only persistence (no Google Drive, no persistent local storage):** Do not add or re-enable `USE_GOOGLE_DRIVE` or rely on Colab/Kaggle/CloudRift local disks surviving disconnects.
+- **Ephemeral scratch only:** Local disk holds only in-flight shards and active checkpoint work; delete `.zst` archives immediately after decompression (`decompress_zst_tree(..., delete_archive=True)`) and prune old local checkpoints only after verified HF upload (`hf_verify_and_prune_local_checkpoints`: remote path exists + matching byte size).
+- **~3–10 min recovery cadence:** Default `save_steps` to match roughly a ~3–10 min loss window (`1000` steps on `4× RTX 5090`, `500` steps on `1×–2× RTX 5090` / slower GPUs, or smoke-measured `TARGET_SAVE_MINUTES = 5`). Keep the last `2` rolling checkpoints on HF; protect `pinned_pre_anneal/`, `final_model/`, `telemetry.jsonl`, and `metrics.jsonl` from deletion.
+- **Single authoritative HF uploader:** `scripts/qna/train_stage.py`'s native `HFCheckpointSyncCallback` (`--hf-checkpoint-repo`) is the **sole** checkpoint uploader (never run a notebook checkpoint-upload daemon concurrently). `nb_utils.start_hf_telemetry_watcher()` uploads **only** lightweight telemetry/metrics/logs (~90s) and flushes in `try ... finally` on exit/interrupt/error.
+- **Native HF resume & dynamic discovery:** On startup, pull the newest complete checkpoint (`trainer_state.pt` / `manifest.json`) from HF and resume via `--resume-from-checkpoint`. Derive namespace, datasets, runs repo, and model repo from `HF_TOKEN` (`whoami()["name"]`)—never hardcode usernames in notebook code, and never print, log, or commit `HF_TOKEN`, `GH_TOKEN`, or raw `whoami()` dicts.
+
+### ~5-Min Recovery Cadence & Worst-Case Loss Window (`gbs = 131,072 tok/step`)
+
+| GPU Tier | Est. Throughput | Default `SAVE_EVERY_STEPS` | Tokens / Save | Worst-Case Loss Window |
+|---|---|---|---|---|
+| `4× RTX 5090` (DDP) | ~`320k–400k tok/s` | `1000` (`500` optional) | `131.1M` (`65.5M`) | `~5.5–6.8 min` (`~2.7–3.4 min`) |
+| `2× RTX 5090` (DDP) | ~`160k–200k tok/s` | `500` | `65.5M` | `~5.5–6.8 min` |
+| `1× RTX 5090` | ~`95k–110k tok/s` | `500` | `65.5M` | `~9.9–11.5 min` (use `250` for `~5 min`) |
+
+### Ephemeral Scratch Footprint (After `.zst` Cleanup)
+- **Raw decompressed Stage 1 `10b_gate` (`~8.5B` uint16):** `~17 GB` (no doubled `.zst` archive overhead).
+- **Raw decompressed Stage 1 `20b` (`~17B` uint16):** `~34 GB`.
+- **Stage 2 anneal (`1.5B` / `3B` uint16):** `~3 GB` / `~6 GB`.
+- **Active rolling `47M` checkpoint (`KEEP_LOCAL_CKPTS = 1`):** `~0.5–0.7 GB` (`model` + `HybridMuonAdamW` + RNG/cursor).
+
+### Platform Notes
+- **Colab:** Uses `/content/TrainLM_runs` and `/content/trainlm_data` as ephemeral scratch only. Never install `flash-attn` on CUDA 13 (`cu13`).
+- **Kaggle:** Uses `/kaggle/temp/TrainLM_runs` and `/kaggle/temp/trainlm_data` to stay clear of `/kaggle/working` quota limits.
 - **CloudRift / Local multi-GPU:** `build_launch_cmd()` automatically invokes `torchrun --nproc_per_node=<world_size>` when `gpu_count > 1`.
 
 ## User training quickstarts
