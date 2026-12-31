@@ -270,22 +270,81 @@ def compute_batch_geometry(
 # ---------------------------------------------------------------------------
 
 
-def load_hf_token(*, required: bool = True, env_name: str | None = None) -> str | None:
-    """Load ``HF_TOKEN`` securely without ever printing or echoing it."""
-    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+def _has_interactive_ipython() -> bool:
+    """Return True if running inside an active IPython/Jupyter kernel."""
+    try:
+        ip = get_ipython()  # type: ignore[name-defined]  # noqa: F821
+    except NameError:
+        try:
+            from IPython import get_ipython as _get_ipython  # type: ignore[import-not-found]
+
+            ip = _get_ipython()
+        except Exception:
+            return False
+    except Exception:
+        return False
+    return ip is not None
+
+
+def _is_non_interactive_batch(env: str) -> bool:
+    if os.environ.get("CI", "").strip().lower() in {"1", "true"}:
+        return True
+    if env == "kaggle" and os.environ.get("KAGGLE_KERNEL_RUN_TYPE", "").strip().lower() == "batch":
+        return True
+    return False
+
+
+def _can_prompt_interactively(env: str) -> bool:
+    if _is_non_interactive_batch(env):
+        return False
+    if env == "colab":
+        return True
+    if _has_interactive_ipython():
+        return True
+    return bool(sys.stdin is not None and sys.stdin.isatty())
+
+
+def load_hf_token(
+    env_var: str = "HF_TOKEN",
+    *,
+    required: bool = True,
+    env_name: str | None = None,
+    interactive: bool = True,
+) -> str | None:
+    """Load ``HF_TOKEN`` (or ``env_var``) securely without ever printing or echoing it.
+
+    Resolution order:
+    1. Environment variable ``env_var`` (plus ``HUGGING_FACE_HUB_TOKEN`` alias when ``env_var == "HF_TOKEN"``).
+    2. Colab ``google.colab.userdata.get(...)`` (catches missing/unshared/timeout errors).
+    3. Kaggle ``kaggle_secrets.UserSecretsClient().get_secret(...)`` (catches missing/backend errors).
+    4. Hidden ``getpass.getpass(...)`` prompt when ``interactive=True`` and running interactively
+       (including Colab/Jupyter kernels where ``sys.stdin.isatty()`` is ``False``).
+
+    Caches resolved tokens into ``os.environ[env_var]`` so subsequent cells/subprocesses reuse them.
+    """
+    keys = (env_var, "HUGGING_FACE_HUB_TOKEN") if env_var == "HF_TOKEN" else (env_var,)
+
+    for key in keys:
         val = os.environ.get(key)
         if val and val.strip():
-            return val.strip()
+            token = val.strip()
+            os.environ[env_var] = token
+            return token
 
     env = env_name or detect_runtime_env()
     if env == "colab":
         try:
             from google.colab import userdata  # type: ignore[import-not-found]
 
-            for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
-                val = userdata.get(key)
+            for key in keys:
+                try:
+                    val = userdata.get(key)
+                except Exception:
+                    continue
                 if val and str(val).strip():
-                    return str(val).strip()
+                    token = str(val).strip()
+                    os.environ[env_var] = token
+                    return token
         except Exception:
             pass
     elif env == "kaggle":
@@ -293,26 +352,57 @@ def load_hf_token(*, required: bool = True, env_name: str | None = None) -> str 
             from kaggle_secrets import UserSecretsClient  # type: ignore[import-not-found]
 
             client = UserSecretsClient()
-            for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
-                val = client.get_secret(key)
+            for key in keys:
+                try:
+                    val = client.get_secret(key)
+                except Exception:
+                    continue
                 if val and str(val).strip():
-                    return str(val).strip()
+                    token = str(val).strip()
+                    os.environ[env_var] = token
+                    return token
         except Exception:
             pass
 
     if not required:
         return None
-    if env == "kaggle" and os.environ.get("KAGGLE_KERNEL_RUN_TYPE", "").lower() == "batch":
+    if _is_non_interactive_batch(env):
+        if env == "kaggle":
+            raise RuntimeError(
+                f"{env_var} secret is missing in non-interactive Kaggle batch mode. "
+                f"Add '{env_var}' in Kaggle Notebook Secrets."
+            )
         raise RuntimeError(
-            "HF_TOKEN secret is missing in non-interactive Kaggle batch mode. "
-            "Add 'HF_TOKEN' in Kaggle Notebook Secrets."
+            f"{env_var} is missing in non-interactive CI environment. "
+            f"Set '{env_var}' in environment variables."
         )
-    if sys.stdin.isatty():
-        val = getpass.getpass("Enter HF_TOKEN (input hidden): ").strip()
-        if val:
-            return val
+    if interactive and _can_prompt_interactively(env):
+        try:
+            raw = getpass.getpass(f"Enter {env_var} (hidden input): ")
+        except (EOFError, KeyboardInterrupt) as exc:
+            raise RuntimeError(
+                f"Interactive {env_var} input was cancelled or unavailable. "
+                f"Set '{env_var}' in environment variables or Colab/Kaggle Secrets."
+            ) from exc
+        except Exception as exc:
+            if type(exc).__name__ == "StdinNotImplementedError":
+                raise RuntimeError(
+                    f"Interactive stdin is unavailable for {env_var} prompt. "
+                    f"Set '{env_var}' in environment variables or Colab/Kaggle Secrets."
+                ) from exc
+            raise
+        token = (raw or "").strip()
+        if not token:
+            raise RuntimeError(
+                f"Empty {env_var} provided. Provide a valid token via prompt, "
+                "environment variable, or Colab/Kaggle Secrets."
+            )
+        os.environ[env_var] = token
+        return token
+
     raise RuntimeError(
-        "HF_TOKEN not found in env, Colab userdata, or Kaggle Secrets."
+        f"{env_var} not found in env, Colab userdata, or Kaggle Secrets "
+        "(and interactive prompting is disabled or unavailable)."
     )
 
 
