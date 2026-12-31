@@ -156,15 +156,36 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
             and self.training
             and torch.is_grad_enabled()
         ):
-            if segment_ids is not None or v_anchor is not None or return_v_state:
+            if (
+                segment_ids is not None
+                or v_anchor is not None
+                or return_v_state
+                or gpu_doc_mask is not None
+            ):
+                def _ckpt_call(
+                    h: torch.Tensor,
+                    pos: torch.LongTensor,
+                    mask: torch.Tensor | None,
+                    seg: torch.Tensor | None,
+                    va: torch.Tensor | None,
+                ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+                    return layer(
+                        h,
+                        position_ids=pos,
+                        attention_mask=mask,
+                        segment_ids=seg,
+                        v_anchor=va,
+                        return_v_state=return_v_state,
+                        gpu_doc_mask=gpu_doc_mask,
+                    )
+
                 return self._gradient_checkpointing_func(
-                    layer.__call__,
+                    _ckpt_call,
                     hidden_states,
                     position_ids,
                     attention_mask,
                     segment_ids,
                     v_anchor,
-                    return_v_state,
                 )
             return self._gradient_checkpointing_func(
                 layer.__call__,
@@ -241,6 +262,8 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
         dtype: torch.dtype | None = None,
         device: torch.device | str | None = None,
     ) -> TrainLMStaticKVCache:
+        if kv_cache_mode == "shared_last":
+            kv_cache_mode = "last_loop"
         if kv_cache_mode not in VALID_KV_CACHE_MODES:
             raise ValueError(
                 f"kv_cache_mode must be one of {VALID_KV_CACHE_MODES}, got {kv_cache_mode!r}."
@@ -303,7 +326,11 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
         resolved_kv_mode = (
             kv_cache_mode
             if kv_cache_mode is not None
-            else getattr(past_key_values, "kv_cache_mode", "per_loop")
+            else getattr(
+                past_key_values,
+                "kv_cache_mode",
+                getattr(self.config, "kv_cache_mode", "per_loop"),
+            )
         )
         if resolved_kv_mode == "shared_last":
             resolved_kv_mode = "last_loop"
@@ -363,8 +390,9 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
             segment_ids = None
             gpu_doc_mask = None
         else:
+            segment_ids = resolve_packed_doc_ids(self.config, input_ids)
             if position_ids is None:
-                position_ids = (
+                base_pos = (
                     torch.arange(
                         sequence_length,
                         dtype=torch.long,
@@ -373,8 +401,18 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
                     .unsqueeze(0)
                     .expand(batch_size, sequence_length)
                 )
+                if segment_ids is not None and sequence_length > 1:
+                    is_doc_start = torch.zeros_like(segment_ids, dtype=torch.bool)
+                    is_doc_start[:, 0] = True
+                    is_doc_start[:, 1:] = segment_ids[:, 1:] != segment_ids[:, :-1]
+                    doc_start_pos = torch.where(
+                        is_doc_start, base_pos, torch.zeros_like(base_pos)
+                    )
+                    doc_offset = doc_start_pos.cummax(dim=1).values
+                    position_ids = base_pos - doc_offset
+                else:
+                    position_ids = base_pos
 
-            segment_ids = resolve_packed_doc_ids(self.config, input_ids)
             gpu_doc_mask = None
             if attention_mask is None and segment_ids is not None:
                 head_dim = getattr(self.config, "head_dim", None) or (
@@ -438,21 +476,41 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
         # 2. Shared recurrent core with truncated BPTT bound.
         k_bptt = int(self.config.truncated_bptt_steps)
         detach_cutoff = max(0, active_loops - k_bptt)
+        stoch_phase = int(getattr(self, "_stoch_depth_step", 0))
+        if self.training and stoch_depth > 0.0:
+            self._stoch_depth_step = stoch_phase + 1
+        rms_norm_fn = getattr(torch.nn.functional, "rms_norm", None)
         for step_idx in range(active_loops):
             if self.training and stoch_depth > 0.0 and step_idx > 0:
-                if torch.rand((), device=hidden_states.device).item() < stoch_depth:
+                # Host-only deterministic cyclic drop schedule (zero .item() sync,
+                # CUDAGraph- and DDP-safe across ranks).
+                period = max(2, int(round(1.0 / stoch_depth)))
+                if ((stoch_phase + step_idx) % period) == 0:
                     continue
             if self.training and 0 < step_idx <= detach_cutoff:
                 hidden_states = hidden_states.detach()
+                if use_arloop:
+                    depth_history = [h.detach() for h in depth_history]
 
-            if use_input_inj:
+            if use_input_inj and step_idx > 0:
                 gate = torch.sigmoid(self.recurrent_gate).to(dtype=hidden_states.dtype)
                 combined = hidden_states + gate * h_0
-                x_fp32 = combined.to(torch.float32)
-                inv_rms = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + float(self.recurrent_norm.eps))
-                hidden_states = (x_fp32 * inv_rms).to(hidden_states.dtype) * self.recurrent_norm.weight.to(
-                    dtype=hidden_states.dtype
-                )
+                if callable(rms_norm_fn):
+                    hidden_states = rms_norm_fn(
+                        combined,
+                        (combined.shape[-1],),
+                        self.recurrent_norm.weight.to(dtype=combined.dtype),
+                        float(self.recurrent_norm.eps),
+                    )
+                else:
+                    x_fp32 = combined.to(torch.float32)
+                    inv_rms = torch.rsqrt(
+                        x_fp32.pow(2).mean(dim=-1, keepdim=True)
+                        + float(self.recurrent_norm.eps)
+                    )
+                    hidden_states = (x_fp32 * inv_rms).to(
+                        hidden_states.dtype
+                    ) * self.recurrent_norm.weight.to(dtype=hidden_states.dtype)
             if use_arloop and depth_history:
                 hist_slice = depth_history[-arloop_window:]
                 hist_stack = torch.stack(hist_slice, dim=0)
@@ -462,7 +520,6 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
                 weights = torch.softmax(scores, dim=0).unsqueeze(-1)
                 mixed = (weights * hist_stack).sum(dim=0)
                 hidden_states = hidden_states + torch.tanh(self.arloop_gate).to(dtype=hidden_states.dtype) * mixed
-                depth_history.append(hidden_states)
             is_last_loop_step = step_idx == (active_loops - 1)
             for layer_idx, layer in enumerate(self.core_layers):
                 capture_v = use_v_res and v_anchor is None and step_idx == 0 and layer_idx == 0
@@ -491,6 +548,13 @@ class LaughLMLoopModel(TrainLMPreTrainedModel):
                 else:
                     hidden_states = layer_out
                 _assert_finite(hidden_states, "loop.core")
+            if use_arloop:
+                hist_entry = (
+                    hidden_states.detach()
+                    if (self.training and step_idx < detach_cutoff)
+                    else hidden_states
+                )
+                depth_history.append(hist_entry)
             if output_hidden_states and all_hidden_states is not None:
                 all_hidden_states = (*all_hidden_states, hidden_states)
 

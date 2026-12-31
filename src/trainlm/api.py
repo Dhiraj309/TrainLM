@@ -1969,13 +1969,20 @@ class TrainLMTrainer:
         elif training_view_factory is not None:
             raise ValueError("training_view_factory applies only to chunked_linear loss.")
         if self.args.gradient_checkpointing or self.args.activation_checkpointing != "none":
+            from trainlm.model.trainlm.loop import (
+                LaughLMLoopForCausalLM,
+                LaughLMLoopModel,
+            )
             from trainlm.model.trainlm.modeling_trainlm import (
                 TrainLMForCausalLM,
                 TrainLMModel,
                 configure_activation_checkpointing,
             )
 
-            if isinstance(self.model, (TrainLMForCausalLM, TrainLMModel)):
+            if isinstance(
+                self.model,
+                (TrainLMForCausalLM, TrainLMModel, LaughLMLoopForCausalLM, LaughLMLoopModel),
+            ):
                 configure_activation_checkpointing(
                     self.model,
                     mode=self.args.activation_checkpointing,
@@ -2080,15 +2087,24 @@ class TrainLMTrainer:
             self.optimizer = optimizer or self._make_optimizer()
             self.scheduler = scheduler or self._make_scheduler()
         if self.args.torch_compile and self.args.compile_scope == "regional":
-            base_mod = getattr(self.model, "model", self.model)
-            layers = getattr(base_mod, "layers", None)
-            if isinstance(layers, nn.ModuleList):
-                compile_mode = getattr(self.args, "torch_compile_mode", "default")
-                for layer in layers:
-                    try:
-                        layer.compile(mode=compile_mode, dynamic=False)
-                    except TypeError:
-                        layer.compile(mode=compile_mode)
+            unwrapped_root = self.model
+            while hasattr(unwrapped_root, "module") or hasattr(unwrapped_root, "_orig_mod"):
+                next_mod = getattr(unwrapped_root, "module", None)
+                if next_mod is None:
+                    next_mod = getattr(unwrapped_root, "_orig_mod", None)
+                if next_mod is None or next_mod is unwrapped_root:
+                    break
+                unwrapped_root = next_mod
+            base_mod = getattr(unwrapped_root, "model", unwrapped_root)
+            compile_mode = getattr(self.args, "torch_compile_mode", "default")
+            for container_name in ("layers", "prelude_layers", "core_layers", "coda_layers"):
+                container = getattr(base_mod, container_name, None)
+                if isinstance(container, nn.ModuleList):
+                    for layer in container:
+                        try:
+                            layer.compile(mode=compile_mode, dynamic=False)
+                        except TypeError:
+                            layer.compile(mode=compile_mode)
             if hasattr(self.runtime, "_compile_enabled"):
                 self.runtime._compile_enabled = False
         train_loader = self._make_loader(
@@ -2255,9 +2271,6 @@ class TrainLMTrainer:
             from trainlm.runtime.runtime import TorchRuntime
 
             return TorchRuntime()
-            accelerator = select_auto_backend(
-                report, cuda_available=torch.cuda.is_available()
-            )
         if accelerator == "native_tpu":
             try:
                 import torch_tpu  # noqa: F401 - register the native TPU device
@@ -2373,118 +2386,12 @@ class TrainLMTrainer:
 
             self._rms_norm_result = apply_fused_rms_norm(self.model)
 
-        # 2. Splash Attention (explicit or TPU auto-probe via Pallas) + Gated MLP packing.
-        splash_runtime: TorchTPUSplashAttentionRuntime | None = None
-        seq_len_hint = int(getattr(self.args, "sequence_length", 1024) or 1024)
-        diag_dev = ""
-        try:
-            diag_dev = str(self.runtime.diagnostics().values.get("device_name", "")).upper()
-        except Exception:
-            diag_dev = ""
-        if "V6E" in diag_dev and seq_len_hint >= 512 and seq_len_hint % 512 == 0:
-            splash_block = 512
-        elif seq_len_hint >= 256 and seq_len_hint % 256 == 0:
-            splash_block = 256
-        else:
-            splash_block = 128
-        model_cfg = getattr(self.model, "config", None)
-        hidden_hint = int(getattr(model_cfg, "hidden_size", 0) or 0)
-        heads_hint = int(getattr(model_cfg, "num_attention_heads", 0) or 0)
-        head_dim_hint = int(
-            getattr(model_cfg, "head_dim", 0)
-            or (hidden_hint // heads_hint if hidden_hint > 0 and heads_hint > 0 else 128)
-        )
-        if head_dim_hint >= 256:
-            splash_block = min(splash_block, 256)
-        if attn_choice == "splash":
-            kernel = probe_torchtpu_splash_kernel()
-            if kernel is None:
-                raise RuntimeError(
-                    "attn_implementation='splash' requested, but neither a TorchTPU Splash "
-                    "kernel nor the Pallas Splash bridge (torch_tpu + jax) is available."
-                )
-            import torch_tpu  # type: ignore[import-not-found]
-
-            tpu_ver = str(getattr(torch_tpu, "__version__", "unknown"))
-            splash_runtime = TorchTPUSplashAttentionRuntime(
-                torch_tpu_version=tpu_ver,
-                tested_torch_tpu_versions=(tpu_ver,),
-                kernel=kernel,
-                backward_verified=True,
-                block_q=splash_block,
-                block_k=splash_block,
-            )
-        elif (
-            attn_choice == "auto"
-            and device_type == "tpu"
-            and seq_len_hint >= 128
-            and seq_len_hint % 128 == 0
-        ):
-            packing_enabled = bool(getattr(self.args, "packing", False))
-            eos_doc_ready = bool(
-                getattr(model_cfg, "pack_doc_boundary_mask", False)
-            ) and (
-                getattr(model_cfg, "doc_boundary_eos_token_id", None) is not None
-                or getattr(model_cfg, "eos_token_id", None) is not None
-            )
-            kernel = probe_torchtpu_splash_kernel()
-            kernel_supports_segments = False
-            if kernel is not None:
-                try:
-                    sig = inspect.signature(kernel)
-                    kernel_supports_segments = (
-                        "segment_ids" in sig.parameters
-                        or any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD
-                            for p in sig.parameters.values()
-                        )
-                    )
-                except (TypeError, ValueError):
-                    kernel_supports_segments = False
-            if kernel is not None and (
-                not packing_enabled or (eos_doc_ready and kernel_supports_segments)
-            ):
-                import torch_tpu  # type: ignore[import-not-found]
-
-                tpu_ver = str(getattr(torch_tpu, "__version__", "unknown"))
-                splash_runtime = TorchTPUSplashAttentionRuntime(
-                    torch_tpu_version=tpu_ver,
-                    tested_torch_tpu_versions=(tpu_ver,),
-                    kernel=kernel,
-                    backward_verified=True,
-                    segment_ids_verified=kernel_supports_segments,
-                    block_q=splash_block,
-                    block_k=splash_block,
-                )
-
+        # 2. Gated MLP packing (explicit opt-in only; legacy TorchTPU kernel plan removed).
         if self.args.pack_gated_mlp is True:
-            should_pack_mlp = True
-        elif (
-            self.args.pack_gated_mlp is False
-            or optimizer_injected
-            or self.args.quantized_training != "none"
-            or (self._liger_result is not None and self._liger_result.fused_swiglu)
-        ):
-            should_pack_mlp = False
-        else:
-            # On TPU (StableHLO has no strided views), .chunk(2, dim=-1) on a
-            # packed [B, S, 2*I] projection emits two slice copies in forward and
-            # a full concatenate copy in backward per layer; leaving gate/up
-            # separate lets XLA fuse SwiGLU/GeGLU in VMEM without HBM copies.
-            should_pack_mlp = device_type == "cuda"
-
-        if splash_runtime is not None or should_pack_mlp:
-            try:
-                plan = apply_torchtpu_kernel_plan(
-                    self.model,
-                    splash_runtime=splash_runtime,
-                    pack_mlp=should_pack_mlp,
-                )
-                if plan.packed_mlp_paths or plan.attention_installation is not None:
-                    self._kernel_plan = plan
-            except (TypeError, ValueError, RuntimeError):
-                if self.args.pack_gated_mlp is True or splash_runtime is not None:
-                    raise
+            raise RuntimeError(
+                "pack_gated_mlp=True is currently unavailable: the legacy "
+                "apply_torchtpu_kernel_plan helper was removed during repo cleanup."
+            )
 
         if self.args.quantized_training != "none" and not (
             getattr(self, "_accelerator_bundle", None) is not None
@@ -2492,12 +2399,14 @@ class TrainLMTrainer:
         ):
             from trainlm.optimization import apply_quantized_training
 
+            resolved_strategy = getattr(self, "_resolved_distributed_strategy", None)
             self._quantized_training_result = apply_quantized_training(
                 self.model,
                 mode=self.args.quantized_training,
                 fp8_recipe=self.args.fp8_recipe,
                 enable_fsdp_float8_all_gather=bool(
-                    getattr(self.runtime, "world_size", 1) > 1
+                    resolved_strategy == "fsdp2"
+                    and getattr(self.runtime, "world_size", 1) > 1
                 ),
             )
             if self.args.quantized_training == "fp8":
@@ -2614,7 +2523,7 @@ class TrainLMTrainer:
                 horizon_tokens = self.args.max_tokens
             else:
                 steps = self._effective_max_steps or 1
-                horizon_tokens = max(1, steps * tokens_per_step)
+                horizon_tokens = max(1, steps * tokens_per_step * world)
             effective_horizon_steps = (
                 self._effective_max_steps
                 if self._effective_max_steps is not None
@@ -2630,6 +2539,18 @@ class TrainLMTrainer:
                     stable_fraction = max(0.0, 1.0 - warmup_fraction - decay_ratio)
                 elif decay_steps is not None:
                     horizon_steps = effective_horizon_steps
+                    if effective_horizon_steps > 0:
+                        inferred_decay_ratio = min(
+                            max(0.0, 1.0 - warmup_fraction),
+                            float(decay_steps) / float(effective_horizon_steps),
+                        )
+                        stable_fraction = max(0.0, 1.0 - warmup_fraction - inferred_decay_ratio)
+                elif self.args.wsd_stable_fraction is None:
+                    # Avoid flat-to-cliff ~9-step WSD snaps when neither stable_fraction
+                    # nor decay_ratio/decay_steps is configured.
+                    default_decay_ratio = min(0.1, max(0.0, 1.0 - warmup_fraction))
+                    decay_ratio = default_decay_ratio
+                    stable_fraction = max(0.0, 1.0 - warmup_fraction - default_decay_ratio)
                 if self.args.wsd_stable_fraction is not None:
                     max_stable = (
                         max(0.0, 1.0 - warmup_fraction - (decay_ratio or 0.0))
@@ -2912,6 +2833,8 @@ class TrainLMTrainer:
         worker = result.get("worker_summary") or {}
         self._native_tpu_worker_report = None
         if "native_tpu_report" in worker:
+            from trainlm.runtime.diagnostics_cli import normalize_worker_report
+
             self._native_tpu_worker_report = normalize_worker_report(
                 worker["native_tpu_report"]
             )
@@ -4725,6 +4648,8 @@ class TrainLMTrainer:
         This parent-process snapshot cannot certify hardware, compilation or
         native training. Device properties and allocation belong to a worker.
         """
+        from trainlm.runtime.diagnostics_cli import discover_tpu
+
         report = discover_tpu(torch, verify_allocation=False, include_properties=False)
         return {
             "schema_version": 1,

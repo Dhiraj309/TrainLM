@@ -49,6 +49,12 @@ _EXCLUDED_MUON_SEGMENTS = frozenset(
 def _is_muon_excluded_name(name: str) -> bool:
     segments = [seg for seg in name.lower().split(".") if seg]
     for seg in segments:
+        if seg == "o_gate_proj":
+            return True
+        if seg == "value_embed_proj":
+            # Dense projection from KV-sized value embeddings into hidden_size:
+            # treat as a hidden linear matrix (not an nn.Embedding lookup table).
+            continue
         if (
             seg in _EXCLUDED_MUON_SEGMENTS
             or "embed" in seg
@@ -59,6 +65,47 @@ def _is_muon_excluded_name(name: str) -> bool:
     if segments and (segments[-1] == "bias" or "norm" in segments[-1]):
         return True
     return False
+
+
+def _is_adamw_no_decay_name(name: str) -> bool:
+    segments = [seg for seg in name.lower().split(".") if seg]
+    if any(seg == "o_gate_proj" for seg in segments):
+        return True
+    return _is_muon_excluded_name(name)
+
+
+def _infer_qkv_split_sizes(
+    module: nn.Module,
+    param_name: str,
+    param: torch.Tensor,
+) -> tuple[int, int, int] | None:
+    """Return ``(q_dim, k_dim, v_dim)`` for fused ``qkv_proj.weight`` modules."""
+    segments = [seg for seg in param_name.split(".") if seg]
+    if len(segments) < 2 or segments[-1] != "weight" or segments[-2] != "qkv_proj":
+        return None
+    if param.ndim != 2:
+        return None
+    out_dim = int(param.shape[0])
+    parent_path = ".".join(segments[:-2])
+    parent: Any = module
+    if parent_path:
+        for seg in parent_path.split("."):
+            parent = getattr(parent, seg, None)
+            if parent is None:
+                break
+    if parent is not None:
+        n_q = getattr(parent, "num_attention_heads", None)
+        n_kv = getattr(parent, "num_key_value_heads", None)
+        hd = getattr(parent, "head_dim", None)
+        if isinstance(n_q, int) and isinstance(n_kv, int) and isinstance(hd, int):
+            q_d = n_q * hd
+            kv_d = n_kv * hd
+            if q_d > 0 and kv_d > 0 and q_d + 2 * kv_d == out_dim:
+                return (q_d, kv_d, kv_d)
+    if out_dim >= 6 and out_dim % 3 == 0:
+        d = out_dim // 3
+        return (d, d, d)
+    return None
 
 
 def _unwrap_module(module: nn.Module) -> nn.Module:
@@ -431,6 +478,7 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             "use_muon": False,
         }
 
+        self._qkv_split_sizes: dict[int, tuple[int, int, int]] = {}
         param_groups: list[dict[str, Any]]
         if isinstance(params, nn.Module):
             muon_params, adamw_params = partition_muon_adamw_parameters(params)
@@ -450,8 +498,11 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                     for p in mod.parameters(recurse=False):
                         no_decay_ids.add(id(p))
             for pname, p in params.named_parameters(remove_duplicate=False):
-                if p.ndim < 2 or _is_muon_excluded_name(pname):
+                if p.ndim < 2 or _is_adamw_no_decay_name(pname):
                     no_decay_ids.add(id(p))
+                split_sizes = _infer_qkv_split_sizes(params, pname, p)
+                if split_sizes is not None:
+                    self._qkv_split_sizes[id(p)] = split_sizes
             adamw_no_decay = [p for p in adamw_params if id(p) in no_decay_ids]
             adamw_decay = [p for p in adamw_params if id(p) not in no_decay_ids]
             param_groups = self._build_groups(
@@ -473,7 +524,7 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                 no_decay_ids = set()
                 if isinstance(raw_items[0], tuple) and len(raw_items[0]) == 2 and isinstance(raw_items[0][0], str):
                     for pname, p in raw_items:  # type: ignore[misc]
-                        if p.ndim < 2 or _is_muon_excluded_name(pname):
+                        if p.ndim < 2 or _is_adamw_no_decay_name(pname):
                             no_decay_ids.add(id(p))
                 else:
                     for p in adamw_params:
@@ -626,30 +677,66 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                     buf.lerp_(grad_in, 1.0 - momentum)
                     update_in = grad_in.lerp(buf, momentum) if nesterov else buf
 
-                    orth = newton_schulz_5(
-                        update_in,
-                        steps=ns_steps,
-                        coefficients=ns_coeffs,
-                        compute_dtype=ns_dtype,
-                    ).to(dtype=param.dtype)
-
-                    scale = _muon_lr_scale(
-                        param.size(-2),
-                        param.size(-1),
-                        adjust_lr=adjust_lr,
-                        rms_scale=rms_scale,
-                    )
-                    self._apply_decoupled_weight_decay(
-                        param,
-                        orth,
-                        lr=lr,
-                        weight_decay=weight_decay,
-                        cautious=cautious_wd,
-                    )
-                    if isinstance(lr, torch.Tensor):
-                        param.add_(orth * (-scale * lr.to(dtype=param.dtype)))
+                    qkv_splits = self._qkv_split_sizes.get(id(param))
+                    if qkv_splits is not None:
+                        orth_slices: list[torch.Tensor] = []
+                        scaled_slices: list[torch.Tensor] = []
+                        offset = 0
+                        for slice_rows in qkv_splits:
+                            upd_slice = update_in[offset : offset + slice_rows]
+                            orth_slice = newton_schulz_5(
+                                upd_slice,
+                                steps=ns_steps,
+                                coefficients=ns_coeffs,
+                                compute_dtype=ns_dtype,
+                            ).to(dtype=param.dtype)
+                            slice_scale = _muon_lr_scale(
+                                slice_rows,
+                                param.size(-1),
+                                adjust_lr=adjust_lr,
+                                rms_scale=rms_scale,
+                            )
+                            orth_slices.append(orth_slice)
+                            scaled_slices.append(orth_slice * slice_scale)
+                            offset += slice_rows
+                        orth = torch.cat(orth_slices, dim=0)
+                        scaled_orth = torch.cat(scaled_slices, dim=0)
+                        self._apply_decoupled_weight_decay(
+                            param,
+                            orth,
+                            lr=lr,
+                            weight_decay=weight_decay,
+                            cautious=cautious_wd,
+                        )
+                        if isinstance(lr, torch.Tensor):
+                            param.add_(scaled_orth * (-lr.to(dtype=param.dtype)))
+                        else:
+                            param.add_(scaled_orth, alpha=-float(lr))
                     else:
-                        param.add_(orth, alpha=-float(lr) * scale)
+                        orth = newton_schulz_5(
+                            update_in,
+                            steps=ns_steps,
+                            coefficients=ns_coeffs,
+                            compute_dtype=ns_dtype,
+                        ).to(dtype=param.dtype)
+
+                        scale = _muon_lr_scale(
+                            param.size(-2),
+                            param.size(-1),
+                            adjust_lr=adjust_lr,
+                            rms_scale=rms_scale,
+                        )
+                        self._apply_decoupled_weight_decay(
+                            param,
+                            orth,
+                            lr=lr,
+                            weight_decay=weight_decay,
+                            cautious=cautious_wd,
+                        )
+                        if isinstance(lr, torch.Tensor):
+                            param.add_(orth * (-scale * lr.to(dtype=param.dtype)))
+                        else:
+                            param.add_(orth, alpha=-float(lr) * scale)
             else:
                 self._step_adamw_group(
                     group,

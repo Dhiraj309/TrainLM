@@ -1,0 +1,48 @@
+# Full 20B Pretraining — Stage 2 Anneal (3B tokens, 22,888 steps on 4x RTX 5090 DDP)
+# HF dataset: Dhiraj45/nano-anneal-3b
+# Hands off weights + full optimizer state (Muon momentum + AdamW moments) from Stage 1
+# while resetting Stage 2 shard cursor to 0 and decaying linearly 3.00e-3 -> 0.0.
+stage: stage2
+arch_preset: trainlm_nano_loop_47m
+vocab_size: 16384
+intermediate_size: 2688
+sequence_length: 2048
+max_tokens: 3000000000
+max_steps: 22888
+batch_size: 16
+gradient_accumulation_steps: 1
+distributed_strategy: ddp
+optim: muon
+learning_rate: 0.003
+lr_scheduler_type: wsd
+warmup_steps: 0
+wsd_stable_fraction: 0.0
+wsd_decay_style: linear
+wsd_decay_ratio: 1.0
+min_lr_ratio: 0.0
+weight_decay: 0.1
+cautious_weight_decay: true
+z_loss_weight: 0.0001
+use_arloop: true
+arloop_window: 4
+use_value_embeddings: true
+mlp_activation: relu2
+use_input_injection: true
+loop_stochastic_depth: 0.0
+kv_cache_mode: per_loop
+selective_op_sac: false
+torch_compile: true
+compile_mode: regional
+dtype: bf16
+bf16: true
+data_format: uint16
+tokenizer_mode: superbpe
+data_dir: data/nano_pretrain_20b/stage2_anneal_3b/train
+val_dir: data/nano_pretrain_20b/val
+init_optimizer_from: runs/nano_47m_20b_stage1/pinned_pre_anneal
+eval_bpb_every_steps: 500
+save_strategy: steps
+save_steps: 5000
+save_total_limit: 2
+logging_steps: 50
+telemetry_jsonl: runs/nano_47m_20b_stage2/telemetry.jsonl

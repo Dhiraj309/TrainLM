@@ -50,7 +50,14 @@ def _assert_finite(
 ) -> None:
     """
     Raise an error if a floating-point tensor contains non-finite values.
+
+    Gated behind ``TRAINLM_DEBUG_FINITE=1`` so steady-state CUDA training does
+    not incur device-to-host synchronization per layer.
     """
+    import os
+
+    if os.environ.get("TRAINLM_DEBUG_FINITE", "0") != "1":
+        return
     is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
     if callable(is_compiling) and is_compiling():
         return
@@ -61,7 +68,7 @@ def _assert_finite(
 
 
 def _build_selective_op_save_set() -> set[Any]:
-    """Defensively collect aten GEMM and attention ops to save during selective_op SAC."""
+    """Defensively collect aten GEMM, FP8, and attention ops to save during selective_op SAC."""
     aten = getattr(getattr(torch, "ops", None), "aten", None)
     if aten is None:
         return set()
@@ -70,16 +77,31 @@ def _build_selective_op_save_set() -> set[Any]:
         "mm",
         "addmm",
         "bmm",
+        "_scaled_mm",
         "_scaled_dot_product_flash_attention",
         "_scaled_dot_product_efficient_attention",
         "_scaled_dot_product_cudnn_attention",
         "_scaled_dot_product_attention_math",
         "scaled_dot_product_attention",
+        "_flash_attention_forward",
     ):
         op = getattr(aten, name, None)
         if op is not None:
             default_overload = getattr(op, "default", None)
             ops.add(default_overload if default_overload is not None else op)
+    for ns_name, op_names in (
+        ("higher_order", ("flex_attention",)),
+        ("_flash_attn", ("varlen_attn", "_flash_attn_varlen_forward")),
+        ("flash_attn", ("_flash_attn_varlen_forward",)),
+    ):
+        ns = getattr(torch.ops, ns_name, None)
+        if ns is None:
+            continue
+        for op_name in op_names:
+            op = getattr(ns, op_name, None)
+            if op is not None:
+                default_overload = getattr(op, "default", None)
+                ops.add(default_overload if default_overload is not None else op)
     return ops
 
 

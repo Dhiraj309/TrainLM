@@ -160,6 +160,57 @@ def _is_torch_compiling() -> bool:
     return bool(callable(is_compiling) and is_compiling())
 
 
+def compute_cu_seqlens_from_doc_ids_host(
+    doc_ids: Any,
+    *,
+    max_docs: int | None = None,
+    device: torch.device | str | None = None,
+) -> tuple[torch.Tensor, int]:
+    """Build host-padded ``int32`` ``cu_seqlens`` from packed ``[B, S]`` doc IDs (zero ``torch.nonzero``)."""
+    import numpy as np
+
+    if isinstance(doc_ids, torch.Tensor):
+        arr = doc_ids.detach().to(device="cpu").numpy()
+    else:
+        arr = np.asarray(doc_ids)
+    if arr.ndim != 2:
+        raise ValueError("doc_ids must have shape (batch_size, sequence_length).")
+    batch_size, seq_len = arr.shape
+    total_tokens = int(batch_size * seq_len)
+    if seq_len == 0:
+        out_len = (max_docs + 1) if max_docs is not None else (batch_size + 1)
+        out = torch.zeros((out_len,), dtype=torch.int32)
+        return (out.to(device=device) if device is not None else out), 0
+
+    starts: list[int] = []
+    max_seg = 0
+    for b in range(batch_size):
+        row = arr[b]
+        row_offset = b * seq_len
+        prev_start = 0
+        for s in range(1, seq_len):
+            if row[s] != row[s - 1]:
+                starts.append(row_offset + prev_start)
+                seg_len = s - prev_start
+                if seg_len > max_seg:
+                    max_seg = seg_len
+                prev_start = s
+        starts.append(row_offset + prev_start)
+        seg_len = seq_len - prev_start
+        if seg_len > max_seg:
+            max_seg = seg_len
+
+    if max_docs is not None:
+        target_len = max(int(max_docs) + 1, len(starts) + 1)
+        cu = starts + [total_tokens] * (target_len - len(starts))
+    else:
+        cu = starts + [total_tokens]
+    cu_tensor = torch.tensor(cu, dtype=torch.int32)
+    if device is not None:
+        cu_tensor = cu_tensor.to(device=device)
+    return cu_tensor, int(max_seg)
+
+
 def compute_segment_cu_seqlens(segment_ids: torch.Tensor) -> tuple[torch.Tensor, int]:
     """Convert packed 2D ``segment_ids`` ``[B, S]`` into FlashAttention varlen ``(cu_seqlens, max_seqlen)``."""
     if segment_ids.ndim != 2:
@@ -167,40 +218,37 @@ def compute_segment_cu_seqlens(segment_ids: torch.Tensor) -> tuple[torch.Tensor,
     batch_size, seq_len = segment_ids.shape
     if seq_len == 0:
         return segment_ids.new_zeros((batch_size + 1,), dtype=torch.int32), 0
-    is_start = torch.zeros_like(segment_ids, dtype=torch.bool)
-    is_start[:, 0] = True
-    if seq_len > 1:
-        is_start[:, 1:] = segment_ids[:, 1:] != segment_ids[:, :-1]
-    starts = torch.nonzero(is_start.reshape(-1), as_tuple=False).reshape(-1).to(torch.int32)
-    total_tokens = segment_ids.new_tensor([batch_size * seq_len], dtype=torch.int32)
-    cu_seqlens = torch.cat([starts, total_tokens], dim=0)
-    if _is_torch_compiling():
-        max_seqlen = int(seq_len)
-    else:
+    if segment_ids.device.type == "cpu":
+        return compute_cu_seqlens_from_doc_ids_host(segment_ids)
+    cu_seqlens, max_seqlen = compute_segment_cu_seqlens_static(segment_ids)
+    if not _is_torch_compiling():
         max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
     return cu_seqlens, max_seqlen
 
 
 def compute_segment_cu_seqlens_static(segment_ids: torch.Tensor) -> tuple[torch.Tensor, int]:
-    """Compute ``int32`` ``cu_seqlens`` with static ``max_seqlen = seq_len`` and zero ``.item()`` calls."""
+    """Compute host/tensor-padded ``int32`` ``cu_seqlens`` with static ``max_seqlen = seq_len`` and zero ``torch.nonzero`` / ``.item()``."""
     if segment_ids.ndim != 2:
         raise ValueError("segment_ids must have shape (batch_size, sequence_length).")
     batch_size, seq_len = segment_ids.shape
     if seq_len == 0:
         return segment_ids.new_zeros((batch_size + 1,), dtype=torch.int32), 0
+    if segment_ids.device.type == "cpu":
+        cu_seqlens, _ = compute_cu_seqlens_from_doc_ids_host(segment_ids)
+        return cu_seqlens, int(seq_len)
+    total_tokens = batch_size * seq_len
     is_start = torch.zeros_like(segment_ids, dtype=torch.bool)
     is_start[:, 0] = True
     if seq_len > 1:
         is_start[:, 1:] = segment_ids[:, 1:] != segment_ids[:, :-1]
-    starts = torch.nonzero(is_start.reshape(-1), as_tuple=False).reshape(-1).to(torch.int32)
-    total_tokens = segment_ids.new_tensor([batch_size * seq_len], dtype=torch.int32)
-    cu_seqlens = torch.cat([starts, total_tokens], dim=0)
-    mark_dyn = getattr(getattr(torch, "_dynamo", None), "mark_dynamic", None)
-    if callable(mark_dyn) and not _is_torch_compiling():
-        try:
-            mark_dyn(cu_seqlens, 0)
-        except Exception:
-            pass
+    positions = torch.arange(total_tokens, device=segment_ids.device, dtype=torch.int32)
+    sentinel = torch.full(
+        (total_tokens,), total_tokens, device=segment_ids.device, dtype=torch.int32
+    )
+    padded_starts = torch.where(is_start.reshape(-1), positions, sentinel)
+    padded_starts, _ = torch.sort(padded_starts)
+    total_tensor = segment_ids.new_tensor([total_tokens], dtype=torch.int32)
+    cu_seqlens = torch.cat([padded_starts, total_tensor], dim=0)
     return cu_seqlens, int(seq_len)
 
 
@@ -310,7 +358,13 @@ def _assert_finite(
 ) -> None:
     """
     Raise an error if a floating-point tensor contains non-finite values.
+
+    Gated behind ``TRAINLM_DEBUG_FINITE=1`` to avoid GPU syncs in training.
     """
+    import os
+
+    if os.environ.get("TRAINLM_DEBUG_FINITE", "0") != "1":
+        return
     is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
     if callable(is_compiling) and is_compiling():
         return

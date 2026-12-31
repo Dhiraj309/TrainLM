@@ -122,6 +122,18 @@ def apply_distributed_data_parallel(
         "gradient_as_bucket_view": gradient_as_bucket_view,
         "static_graph": static_graph,
     }
+    if static_graph and _is_looped_model(model):
+        cfg = getattr(getattr(model, "_orig_mod", model), "config", None)
+        min_l = getattr(cfg, "train_min_loops", None)
+        max_l = getattr(cfg, "train_max_loops", None)
+        sched = getattr(cfg, "loop_depth_schedule", None)
+        stoch = float(getattr(cfg, "loop_stochastic_depth", 0.0) or 0.0)
+        if (
+            sched is not None
+            or stoch > 0.0
+            or (min_l is not None and max_l is not None and int(min_l) < int(max_l))
+        ):
+            kwargs["static_graph"] = False
     if device is not None and device.type == "cuda" and device.index is not None:
         kwargs["device_ids"] = [device.index]
         kwargs["output_device"] = device.index

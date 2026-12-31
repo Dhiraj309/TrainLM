@@ -285,8 +285,13 @@ class Trainer:
                 )
 
                 previous_epoch = self.state.epoch
+                _compile_mode = (
+                    getattr(getattr(self, "config", None), "compile_mode", None)
+                    or getattr(getattr(getattr(self, "config", None), "runtime", None), "compile_mode", None)
+                    or getattr(self.runtime, "compile_mode", None)
+                )
                 if (
-                    getattr(getattr(self, "config", None), "compile_mode", None) == "reduce-overhead"
+                    _compile_mode == "reduce-overhead"
                     and hasattr(torch.compiler, "cudagraph_mark_step_begin")
                 ):
                     torch.compiler.cudagraph_mark_step_begin()
@@ -1025,6 +1030,13 @@ class Trainer:
                         task_batch = self.runtime.prepare_batch(task_batch)
                         if accelerator is not None and not is_last_microbatch:
                             with accelerator.no_sync(self.model):
+                                detached_weighted_loss = microbatch_fn(task_batch, counts)
+                        elif (
+                            microbatch_limit > 1
+                            and not is_last_microbatch
+                            and callable(getattr(self.model, "no_sync", None))
+                        ):
+                            with self.model.no_sync():
                                 detached_weighted_loss = microbatch_fn(task_batch, counts)
                         else:
                             detached_weighted_loss = microbatch_fn(task_batch, counts)

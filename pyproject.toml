@@ -73,12 +73,19 @@ dev = [
 
 [tool.uv.sources]
 torch = [
-    { index = "pytorch-cu126", extra = "cuda" },
+    { index = "pytorch-cu130", extra = "cuda" },
 ]
 
+# Blackwell (sm_120) requires CUDA 13.x wheels (cu126 has no sm_120 kernels).
+# Default uv index uses cu130 (torch>=2.14.1+cu130). On driver 580+, cu132
+# (torch==2.15.0+cu132) may be used instead.
+# Guard: ensure cuBLAS >= 13.6.1 on sm_120 to avoid strided-batched IMA (vllm#70328).
+# Do NOT install flash-attn on cu13 (no prebuilt wheels); use cuDNN SDPA / varlen_attn.
+# Optional acceleration packages (clean pure-PyTorch fallbacks when absent):
+#   quack-kernels, cut-cross-entropy (CCE), torchao.
 [[tool.uv.index]]
-name = "pytorch-cu126"
-url = "https://download.pytorch.org/whl/cu126"
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
 explicit = true
 
 [tool.setuptools]

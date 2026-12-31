@@ -70,7 +70,10 @@ _KNOWN_STAGE_YAML_KEYS: frozenset[str] = frozenset(
         "train_max_loops", "train_min_loops", "use_arloop",
         "use_input_injection", "use_value_embeddings", "value_embed_dim_mode",
         "val_dir", "vocab_size", "warmup_ratio", "warmup_steps",
-        "weight_decay", "wsd_decay_style", "wsd_stable_fraction",
+        "weight_decay", "wsd_decay_ratio", "wsd_decay_steps",
+        "wsd_decay_style", "wsd_stable_fraction",
+        "cautious_weight_decay", "pin_pre_anneal_checkpoint",
+        "init_optimizer_from",
         "z_loss_weight",
         "shard_indices", "expected_shard_count", "min_total_tokens",
         "max_total_tokens", "telemetry_jsonl", "bytes_per_token",
@@ -296,12 +299,37 @@ class _TelemetryAndBpbCallback:
             loss_val = metrics.get("loss")
             if loss_val is None:
                 loss_val = getattr(state, "loss", None)
+
+            tok_per_sec = (
+                metrics.get("global_tokens_per_second")
+                or metrics.get("train_tokens_per_second")
+                or metrics.get("tokens_per_second")
+                or metrics.get("tok_per_sec")
+            )
+            mfu_val = metrics.get("mfu_bf16_pct")
+            if mfu_val is None:
+                raw_mfu = metrics.get("non_embedding_mfu")
+                if raw_mfu is None:
+                    raw_mfu = metrics.get("mfu")
+                if isinstance(raw_mfu, (int, float)):
+                    mfu_val = float(raw_mfu) * 100.0 if float(raw_mfu) <= 1.5 else float(raw_mfu)
+            step_ms = metrics.get("step_ms")
+            prev_step = int(getattr(self, "_last_logged_step", 0) or 0)
+            delta_steps = max(1, step - prev_step) if step > prev_step else 1
+            self._last_logged_step = step
+            if step_ms is None and isinstance(metrics.get("train_wall_seconds"), (int, float)):
+                step_ms = (float(metrics["train_wall_seconds"]) / float(delta_steps)) * 1000.0
+
             self._logger.log_step(
                 step=step,
-                tokens_per_sec=metrics.get("tokens_per_second") or metrics.get("tok_per_sec"),
-                mfu_bf16_pct=metrics.get("mfu") or metrics.get("mfu_bf16_pct"),
-                step_ms=metrics.get("step_ms"),
-                data_ms=metrics.get("data_ms"),
+                tokens_per_sec=round(float(tok_per_sec), 2) if isinstance(tok_per_sec, (int, float)) else None,
+                mfu_bf16_pct=round(float(mfu_val), 3) if isinstance(mfu_val, (int, float)) else None,
+                step_ms=round(float(step_ms), 3) if isinstance(step_ms, (int, float)) else None,
+                data_ms=(
+                    round(float(metrics["dataloader_wait_seconds"]) * 1000.0 / float(delta_steps), 3)
+                    if isinstance(metrics.get("dataloader_wait_seconds"), (int, float))
+                    else metrics.get("data_ms")
+                ),
                 fwd_bwd_ms=metrics.get("fwd_bwd_ms"),
                 opt_ms=metrics.get("opt_ms"),
                 train_loss=float(loss_val) if isinstance(loss_val, (int, float)) else None,
@@ -539,6 +567,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--kl-mode", default="forward_kl", choices=("forward_kl", "reverse_kl", "jsd"))
     parser.add_argument("--jsd-alpha", type=float, default=0.5, help="JSD mixing parameter alpha (0=fwd KL, 0.5=JSD, 1=rev KL).")
     parser.add_argument("--kd-temperature", type=float, default=1.0, help="Softmax temperature for online KD (default 1.0).")
+    parser.add_argument("--cautious-weight-decay", action="store_true", default=None, help="Enable cautious decoupled weight decay in HybridMuonAdamW.")
+    parser.add_argument("--wsd-decay-ratio", type=float, default=None, help="Fraction of horizon reserved for WSD cooldown.")
+    parser.add_argument("--wsd-decay-steps", type=int, default=None, help="Number of steps reserved for WSD cooldown.")
+    parser.add_argument(
+        "--init-optimizer-from",
+        default=None,
+        help="Optional Stage 1 checkpoint dir/file to load optimizer state (Muon momentum + AdamW moments) for Stage 2 handoff without inheriting shard cursor.",
+    )
+    parser.add_argument(
+        "--pin-pre-anneal-checkpoint",
+        default=None,
+        help="Optional path to copy/pin a pre-anneal snapshot outside rolling save_total_limit cleanup.",
+    )
     parser.add_argument("--compile-cache-dir", default=None)
     parser.add_argument("--no-compile", action="store_true")
     parser.add_argument("--no-pallas-recurrent-norm", action="store_true")
@@ -583,6 +624,9 @@ def build_stage_training_arguments(
     warmup_ratio_override: float | None = None,
     min_lr_ratio_override: float | None = None,
     weight_decay_override: float | None = None,
+    cautious_weight_decay_override: bool | None = None,
+    wsd_decay_ratio_override: float | None = None,
+    wsd_decay_steps_override: int | None = None,
     z_loss_weight_override: float | None = None,
     muon_adamw_lr_override: float | None = None,
     world_size: int | None = None,
@@ -701,6 +745,11 @@ def build_stage_training_arguments(
             if weight_decay_override is not None
             else cfg.get("weight_decay", 0.1)
         ),
+        cautious_weight_decay=bool(
+            cautious_weight_decay_override
+            if cautious_weight_decay_override is not None
+            else cfg.get("cautious_weight_decay", False)
+        ),
         max_grad_norm=float(cfg.get("max_grad_norm", 1.0)),
         lr_scheduler_type=str(
             lr_scheduler_type_override
@@ -708,6 +757,16 @@ def build_stage_training_arguments(
             else cfg.get("lr_scheduler_type", "wso")
         ),
         wsd_stable_fraction=cfg.get("wsd_stable_fraction"),
+        wsd_decay_ratio=(
+            float(wsd_decay_ratio_override)
+            if wsd_decay_ratio_override is not None
+            else cfg.get("wsd_decay_ratio")
+        ),
+        wsd_decay_steps=(
+            int(wsd_decay_steps_override)
+            if wsd_decay_steps_override is not None
+            else cfg.get("wsd_decay_steps")
+        ),
         wsd_decay_style=str(cfg.get("wsd_decay_style", "linear")),
         warmup_steps=resolved_warmup_steps,
         min_lr_ratio=float(
@@ -941,6 +1000,24 @@ def main(argv: list[str] | None = None) -> int:
     else:
         model_max_pos = seq_len
 
+    loop_yaml_overrides: dict[str, Any] = {}
+    for _key in (
+        "intermediate_size",
+        "num_loop_iterations",
+        "train_min_loops",
+        "train_max_loops",
+        "use_arloop",
+        "arloop_window",
+        "use_value_embeddings",
+        "value_embed_dim_mode",
+        "mlp_activation",
+        "use_input_injection",
+        "loop_stochastic_depth",
+        "kv_cache_mode",
+    ):
+        if _key in cfg and cfg[_key] is not None:
+            loop_yaml_overrides[_key] = cfg[_key]
+
     effective_init_ckpt = args.init_checkpoint if effective_resume is None else None
     model = build_qna_model(
         arch_preset,
@@ -952,6 +1029,7 @@ def main(argv: list[str] | None = None) -> int:
         use_attn_output_gate=args.use_attn_output_gate,
         use_pallas_recurrent_norm=(not args.no_pallas_recurrent_norm) and accel_kind == "tpu",
         attn_impl=args.attn_impl,
+        **loop_yaml_overrides,
     )
     effective_seq_len = (
         int(args.max_seq_len)
@@ -995,8 +1073,23 @@ def main(argv: list[str] | None = None) -> int:
         warmup_ratio_override=args.warmup_ratio,
         min_lr_ratio_override=args.min_lr_ratio,
         weight_decay_override=args.weight_decay,
+        cautious_weight_decay_override=args.cautious_weight_decay,
+        wsd_decay_ratio_override=args.wsd_decay_ratio,
+        wsd_decay_steps_override=args.wsd_decay_steps,
         z_loss_weight_override=args.z_loss_weight,
         muon_adamw_lr_override=args.adamw_lr,
+    )
+    print(
+        f"[qna-train:{args.stage}] effective_config "
+        f"arch={arch_preset} vocab={vocab_size} seq_len={effective_seq_len} "
+        f"loop_overrides={loop_yaml_overrides} "
+        f"optim={t_args.optim} lr={t_args.learning_rate} wd={t_args.weight_decay} "
+        f"cwd={t_args.cautious_weight_decay} "
+        f"sched={t_args.lr_scheduler_type} warmup_steps={t_args.warmup_steps} "
+        f"wsd_stable_fraction={t_args.wsd_stable_fraction} "
+        f"wsd_decay_ratio={t_args.wsd_decay_ratio} wsd_decay_steps={t_args.wsd_decay_steps} "
+        f"min_lr_ratio={t_args.min_lr_ratio}",
+        flush=True,
     )
     tokenizer = None
     if args.tokenizer_dir is not None:
@@ -1345,6 +1438,27 @@ def main(argv: list[str] | None = None) -> int:
     trainer_holder["trainer"] = trainer
     rank_zero = is_rank_zero_runtime(getattr(trainer, "runtime", None))
 
+    init_opt_from = args.init_optimizer_from or cfg.get("init_optimizer_from")
+    if init_opt_from and effective_resume is None and getattr(trainer, "optimizer", None) is not None:
+        import torch
+
+        opt_src = Path(str(init_opt_from)).expanduser().resolve()
+        opt_file = opt_src / "trainer_state.pt" if opt_src.is_dir() else opt_src
+        if not opt_file.is_file():
+            raise FileNotFoundError(f"Optimizer handoff checkpoint not found: {opt_file}")
+        ckpt_payload = torch.load(opt_file, map_location="cpu", weights_only=False)
+        opt_state = ckpt_payload.get("optimizer") if isinstance(ckpt_payload, dict) else None
+        if not isinstance(opt_state, dict):
+            raise ValueError(f"No 'optimizer' state_dict found in {opt_file}.")
+        trainer.optimizer.load_state_dict(opt_state)
+        print(
+            f"[qna-train:{args.stage}] Loaded optimizer state (Muon momentum + AdamW moments) "
+            f"from {opt_file}; shard cursor reset to 0; fresh LR schedule active.",
+            flush=True,
+        )
+
+    pin_dest_arg = args.pin_pre_anneal_checkpoint or cfg.get("pin_pre_anneal_checkpoint")
+
     try:
         if int(getattr(args, "profile_steps", 0) or 0) > 0:
             import torch
@@ -1434,6 +1548,22 @@ def main(argv: list[str] | None = None) -> int:
                 private=args.hf_private,
                 hf_token=args.hf_token,
                 commit_message=f"Upload final_model at step {state.step}",
+            )
+        if pin_dest_arg:
+            pin_dir = Path(str(pin_dest_arg)).expanduser().resolve()
+            pin_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(final_dir, pin_dir / "final_model", dirs_exist_ok=True)
+            if getattr(trainer, "engine", None) is not None and hasattr(
+                trainer, "_training_checkpoint_payload"
+            ):
+                import torch
+
+                tmp_state = pin_dir / "trainer_state.pt.tmp"
+                torch.save(trainer._training_checkpoint_payload(trainer.engine), tmp_state)
+                tmp_state.replace(pin_dir / "trainer_state.pt")
+            print(
+                f"[qna-train:{args.stage}] Pinned pre-anneal snapshot -> {pin_dir}",
+                flush=True,
             )
         send_notify_webhook(
             args.notify_url,

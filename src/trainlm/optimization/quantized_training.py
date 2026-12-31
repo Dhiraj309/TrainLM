@@ -150,6 +150,19 @@ def apply_quantized_training(
             recipe=fp8_recipe if fp8_recipe != "none" else "default",
         )
 
+    import torch
+
+    if torch.cuda.is_available():
+        try:
+            major, minor = torch.cuda.get_device_capability()
+        except Exception:
+            major, minor = (0, 0)
+        if major >= 10:
+            raise RuntimeError(
+                f"quantized_training='int8' is unsupported on Blackwell SM{major}{minor} "
+                "(sm>=10.0); use BF16 or quantized_training='fp8' instead."
+            )
+
     try:
         from torchao.prototype.quantized_training import (  # type: ignore[import-not-found]
             Int8MixedPrecisionTrainingConfig,

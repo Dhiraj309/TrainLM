@@ -229,12 +229,7 @@ def _global_batch_order(
             ).encode("utf-8")
             return hashlib.sha256(value).digest(), batch_index
 
-        if epoch == 0:
-            # Keep the established first-epoch schedule so checkpoints created
-            # before epoch-aware reshuffling can still resume their data cursor.
-            order.extend(batch_indices)
-        else:
-            order.extend(sorted(batch_indices, key=key))
+        order.extend(sorted(batch_indices, key=key))
     return tuple(order)
 
 
